@@ -70,7 +70,7 @@ class InMemoryJobPlanRepository implements JobPlanRepository {
     };
   }
 
-  async listReferences() {
+  async listReferences(_params?: Parameters<JobPlanRepository["listReferences"]>[0]) {
     return {
       employees: [],
       divisions: [],
@@ -119,6 +119,24 @@ function createRedisStub(initialDrafts: JobPlanDraftRecord[] = []): () => Promis
 }
 
 describe("DefaultJobPlanService", () => {
+  test("replan loads an exact scoped Countdown even outside the initial reference page", async () => {
+    const repository = new InMemoryJobPlanRepository();
+    const original = repository.listReferences.bind(repository);
+    const requests: Array<Parameters<JobPlanRepository["listReferences"]>[0]> = [];
+    repository.listReferences = async (params) => {
+      if (params) requests.push(params);
+      const references = await original(params);
+      return params?.countdownIds?.includes("cd-older")
+        ? { ...references, countdowns: [{ value: "cd-older", label: "Tugas lama", remainingHours: 2, availablePlanHours: 2 }] }
+        : references;
+    };
+    const service = new DefaultJobPlanService(repository, { async log() {} } satisfies AuditService, createRedisStub());
+    const query = sanitizeJobPlanGridQuery(new URLSearchParams({ date: "2026-11-26", coreId: "cd-older", mode: "all" }));
+    const result = await service.list(sampleSession, query);
+    expect(result.references.countdowns.map((item) => item.value)).toEqual(["cd-1", "cd-older"]);
+    expect(requests[1]).toMatchObject({ employeeId: sampleUser.employeeId, scope: sampleUser.scope, countdownIds: ["cd-older"] });
+  });
+
 
   test("stores and deletes shared drafts without creating an operational plan", async () => {
     const repository = new InMemoryJobPlanRepository();

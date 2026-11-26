@@ -8,7 +8,8 @@ import type {
   GalleryQuery,
   GalleryRecord,
 } from "@smsystem/contracts/gallery";
-import type { Pool, RowDataPacket } from "mysql2/promise";
+import { galleryActualStatusSchema, galleryPhotoTypeSchema } from "@smsystem/contracts/gallery";
+import type { Pool, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { getApiEnv } from "@/config/env";
 import { qualifyTable } from "@/db/identifier";
 import { getMySqlPool } from "@/db/mysql";
@@ -124,7 +125,7 @@ function mapGalleryRow(row: GalleryRowPacket): GalleryRecord {
     jobDescription: row.jobDescription ?? "-",
     employeeId: row.employeeId,
     employeeName: row.employeeName ?? "-",
-    actualStatus: row.actualStatus,
+    actualStatus: galleryActualStatusSchema.parse(String(row.actualStatus).trim().toLowerCase()),
     countdownStatus: row.countdownStatus ?? "PLAN",
     progressPercent: toNumber(row.progressPercent),
     photoCount: Math.trunc(toNumber(row.photoCount)),
@@ -140,7 +141,7 @@ function mapGalleryPhotoRow(row: GalleryPhotoRowPacket): GalleryPhotoRecord {
   return {
     photoId: row.photoId,
     actualId: row.actualId,
-    photoType: row.photoType,
+    photoType: galleryPhotoTypeSchema.parse(String(row.photoType).trim().toUpperCase()),
     photoUrl: row.photoUrl,
     caption: row.caption,
     source: row.source,
@@ -235,8 +236,8 @@ function buildGalleryFilterClauses(query: GalleryQuery, params: unknown[]): stri
   }
 
   if (query.status) {
-    clauses.push("a.status = ?");
-    params.push(query.status);
+    clauses.push("LOWER(TRIM(a.status)) = ?");
+    params.push(query.status.trim().toLowerCase());
   }
 
   if (query.part) {
@@ -427,13 +428,13 @@ export class MySqlGalleryRepository implements GalleryRepository {
           FROM (
             SELECT
               tp.actual_id AS actualId,
-              tp.photo_type AS photoType,
+              UPPER(TRIM(tp.photo_type)) AS photoType,
               COALESCE(tp.uploaded_at, CURRENT_TIMESTAMP) AS photoAt
             FROM ${this.tables.tempPhotos} tp
             UNION ALL
             SELECT
               wl.actual_id AS actualId,
-              lp.photo_type AS photoType,
+              UPPER(TRIM(lp.photo_type)) AS photoType,
               COALESCE(lp.taken_at, lp.created_at) AS photoAt
             FROM ${this.tables.ledgerPhotos} lp
             JOIN ${this.tables.ledger} wl ON wl.id = lp.ledger_id
@@ -592,7 +593,7 @@ export class MySqlGalleryRepository implements GalleryRepository {
       employeeId: row.employeeId,
       employeeName: row.employeeName ?? "-",
       workDate: row.workDate,
-      actualStatus: row.actualStatus,
+      actualStatus: galleryActualStatusSchema.parse(String(row.actualStatus).trim().toLowerCase()),
       countdownStatus: row.countdownStatus ?? "PLAN",
       submittedToLedger: toBoolean(row.submittedToLedger),
     };
@@ -647,7 +648,11 @@ export class MySqlGalleryRepository implements GalleryRepository {
       [params.actualId, params.actualId],
     )) as [GalleryPhotoRowPacket[], unknown];
 
-    return rows.map(mapGalleryPhotoRow);
+    return rows.map((row) => ({
+      ...mapGalleryPhotoRow(row),
+      canEdit: !context.submittedToLedger && toBoolean(row.canEdit),
+      canDelete: !context.submittedToLedger && toBoolean(row.canDelete),
+    }));
   }
 
   async findPhotoById(params: ScopeParams & { photoId: string }) {
@@ -709,7 +714,11 @@ export class MySqlGalleryRepository implements GalleryRepository {
       return null;
     }
 
-    return mapGalleryPhotoRow(row);
+    return {
+      ...mapGalleryPhotoRow(row),
+      canEdit: !context.submittedToLedger && toBoolean(row.canEdit),
+      canDelete: !context.submittedToLedger && toBoolean(row.canDelete),
+    };
   }
 
   async createPhoto(input: {
@@ -722,7 +731,7 @@ export class MySqlGalleryRepository implements GalleryRepository {
   }) {
     const pool = this.poolFactory();
     const photoId = randomUUID();
-    await pool.execute(
+    const [inserted] = await pool.execute<ResultSetHeader>(
       `
         INSERT INTO ${this.tables.tempPhotos} (
           id,
@@ -733,18 +742,21 @@ export class MySqlGalleryRepository implements GalleryRepository {
           is_before_fulfilled,
           uploaded_by,
           uploaded_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ) SELECT ?, a.id, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP
+        FROM ${this.tables.actual} a
+        WHERE a.id = ? AND COALESCE(a.submitted_to_ledger, 0) = 0
       `,
       [
         photoId,
-        input.actualId,
         input.photoType,
         input.photoUrl,
         input.caption ?? null,
         input.photoType === "BEFORE" ? 1 : 0,
         input.uploadedBy,
+        input.actualId,
       ],
     );
+    if (inserted.affectedRows === 0) throw new Error("PHOTO_MUTATION_LOCKED");
 
     const [rows] = (await pool.query(
       `
@@ -799,7 +811,7 @@ export class MySqlGalleryRepository implements GalleryRepository {
       values.push(input.caption);
     }
 
-    if (updates.length === 0) {
+    const readPhoto = async (mustBeMutable: boolean) => {
       const [rows] = (await pool.query(
         `
           SELECT
@@ -812,61 +824,45 @@ export class MySqlGalleryRepository implements GalleryRepository {
             tp.uploaded_by AS uploadedBy,
             uploader.full_name AS uploadedByName,
             DATE_FORMAT(COALESCE(tp.uploaded_at, CURRENT_TIMESTAMP), '%Y-%m-%d %H:%i:%s') AS uploadedAt,
-            1 AS canEdit,
-            1 AS canDelete
+            (COALESCE(a.submitted_to_ledger, 0) = 0) AS canEdit,
+            (COALESCE(a.submitted_to_ledger, 0) = 0) AS canDelete
           FROM ${this.tables.tempPhotos} tp
+          JOIN ${this.tables.actual} a ON a.id = tp.actual_id
           LEFT JOIN ${this.tables.employees} uploader ON uploader.employee_id = tp.uploaded_by
-          WHERE tp.id = ?
+          WHERE tp.id = ? ${mustBeMutable ? "AND COALESCE(a.submitted_to_ledger, 0) = 0" : ""}
           LIMIT 1
         `,
         [photoId],
       )) as [GalleryPhotoRowPacket[], unknown];
+      if (!rows[0]) throw new Error("PHOTO_MUTATION_LOCKED");
       return mapGalleryPhotoRow(rows[0]!);
-    }
+    };
+    if (updates.length === 0) return readPhoto(true);
 
     values.push(photoId);
-    await pool.execute(
+    const [updated] = await pool.execute<ResultSetHeader>(
       `
-        UPDATE ${this.tables.tempPhotos}
+        UPDATE ${this.tables.tempPhotos} tp
+        JOIN ${this.tables.actual} a ON a.id = tp.actual_id
         SET ${updates.join(", ")}
-        WHERE id = ?
+        WHERE tp.id = ? AND COALESCE(a.submitted_to_ledger, 0) = 0
       `,
       values,
     );
 
-    const [rows] = (await pool.query(
-      `
-        SELECT
-          tp.id AS photoId,
-          tp.actual_id AS actualId,
-          tp.photo_type AS photoType,
-          tp.photo_url AS photoUrl,
-          tp.caption AS caption,
-          'TEMP' AS source,
-          tp.uploaded_by AS uploadedBy,
-          uploader.full_name AS uploadedByName,
-          DATE_FORMAT(COALESCE(tp.uploaded_at, CURRENT_TIMESTAMP), '%Y-%m-%d %H:%i:%s') AS uploadedAt,
-          1 AS canEdit,
-          1 AS canDelete
-        FROM ${this.tables.tempPhotos} tp
-        LEFT JOIN ${this.tables.employees} uploader ON uploader.employee_id = tp.uploaded_by
-        WHERE tp.id = ?
-        LIMIT 1
-      `,
-      [photoId],
-    )) as [GalleryPhotoRowPacket[], unknown];
-
-    return mapGalleryPhotoRow(rows[0]!);
+    return readPhoto(updated.affectedRows === 0);
   }
 
   async deletePhoto(photoId: string) {
     const pool = this.poolFactory();
-    await pool.execute(
+    const [deleted] = await pool.execute<ResultSetHeader>(
       `
-        DELETE FROM ${this.tables.tempPhotos}
-        WHERE id = ?
+        DELETE tp FROM ${this.tables.tempPhotos} tp
+        JOIN ${this.tables.actual} a ON a.id = tp.actual_id
+        WHERE tp.id = ? AND COALESCE(a.submitted_to_ledger, 0) = 0
       `,
       [photoId],
     );
+    if (deleted.affectedRows === 0) throw new Error("PHOTO_MUTATION_LOCKED");
   }
 }

@@ -596,7 +596,7 @@ describe("monitoring routes", () => {
   test("returns a conflict when historical unbilled actual cannot enter the ledger", async () => {
     let receivedActualId: string | undefined;
     const fetchHandler = createApiFetchHandler({
-      authService: createStubAuthService(sampleSession),
+      authService: createStubAuthService({ ...sampleSession, user: { ...sampleUser, permissions: [...sampleUser.permissions, "TASK_CHECKPOINT"] } }),
       monitoringService: {
         ...createStubMonitoringService(),
         async submitActualToLedger(_session, actualId) {
@@ -616,5 +616,18 @@ describe("monitoring routes", () => {
     expect(response.status).toBe(409);
     expect(body.success).toBe(false);
     expect(body.errorCode).toBe("HISTORICAL_UNBILLED_LEDGER_FORBIDDEN");
+  });
+
+  test("read-only monitoring access cannot write the ledger", async () => {
+    let called = false;
+    const handler = createApiFetchHandler({
+      authService: createStubAuthService(sampleSession),
+      monitoringService: { ...createStubMonitoringService(), async submitActualToLedger() { called = true; return { ledgerId: "L", alreadySubmitted: false }; } },
+    });
+    const response = await handler(new Request("http://localhost/api/monitoring/actual/ACT/ledger", {
+      method: "POST", headers: { cookie: `${SESSION_COOKIE_NAME}=session:SM-03.004:session-1` },
+    }));
+    expect(response.status).toBe(403);
+    expect(called).toBe(false);
   });
 });

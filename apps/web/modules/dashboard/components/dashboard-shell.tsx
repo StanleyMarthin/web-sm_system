@@ -4,10 +4,10 @@ import type { AuthUser } from "@smsystem/contracts/auth";
 import type { DashboardSummaryPayload } from "@smsystem/contracts/dashboard";
 import type { CalendarDayOverride } from "@smsystem/contracts/calendar";
 import type { IssueRecord } from "@smsystem/contracts/issue";
-import type { JobPlanRecord } from "@smsystem/contracts/job-plan";
 import type { QcQueueRecord } from "@smsystem/contracts/qc";
 import {
   ArrowRight,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
 } from "lucide-react";
@@ -18,6 +18,8 @@ import { useEffect, useMemo, useState } from "react";
 import type { DashboardFilterParams } from "@/shared/api/dashboard/dashboard";
 import type { PlanningWorkspacePayload } from "@/shared/api/planning/planning";
 import { SearchableSelect } from "@/shared/ui/compact";
+import { DashboardMonitoringControl, useDashboardWorkData } from "./dashboard-monitoring-control";
+import { buildDashboardWorkHours, type DashboardWorkDivision, type DashboardWorkType } from "./dashboard-monitoring";
 import { getCalendarDayState } from "./dashboard-calendar";
 
 interface DashboardShellProps {
@@ -28,11 +30,8 @@ interface DashboardShellProps {
   qcQueue?: QcQueueRecord[];
   qcRework?: QcQueueRecord[];
   issueLogRows?: IssueRecord[];
-  jobPlanRows?: JobPlanRecord[];
   holidayOverrides?: CalendarDayOverride[];
 }
-
-type SpkWorkType = "all" | "normal" | "lembur";
 
 type QcDivisionRow = {
   divisionName: string;
@@ -46,32 +45,6 @@ type IssueDivisionRow = {
   divisionName: string;
   issueCount: number;
   issues: IssueRecord[];
-};
-
-type TaskMonitoringRow = {
-  divisionId: number;
-  divisionName: string;
-  belumMulai: number;
-  pending: number;
-  berjalan: number;
-  submit: number;
-  done: number;
-  totalTasks: number;
-  performancePct: number;
-};
-
-type SpkDivisionRow = {
-  divisionId: number;
-  divisionName: string;
-  units: Array<{
-    planId: string;
-    unitName: string;
-    targetHours: number;
-    actualHours: number;
-    workType: "normal" | "lembur";
-  }>;
-  totalTarget: number;
-  totalActual: number;
 };
 
 type CalRow = {
@@ -310,211 +283,22 @@ function getIssueRows(issueLogRows: IssueRecord[]) {
   return [...map.values()].sort((left, right) => right.issueCount - left.issueCount);
 }
 
-function getTaskMonitoringRows(
-  planning: PlanningWorkspacePayload | null | undefined,
-  summary: DashboardSummaryPayload,
-) {
-  const allocationUnits = planning?.weeklyPlan.units ?? [];
-
-  const actualByCar = new Map(
-    (summary.unitWorkHours ?? []).map((item) => [item.carId, item.actualHours]),
-  );
-  const progressByDivision = new Map(
-    (summary.divisionKpis ?? []).map((row) => [row.divisionId, row.avgProgressPercent]),
-  );
-
-  type DivisionAccum = {
-    divisionId: number;
-    divisionName: string;
-    units: Array<{
-      carId: string;
-      allocatedHours: number;
-      actualHours: number;
-      materialStatus: string;
-    }>;
-  };
-
-  const divisionMap = new Map<number, DivisionAccum>();
-
-  for (const unit of allocationUnits) {
-    const divisionId = Number(unit.divisionId ?? 0);
-    if (!divisionId || !isTechnicalDivisionName(unit.divisionName)) continue;
-
-    if (!divisionMap.has(divisionId)) {
-      divisionMap.set(divisionId, {
-        divisionId,
-        divisionName: unit.divisionName,
-        units: [],
-      });
-    }
-
-    divisionMap.get(divisionId)?.units.push({
-      carId: unit.carId,
-      allocatedHours: unit.allocatedHours,
-      actualHours: actualByCar.get(unit.carId) ?? 0,
-      materialStatus: unit.materialStatus ?? "",
-    });
-  }
-
-  for (const division of summary.manhour?.byDivision ?? []) {
-    if (!isTechnicalDivisionName(division.divisionName)) continue;
-
-    if (!divisionMap.has(division.divisionId)) {
-      divisionMap.set(division.divisionId, {
-        divisionId: division.divisionId,
-        divisionName: division.divisionName,
-        units: [],
-      });
-    }
-  }
-
-  const rows: TaskMonitoringRow[] = [];
-
-  for (const [divisionId, division] of divisionMap.entries()) {
-    let belumMulai = 0;
-    let pending = 0;
-    let berjalan = 0;
-    let submit = 0;
-    let done = 0;
-
-    for (const unit of division.units) {
-      const progress = unit.allocatedHours > 0 ? (unit.actualHours / unit.allocatedHours) * 100 : 0;
-
-      if (unit.materialStatus === "HUNTING") pending += 1;
-      else if (unit.actualHours === 0) belumMulai += 1;
-      else if (progress >= 100) done += 1;
-      else if (progress >= 80) submit += 1;
-      else berjalan += 1;
-    }
-
-    const performancePct = clampPct(
-      progressByDivision.get(divisionId) ??
-        (division.units.length > 0
-          ? ((done + submit) / Math.max(1, division.units.length)) * 100
-          : 0),
-    );
-
-    rows.push({
-      divisionId,
-      divisionName: division.divisionName,
-      belumMulai,
-      pending,
-      berjalan,
-      submit,
-      done,
-      totalTasks: division.units.length,
-      performancePct,
-    });
-  }
-
-  return rows
-    .filter((row) => row.totalTasks > 0 || progressByDivision.has(row.divisionId))
-    .sort((left, right) => right.totalTasks - left.totalTasks || left.divisionName.localeCompare(right.divisionName));
-}
-
-function getJobPlanActualHours(row: JobPlanRecord) {
-  if (row.actualProgressPercent != null && row.actualProgressPercent > 0) {
-    return (row.targetHours * clampPct(row.actualProgressPercent)) / 100;
-  }
-
-  if (row.actualStatus === "DONE" || row.status === "DONE" || row.status === "READY_QC") {
-    return row.targetHours;
-  }
-
-  return 0;
-}
-
-function getSpkByDivision(
-  rows: JobPlanRecord[],
-  workType: SpkWorkType,
-  activeUnitName?: string | null,
-) {
-  const divisionMap = new Map<number, SpkDivisionRow>();
-
-  for (const row of rows) {
-    if (!row.divisionId || !isTechnicalDivisionName(row.divisionName)) continue;
-    if (activeUnitName && row.unitName !== activeUnitName) continue;
-
-    const unitWorkType: "normal" | "lembur" = row.isOvertime ? "lembur" : "normal";
-    if (workType !== "all" && unitWorkType !== workType) continue;
-
-    const divisionId = Number(row.divisionId);
-    if (!divisionMap.has(divisionId)) {
-      divisionMap.set(divisionId, {
-        divisionId,
-        divisionName: row.divisionName,
-        units: [],
-        totalTarget: 0,
-        totalActual: 0,
-      });
-    }
-
-    const actualHours = getJobPlanActualHours(row);
-    const division = divisionMap.get(divisionId)!;
-    division.units.push({
-      planId: row.planId,
-      unitName: row.unitName,
-      targetHours: row.targetHours,
-      actualHours,
-      workType: unitWorkType,
-    });
-    division.totalTarget += row.targetHours;
-    division.totalActual += actualHours;
-  }
-
-  return [...divisionMap.values()]
-    .filter((division) => division.units.length > 0)
-    .sort((left, right) => right.totalTarget - left.totalTarget);
-}
-
-function getUnitDeadlineProgress(rows: JobPlanRecord[]) {
-  type Accum = {
-    unitName: string;
-    actualHours: number;
-    targetHours: number;
-    jobCount: number;
-  };
-
-  const map = new Map<string, Accum>();
-
-  const ensure = (key: string, unitName: string) => {
-    const existing = map.get(key);
-    if (existing) return existing;
-
-    const created: Accum = {
-      unitName,
-      actualHours: 0,
-      targetHours: 0,
-      jobCount: 0,
-    };
-    map.set(key, created);
-    return created;
-  };
-
-  for (const row of rows) {
-    const keys = [row.draftCarId, row.unitName].filter((value): value is string => Boolean(value));
-    if (keys.length === 0) continue;
-
-    const actualHours = getJobPlanActualHours(row);
-    for (const key of keys) {
-      const target = ensure(key, row.unitName);
-      target.actualHours += actualHours;
-      target.targetHours += row.targetHours;
-      target.jobCount += 1;
-    }
-  }
-
+function getUnitDeadlineProgress(divisions: DashboardWorkDivision[]) {
   const result = new Map<string, UnitDeadlineProgress>();
-
-  for (const [key, item] of map.entries()) {
-    result.set(key, {
-      actualHours: item.actualHours,
-      targetHours: item.targetHours,
-      progressPct: clampPct(item.targetHours > 0 ? (item.actualHours / item.targetHours) * 100 : 0),
-      jobCount: item.jobCount,
-    });
+  for (const division of divisions) {
+    for (const unit of division.units) {
+      for (const key of new Set([unit.carId, unit.unitName].filter(Boolean))) {
+        const previous = result.get(key);
+        const actualHours = (previous?.actualHours ?? 0) + unit.actualMinutes / 60;
+        const targetHours = (previous?.targetHours ?? 0) + unit.targetMinutes / 60;
+        result.set(key, {
+          actualHours, targetHours,
+          progressPct: clampPct(targetHours > 0 ? actualHours / targetHours * 100 : 0),
+          jobCount: (previous?.jobCount ?? 0) + unit.planCount,
+        });
+      }
+    }
   }
-
   return result;
 }
 
@@ -810,11 +594,10 @@ export function DashboardShell({
   qcQueue = [],
   qcRework = [],
   issueLogRows = [],
-  jobPlanRows = [],
   holidayOverrides = [],
 }: DashboardShellProps) {
   const router = useRouter();
-  const [spkWorkType, setSpkWorkType] = useState<SpkWorkType>("all");
+  const [spkWorkType, setSpkWorkType] = useState<DashboardWorkType>("all");
 
   const isAllAccess = currentUser?.scope?.canViewAllUnits === true;
   const lockedDivisionId = !isAllAccess && currentUser?.scope?.managedDivisionIds?.length
@@ -831,6 +614,15 @@ export function DashboardShell({
   const selectedDate = filters?.date === "all" ? "" : (filters?.date?.trim() || todayStr);
   const activeDivisionId = lockedDivisionId != null ? String(lockedDivisionId) : (filters?.divisionId ?? "");
   const activeUnitId = filters?.unitId ?? "";
+  const workData = useDashboardWorkData(currentUser?.employeeId, {
+    ...filters,
+    date: filters?.date ?? summary.asOfDate,
+    divisionId: activeDivisionId || undefined,
+    unitId: activeUnitId || undefined,
+  });
+  const allWorkHours = buildDashboardWorkHours(
+    workData.current?.plans ?? [], workData.query, "all", workData.current?.observedAt,
+  );
 
   const divisions = [
     ...(planning?.divisionOptions ?? []).map((row) => ({
@@ -861,10 +653,6 @@ export function DashboardShell({
       name: row.unitName,
     })),
   ].filter((row, index, array) => array.findIndex((item) => item.id === row.id) === index);
-  const activeUnitName = activeUnitId
-    ? units.find((row) => row.id === activeUnitId)?.name ?? null
-    : null;
-
   const calendarRows: CalRow[] = [
     ...(planning?.weeklyPlan.units ?? []).map((row) => ({
       carId: row.carId,
@@ -902,12 +690,11 @@ export function DashboardShell({
     .filter((row) => row.days !== null)
     .sort((left, right) => (left.days ?? Infinity) - (right.days ?? Infinity))
     .slice(0, 5);
-  const unitDeadlineProgress = getUnitDeadlineProgress(jobPlanRows);
+  const unitDeadlineProgress = getUnitDeadlineProgress(allWorkHours);
 
-  const spkRows = getSpkByDivision(jobPlanRows, spkWorkType, activeUnitName);
+  const spkRows = spkWorkType === "all" ? allWorkHours : buildDashboardWorkHours(workData.current?.plans ?? [], workData.query, spkWorkType, workData.current?.observedAt);
   const issueRows = getIssueRows(issueLogRows);
   const qcFailRows = getQcFailRows(qcQueue, qcRework);
-  const taskRows = getTaskMonitoringRows(planning, summary);
 
   const greeting = getGreetingLabel(summary.generatedAt);
   const name = displayName(currentUser);
@@ -1140,67 +927,50 @@ export function DashboardShell({
         </div>
       </div>
 
-      {/* SPK table section */}
       <div className="px-3 pb-3">
-        <div className="border border-border bg-card">
-          <div className="flex items-center justify-between border-b border-border px-4 py-3">
-            <div className="flex gap-4">
-              {(["all", "normal", "lembur"] as SpkWorkType[]).map((type) => {
-                const label = type === "all" ? "SEMUA" : type === "normal" ? "NORMAL (SPK)" : "LEMBUR (SPL)";
-                const isActive = spkWorkType === type;
-                return (
-                  <button
-                    key={type}
-                    onClick={() => setSpkWorkType(type)}
-                    className={`font-mono text-[15px] uppercase tracking-widest ${
-                      isActive
-                        ? "border-b-2 border-primary pb-1 text-app-accent-ink"
-                        : "text-muted-foreground transition hover:text-foreground"
-                    }`}
-                  >
-                    {label}
-                  </button>
-                );
-              })}
+        <section className="border border-border bg-card" aria-labelledby="dashboard-hours-title">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
+            <h2 id="dashboard-hours-title" className="font-mono text-sm uppercase tracking-widest text-muted-foreground">Jam kerja</h2>
+            <div className="flex gap-3" aria-label="Jenis jam kerja">
+              {(["all", "normal", "lembur"] as DashboardWorkType[]).map(type => (
+                <button key={type} type="button" aria-pressed={spkWorkType === type}
+                  onClick={() => setSpkWorkType(type)}
+                  className={`min-h-11 px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 ${spkWorkType === type ? "border-b-2 border-primary font-semibold text-app-accent-ink" : "text-muted-foreground hover:text-foreground"}`}>
+                  {type === "all" ? "Semua" : type === "normal" ? "Normal" : "Lembur"}
+                </button>
+              ))}
             </div>
-            <p className="font-mono text-[15px] text-muted-foreground">
-              {selectedDate === todayStr ? "Hari ini" : "Filter"} · {fmtDate(selectedDate || todayStr)}
-            </p>
           </div>
-          
-          <div className="grid grid-cols-[140px_1fr_120px_120px] border-b border-border px-4 py-2 font-mono text-[15px] uppercase tracking-widest text-muted-foreground">
-            <div>DIVISI</div>
-            <div>UNIT</div>
-            <div>TARGET JAM</div>
-            <div>AKTUAL</div>
-          </div>
-          
-          <div className="max-h-[400px] overflow-y-auto">
-            {spkRows.map((division) => (
-              division.units.map((unit, idx) => (
-                <div key={`${division.divisionId}-${unit.planId}`} className="grid grid-cols-[140px_1fr_120px_120px] items-center border-b border-border px-4 py-2.5 hover:bg-muted">
-                  <div className="truncate pr-4 text-[15px] text-muted-foreground">
-                    {idx === 0 ? division.divisionName : ""}
-                  </div>
-                  <div className="truncate pr-4 text-[15px] font-semibold text-foreground">
-                    {unit.unitName}
-                  </div>
-                  <div className="font-mono text-[14px] text-foreground">
-                    {fmtWorkHours(unit.targetHours)}
-                  </div>
-                  <div className="font-mono text-[15px] font-semibold text-app-accent-ink">
-                    {fmtWorkHours(unit.actualHours)}
-                  </div>
-                </div>
-              ))
-            ))}
-            {spkRows.length === 0 && (
-              <div className="px-4 py-8 text-center text-[14px] text-muted-foreground">
-                Tidak ada data SPK
+          {workData.current?.error ? <p role="alert" className="px-4 py-4 text-sm text-destructive">{workData.current.error}</p>
+            : !workData.current?.plans ? <p role="status" className="px-4 py-4 text-sm text-muted-foreground">Memuat jam aktual...</p>
+            : <>
+              <div className="grid grid-cols-[minmax(0,1fr)_90px_90px_20px] gap-2 border-b border-border px-4 py-2 text-xs text-muted-foreground sm:grid-cols-[minmax(0,1fr)_120px_120px_20px]">
+                <span>Divisi / unit</span><span className="text-right">Target jam</span><span className="text-right">Aktual</span><span />
               </div>
-            )}
-          </div>
-        </div>
+              <div className="max-h-[400px] overflow-y-auto">
+                {spkRows.map(division => (
+                  <details key={`${spkWorkType}-${division.divisionId}`} className="group border-b border-border last:border-b-0">
+                    <summary className="grid min-h-11 cursor-pointer list-none grid-cols-[minmax(0,1fr)_90px_90px_20px] items-center gap-2 px-4 py-3 text-sm hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50 sm:grid-cols-[minmax(0,1fr)_120px_120px_20px] [&::-webkit-details-marker]:hidden">
+                      <span className="min-w-0 truncate font-semibold" title={division.divisionName}>{division.divisionName}</span>
+                      <span className="text-right font-mono tabular-nums">{fmtWorkHours(division.targetMinutes / 60)}</span>
+                      <span className="text-right font-mono font-semibold tabular-nums text-app-accent-ink">{fmtWorkHours(division.actualMinutes / 60)}</span>
+                      <ChevronDown className="h-4 w-4 text-muted-foreground transition-transform group-open:rotate-180" aria-hidden="true" />
+                    </summary>
+                    <ul aria-label={`Rincian unit ${division.divisionName}`} className="border-t border-border bg-muted/30">
+                      {division.units.map(unit => (
+                        <li key={unit.carId} className="grid grid-cols-[minmax(0,1fr)_90px_90px_20px] items-center gap-2 px-4 py-3 text-sm sm:grid-cols-[minmax(0,1fr)_120px_120px_20px]">
+                          <span className="min-w-0 pl-3"><span className="block break-words">{unit.unitName}</span><span className="text-xs text-muted-foreground">{unit.planCount} tugas</span></span>
+                          <span className="text-right font-mono tabular-nums">{fmtWorkHours(unit.targetMinutes / 60)}</span>
+                          <span className="text-right font-mono tabular-nums text-app-accent-ink">{fmtWorkHours(unit.actualMinutes / 60)}</span><span />
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                ))}
+                {spkRows.length === 0 && <p className="px-4 py-8 text-center text-sm text-muted-foreground">Belum ada jam kerja pada filter ini.</p>}
+              </div>
+            </>}
+        </section>
       </div>
 
       <div className="grid gap-3 px-3 pb-3 xl:grid-cols-2">
@@ -1285,66 +1055,7 @@ export function DashboardShell({
       </div>
 
       <div className="px-3 pb-3">
-        <div className="border border-border bg-card">
-          <SectionHeader eyebrow="CONTROL MONITORING PER DIVISI" />
-          <div className="grid grid-cols-[minmax(150px,1fr)_80px_80px_80px_80px_80px_140px] border-b border-border px-4 py-2 font-mono text-[15px] uppercase tracking-widest text-muted-foreground">
-            <div>DIVISI</div>
-            <div className="text-center">BLM MULAI</div>
-            <div className="text-center">PENDING</div>
-            <div className="text-center">BERJALAN</div>
-            <div className="text-center">SUBMIT</div>
-            <div className="text-center">DONE</div>
-            <div>PERFORMA</div>
-          </div>
-          <div>
-            {taskRows.map((row) => {
-              const renderBadge = (count: number, type: 'amber' | 'sky' | 'plain') => {
-                if (count === 0) return <span className="text-muted-foreground">0</span>;
-                if (type === 'plain') return <span className="font-mono text-foreground">{count}</span>;
-                const classes = type === 'amber' 
-                  ? 'border-primary/25 bg-primary/15 text-app-accent-ink'
-                  : 'border-info/25 bg-info/15 text-info';
-                return <span className={`inline-block border px-2 py-0.5 font-mono text-[15px] font-bold ${classes}`}>{count}</span>;
-              };
-
-              let perfColor = "bg-success";
-              let perfText = "text-success";
-              if (row.performancePct < 50) {
-                perfColor = "bg-destructive";
-                perfText = "text-destructive";
-              } else if (row.performancePct < 80) {
-                perfColor = "bg-primary";
-                perfText = "text-app-accent-ink";
-              }
-
-              return (
-                <div key={row.divisionId} className="grid grid-cols-[minmax(150px,1fr)_80px_80px_80px_80px_80px_140px] items-center border-b border-border px-4 py-2.5 hover:bg-muted">
-                  <div className="truncate pr-4 text-[15px] text-foreground">
-                    {row.divisionName}
-                  </div>
-                  <div className="text-center">{renderBadge(row.belumMulai, 'amber')}</div>
-                  <div className="text-center">{renderBadge(row.pending, 'amber')}</div>
-                  <div className="text-center">{renderBadge(row.berjalan, 'sky')}</div>
-                  <div className="text-center">{renderBadge(row.submit, 'sky')}</div>
-                  <div className="text-center">{renderBadge(row.done, 'plain')}</div>
-                  <div className="flex items-center gap-3">
-                    <span className={`w-10 font-mono text-[15px] font-bold ${perfText}`}>
-                      {fmtPct(row.performancePct)}
-                    </span>
-                    <div className="h-1 w-16 bg-border">
-                      <div className={`h-1 ${perfColor}`} style={{ width: `${clampPct(row.performancePct)}%` }} />
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-            {taskRows.length === 0 && (
-              <div className="px-4 py-6 text-center text-[14px] text-muted-foreground">
-                Belum ada data monitoring
-              </div>
-            )}
-          </div>
-        </div>
+        {currentUser ? <DashboardMonitoringControl data={workData} /> : null}
       </div>
     </div>
   );

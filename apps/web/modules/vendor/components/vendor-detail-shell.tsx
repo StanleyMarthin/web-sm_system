@@ -12,6 +12,7 @@ import {
   updateVendorStatus,
 } from "@/shared/api/vendor/vendor";
 import { humanizeCodeLabel } from "@/shared/format/humanize";
+import { PanelMediaGallery } from "@/modules/units/components/panel-media-gallery";
 
 interface VendorDetailShellProps {
   ticket: VendorRecord;
@@ -136,6 +137,10 @@ export function VendorDetailShell({
           helper={`Risk score ${ticket.riskScore}`}
         />
       </section>
+
+      <div className="border border-border bg-card p-4">
+        <PanelMediaGallery key={ticket.wovId} vendorId={ticket.wovId} />
+      </div>
 
       <section className="rounded-[28px] border border-white/[0.06] bg-card p-6 shadow-[0_0_0_1px_rgba(255,255,255,0.02)]">
         <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">

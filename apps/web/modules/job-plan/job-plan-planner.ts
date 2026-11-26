@@ -10,6 +10,7 @@ import type {
 import { jobPlanCountdownOptionSchema, jobPlanEmployeeOptionSchema, jobPlanJobTypeOptionSchema, jobPlanPanelOptionSchema, type JobPlanDraftRecord, type JobPlanRecord } from "@smsystem/contracts/job-plan";
 import { breakMinutesForJobPlanDate, breakStartMinutesForJobPlanDate, buildJobPlanScheduleSegments } from "@smsystem/contracts/job-plan-schedule";
 import type { z } from "zod";
+import { humanizeCodeLabel } from "@/shared/format/humanize";
 import { parseSmsDate, parseSmsDurationMinutes, parseSmsTime } from "@/shared/datagrid/parsers";
 
 export type JobPlanCountdownOption = z.infer<typeof jobPlanCountdownOptionSchema>;
@@ -26,22 +27,29 @@ export function jobActualQcLabel(actual?: JobPlanRecord): string | null {
 }
 
 export function jobActualWorkStatus(row: JobPlanRuntimeDisplayRow) {
+  if (row.executionState === "RUNNING") return "ONPROGRESS";
   if (row.executionStatus === "cancel") return "CANCEL";
   if (row.approvalState === "APPROVED" && row.executionState === "NOT_STARTED") return "PLAN";
-  if (row.executionState === "RUNNING") return "ONPROGRESS";
   if (row.executionState === "HOLD") return row.actualStartAt || row.accumulatedWorkMinutes > 0 ? "JEDA" : "PENDING";
-  if (row.executionStatus === "onprogress") return "ONPROGRESS";
-  if (row.executionState === "FINISHED_PENDING_VALIDATION") return "READY_QC";
-  if (row.executionState === "VALIDATED") return "DONE";
+  if (["FINISHED_PENDING_VALIDATION", "VALIDATED"].includes(row.executionState)) {
+    if (row.executionStatus === "done") return "DONE";
+    if (row.executionStatus === "onprogress") return "ONPROGRESS";
+    return row.progressPercent === 100 ? "DONE" : "ONPROGRESS";
+  }
   return row.executionState;
 }
 
+export function jobActualWorkLabel(row: JobPlanRuntimeDisplayRow): string {
+  if (row.executionState === "RUNNING") return "Sedang dikerjakan";
+  const status = jobActualWorkStatus(row);
+  return status === "ONPROGRESS" ? "On Progress" : humanizeCodeLabel(status);
+}
+
 export function jobActualQcStatus(row: JobPlanRuntimeDisplayRow, actual?: JobPlanRecord) {
-  if (row.executionStatus === "cancel" || row.executionStatus === "onprogress") return "Belum QC";
+  if (jobActualWorkStatus(row) !== "DONE") return "-";
   const inspection = jobActualQcLabel(actual);
   if (inspection) return inspection;
-  if (["READY_QC", "DONE"].includes(jobActualWorkStatus(row))) return "Menunggu QC";
-  return "Belum QC";
+  return "Menunggu QC";
 }
 
 export interface JobPlanRuntimePlannerDraft {
@@ -84,6 +92,9 @@ export interface JobPlanRuntimeManualExecutionDraft {
   actualFinish: string;
   breakMinutesText: string;
   status: "pending" | "on_progress" | "done";
+  correctActual?: boolean;
+  commandId?: string;
+  noteText?: string;
   progressText: string;
   error: string | null;
 }
@@ -130,6 +141,7 @@ export interface JobPlanRuntimeDisplayRow {
   accumulatedWorkMinutes: number;
   persistedWorkMinutes: number;
   unverifiedWorkMinutes: number;
+  hasMonitoring?: boolean | null;
   monitoringHistory: Array<{
     sequence: number;
     time: string | null;
@@ -317,6 +329,16 @@ export function minutesToTime(value: number) {
   return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
 }
 
+export function jobPlanEmployeeName(label: string, employeeId: string) {
+  const prefix = `${employeeId} · `;
+  return label.startsWith(prefix) ? label.slice(prefix.length).trim() : label;
+}
+
+export function timeFromDateTime(value: string) {
+  const time = value.includes("T") ? value.split("T")[1] : value.split(" ")[1] ?? value;
+  return time?.slice(0, 5) ?? "";
+}
+
 export function minutesToDuration(value: number) {
   const safeValue = Math.max(0, value);
   const hour = Math.floor(safeValue / 60);
@@ -418,7 +440,7 @@ export function jobPlanElapsedMinutesFrom(startedAt: string | null | undefined, 
   return Math.max(0, Math.floor((now.getTime() - started.getTime()) / 60000));
 }
 
-export function liveJobPlanActualMinutes(row: JobPlanRuntimeDisplayRow, now = new Date()) {
+export function liveJobPlanActualMinutes(row: Pick<JobPlanRuntimeDisplayRow, "isLiveProjected" | "executionState" | "accumulatedWorkMinutes" | "activeSegmentStartedAt">, now = new Date()) {
   if (row.isLiveProjected) return row.accumulatedWorkMinutes;
   if (row.executionState !== "RUNNING") return row.accumulatedWorkMinutes;
   return row.accumulatedWorkMinutes + jobPlanElapsedMinutesFrom(row.activeSegmentStartedAt, now);
@@ -522,7 +544,7 @@ export function toJobPlanRuntimeDisplayRows(
     const divisionName = countdown?.divisionName ?? item.division_name ?? employee?.divisionName ?? "-";
     const unitName = countdown?.unitName ?? item.unit_name ?? item.car_id ?? "-";
     const panelName = countdown?.panelName ?? item.panel_name ?? "-";
-    const employeeName = employee?.label ?? item.employee_name ?? item.employee_id ?? "-";
+    const employeeName = jobPlanEmployeeName(employee?.label ?? item.employee_name ?? item.employee_id ?? "-", item.employee_id ?? "");
     return {
       clientId: `plan-${item.plan_id}`,
       isNew: false,
@@ -567,6 +589,7 @@ export function toJobPlanRuntimeDisplayRows(
       accumulatedWorkMinutes: item.accumulated_work_minutes,
       persistedWorkMinutes: item.persisted_work_minutes,
       unverifiedWorkMinutes: item.unverified_work_minutes,
+      hasMonitoring: item.has_monitoring,
       monitoringHistory: (item.monitoring_history ?? []).map((entry) => ({
         sequence: entry.sequence,
         time: entry.time ?? null,
@@ -620,7 +643,7 @@ export function toJobPlanDraftDisplayRows(
       initialFinding: "",
       instructionText: draft.instructionText || draft.note || "",
       employeeId: draft.assignedUserId,
-      employeeName: employee?.label ?? draft.assignedUserName,
+      employeeName: jobPlanEmployeeName(employee?.label ?? draft.assignedUserName, draft.assignedUserId),
       divisionName: countdown?.divisionName ?? draft.divisionName,
       taskDate: draft.taskDate,
       startTime: draft.startTime ?? "-",

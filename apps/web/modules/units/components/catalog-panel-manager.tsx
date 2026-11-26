@@ -2,8 +2,8 @@
 
 import type { CatalogComponent } from "@smsystem/contracts/unit-catalog";
 import type { ColDef } from "ag-grid-community";
-import { AllCommunityModule, ModuleRegistry } from "ag-grid-community";
-import { AgGridReact } from "ag-grid-react";
+import type { AgGridReact } from "ag-grid-react";
+import { SmsAgGridCore } from "@/shared/datagrid/sms-ag-grid";
 import { Save, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -24,8 +24,6 @@ import {
 } from "@/shared/api/units/unit-catalog";
 import { ActionButton, SectionCard } from "@/shared/ui/compact";
 import { useSweetAlert } from "@/shared/ui/sweet-alert";
-
-ModuleRegistry.registerModules([AllCommunityModule]);
 
 interface CatalogPanelManagerProps {
   unitId: string;
@@ -317,7 +315,7 @@ export function CatalogPanelManager({ unitId, components, onClose, onSaved }: Ca
           event.clipboardData.setData("text/plain", catalogPanelRowsToClipboardTsv(getRowsForCopy()));
         }}
       >
-        <AgGridReact<CatalogPanelDraftRow>
+        <SmsAgGridCore<CatalogPanelDraftRow>
           ref={gridRef}
           rowData={rows}
           columnDefs={columnDefs}

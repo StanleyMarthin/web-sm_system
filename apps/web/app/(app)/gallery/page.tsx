@@ -34,10 +34,12 @@ async function GalleryPageContent({ searchParams }: GalleryPageProps) {
         : resolvedSearchParams.date) ?? getTodayJakarta(),
   };
 
-  const [{ user, status: userStatus }, { payload, status }] = await Promise.all([
-    fetchCurrentUser(cookieHeader),
-    fetchGalleryGrid(cookieHeader, effectiveSearchParams),
-  ]);
+  const [{ user, status: userStatus }, { payload, status }] = await Promise.all(
+    [
+      fetchCurrentUser(cookieHeader),
+      fetchGalleryGrid(cookieHeader, effectiveSearchParams),
+    ],
+  );
 
   if (status === 401 || userStatus === 401) {
     redirect("/login");
@@ -56,31 +58,21 @@ async function GalleryPageContent({ searchParams }: GalleryPageProps) {
       />
     );
   }
-
-
-
   return (
-    <div className="space-y-3">
-      <div className="sr-only">
-        <h1>Galeri Pekerjaan</h1>
-        <p>
-          Cari jobdesc per hari, lihat foto kerja, lalu rapikan upload atau keterangan
-          fotonya dari satu halaman.
-        </p>
-      </div>
-
-      <GalleryShell
-        rows={payload.data}
-        meta={payload.meta}
-        state={payload.query}
-        references={payload.references}
-        canManagePhotos={user.permissions.includes(permissionCodes.galleryPhotoManage)}
-        canDownloadPhotos={user.permissions.includes(permissionCodes.galleryDownload)}
-      />
-    </div>
+    <GalleryShell
+      rows={payload.data}
+      meta={payload.meta}
+      state={payload.query}
+      references={payload.references}
+      canManagePhotos={user.permissions.includes(
+        permissionCodes.galleryPhotoManage,
+      )}
+      canDownloadPhotos={user.permissions.includes(
+        permissionCodes.galleryDownload,
+      )}
+    />
   );
 }
-
 
 export default function GalleryPage(props: GalleryPageProps) {
   return <GalleryPageContent {...props} />;

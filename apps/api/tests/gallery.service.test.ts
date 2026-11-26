@@ -93,6 +93,7 @@ function clearGalleryUploadEnv(): void {
 }
 
 class InMemoryGalleryRepository implements GalleryRepository {
+  context = { ...sampleContext };
   createdPayload: Record<string, unknown> | null = null;
   updatedPayload: Record<string, unknown> | null = null;
   deletedPhotoId: string | null = null;
@@ -144,7 +145,7 @@ class InMemoryGalleryRepository implements GalleryRepository {
   }
 
   async getActualContext() {
-    return sampleContext;
+    return this.context;
   }
 
   async listPhotosByActualId() {
@@ -237,6 +238,34 @@ class InMemoryGalleryRepository implements GalleryRepository {
 }
 
 describe("DefaultGalleryService", () => {
+  test("uploads exact bytes through trusted storage ticket and preserves attachment nonce", async () => {
+    installGalleryUploadEnv();
+    const originalFetch = global.fetch;
+    const repository = new InMemoryGalleryRepository();
+    let forwarded: { url: string; init?: RequestInit } | null = null;
+    global.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => { forwarded = { url: String(url), init }; return new Response(null, { status: 200 }); }) as typeof fetch;
+    const service = new DefaultGalleryService(repository, { async createTicket(input) { return { uploadUrl: "https://signed.example/trusted", publicUrl: `https://pub.example/${input.objectKey}`, objectKey: input.objectKey }; } }, { async log() {} });
+    const bytes = new Uint8Array([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+    const input = { actualId: "ACT-1", photoType: "PROCESS" as const, filename: "test.png", contentType: "image/png", bytes };
+    try {
+      const result = await service.uploadFile(sampleSession, input);
+      expect(forwarded!.url).toBe("https://signed.example/trusted");
+      expect(forwarded!.init?.method).toBe("PUT");
+      expect(forwarded!.init?.headers).toEqual({ "Content-Type": "image/png" });
+      expect(forwarded!.init?.body).toEqual(bytes);
+      expect(forwarded!.init?.redirect).toBe("error");
+      expect((await service.createPhoto(sampleSession, { actualId: "ACT-1", photoType: "PROCESS", photoUrl: result.publicUrl })).photoId).toBe("PHOTO-2");
+      global.fetch = (async () => new Response(null, { status: 500 })) as typeof fetch;
+      await expect(service.uploadFile(sampleSession, input)).rejects.toThrow("GALLERY_UPLOAD_FAILED");
+      await expect(service.uploadFile(sampleSession, { ...input, bytes: new Uint8Array([1,2,3]) })).rejects.toThrow("INVALID_IMAGE_BYTES");
+      repository.context.submittedToLedger = true;
+      await expect(service.uploadFile(sampleSession, input)).rejects.toThrow("PHOTO_MUTATION_LOCKED");
+      repository.context.submittedToLedger = false;
+      const missing: GalleryRepository = { ...repository, getActualContext: async () => null } as unknown as GalleryRepository;
+      const scopedService = new DefaultGalleryService(missing, { async createTicket() { throw new Error("must not upload missing actual"); } }, { async log() {} });
+      await expect(scopedService.uploadFile(sampleSession, input)).rejects.toThrow("ACTUAL_NOT_FOUND");
+    } finally { global.fetch = originalFetch; }
+  });
   beforeEach(() => {
     installGalleryUploadEnv();
   });
@@ -402,5 +431,20 @@ describe("DefaultGalleryService", () => {
       photoUrl: "https://example.com/file.mp4",
       caption: null,
     })).rejects.toThrow("INVALID_EXTERNAL_MEDIA_URL");
+  });
+
+  test("rejects changes to leftover TEMP photos after the actual becomes final", async () => {
+    const repository = new InMemoryGalleryRepository();
+    repository.context.submittedToLedger = true;
+    const service = new DefaultGalleryService(repository, {
+      async createTicket() { throw new Error("must not upload"); },
+    }, { async log() { throw new Error("must not audit a rejected mutation"); } });
+
+    await expect(service.updatePhoto(sampleSession, "PHOTO-1", { caption: "changed" }))
+      .rejects.toThrow("PHOTO_MUTATION_LOCKED");
+    await expect(service.deletePhoto(sampleSession, "PHOTO-1"))
+      .rejects.toThrow("PHOTO_MUTATION_LOCKED");
+    expect(repository.updatedPayload).toBeNull();
+    expect(repository.deletedPhotoId).toBeNull();
   });
 });

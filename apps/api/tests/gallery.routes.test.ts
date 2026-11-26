@@ -66,6 +66,9 @@ function createStubAuthService(session: WebSession): AuthService {
 
 function createStubGalleryService(): GalleryService {
   return {
+    async uploadFile(_session, input) {
+      return { publicUrl: `https://pub.example/${input.actualId}/${input.filename}`, objectKey: input.filename };
+    },
     async listGallery() {
       return {
         data: [
@@ -211,6 +214,22 @@ function createStubGalleryService(): GalleryService {
 }
 
 describe("gallery routes", () => {
+  test("relays bounded raw files with gallery manage permission", async () => {
+    const service = createStubGalleryService();
+    let received: Parameters<GalleryService["uploadFile"]>[1] | null = null;
+    service.uploadFile = async (_session, input) => { received = input; return { publicUrl: "https://pub.example/photo.png", objectKey: "photo.png" }; };
+    const handler = createApiFetchHandler({ authService: createStubAuthService(sampleSession), galleryService: service });
+    const request = (headers: Record<string, string> = {}, body = new Uint8Array([1, 2, 3])) => new Request("http://localhost/api/gallery/upload?actualId=ACT-1&photoType=PROCESS&filename=photo.png", { method: "POST", headers: { "content-type": "image/png", ...headers }, body });
+    expect((await handler(request())).status).toBe(200);
+    expect(received).toMatchObject({ actualId: "ACT-1", photoType: "PROCESS", filename: "photo.png", contentType: "image/png" });
+    expect(Array.from(received!.bytes)).toEqual([1, 2, 3]);
+    expect((await handler(request({ "content-length": "10485761" }))).status).toBe(413);
+    expect((await handler(request({}, new Uint8Array(10 * 1024 * 1024 + 1)))).status).toBe(413);
+    expect((await handler(request({ "content-type": "text/html" }))).status).toBe(400);
+    expect((await handler(request({ "content-length": "4" }))).status).toBe(400);
+    const restricted = createApiFetchHandler({ authService: createStubAuthService({ ...sampleSession, user: { ...sampleUser, permissions: [permissionCodes.galleryView] } }), galleryService: service });
+    expect((await restricted(request())).status).toBe(403);
+  });
   test("lists gallery rows, opens photo detail, and mutates photos", async () => {
     const fetchHandler = createApiFetchHandler({
       authService: createStubAuthService(sampleSession),

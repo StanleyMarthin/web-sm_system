@@ -35,6 +35,7 @@
     "./unit-catalog": "./src/units/unit-catalog.ts",
     "./unit-bom": "./src/units/unit-bom.ts",
     "./unit-panel": "./src/units/unit-panel.ts",
+    "./panel-media": "./src/units/panel-media.ts",
     "./workflow-layout": "./src/workflow-layout/workflow-layout.ts"
   }
 }

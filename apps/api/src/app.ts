@@ -33,7 +33,7 @@ import {
   handleProfilePasswordRoute,
 } from "@/routes/users/users.routes";
 import { DefaultUsersService, type UsersService } from "@/services/users/users.service";
-import { handleImageProxyRoute } from "@/routes/proxy/proxy.routes";
+import { handleImageProxyRoute, handleMediaProxyRoute } from "@/routes/proxy/proxy.routes";
 import { handleNotificationsRoute } from "@/routes/notifications/notification.routes";
 import {
   handlePermissionsListRoute,
@@ -74,6 +74,8 @@ import {
   handleUnitReferencesRoute,
 } from "@/routes/units/units.routes";
 import { DefaultUnitsService, type UnitsService } from "@/services/units/units.service";
+import { handlePanelMediaRoute, handlePanelMediaUploadRoute, handleVendorMediaRoute } from "@/routes/units/panel-media.routes";
+import { DefaultPanelMediaService, type PanelMediaService } from "@/services/units/panel-media.service";
 import {
   handleCatalogComponentPanelsRoute,
   handleCatalogComponentPanelsBatchRoute,
@@ -278,6 +280,8 @@ import {
   DefaultMonitoringService,
   type MonitoringService,
 } from "@/services/monitoring/monitoring.service";
+import { handleWorkHoursRoute, handleWorkHoursControlSaveRoute, handleWorkHoursControlDeleteRoute, handleMonitoringHistoryRoute } from "@/routes/monitoring/work-hours.routes";
+import { DefaultWorkHoursService, type WorkHoursService } from "@/services/monitoring/work-hours.service";
 import {
   handleQcDetailRoute,
   handleQcFinalChecklistApproveRoute,
@@ -380,6 +384,7 @@ import {
   handleGalleryPhotosRoute,
   handleGalleryUpdatePhotoRoute,
   handleGalleryUploadTicketRoute,
+  handleGalleryUploadRoute,
 } from "@/routes/gallery/gallery.routes";
 import {
   DefaultGalleryService,
@@ -402,6 +407,7 @@ export interface AppDependencies extends HealthDependencies {
   usersService?: UsersService;
   rolesService?: RolesService;
   unitsService?: UnitsService;
+  panelMediaService?: PanelMediaService;
   unitCatalogService?: UnitCatalogService;
   countdownService?: CountdownService;
   jobPlanService?: JobPlanService;
@@ -410,6 +416,7 @@ export interface AppDependencies extends HealthDependencies {
   prService?: PrService;
   vendorService?: VendorService;
   monitoringService?: MonitoringService;
+  workHoursService?: WorkHoursService;
   issuesService?: IssuesService;
   calendarService?: CalendarService;
   planningService?: WeeklyPlanningService;
@@ -499,6 +506,7 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     createSessionSynchronizer(),
   );
   const getUnitsService = () => dependencies.unitsService ?? new DefaultUnitsService();
+  const getPanelMediaService = () => dependencies.panelMediaService ?? new DefaultPanelMediaService();
   const getUnitCatalogService = () =>
     dependencies.unitCatalogService ?? new UnitCatalogService();
   const getCountdownService = () =>
@@ -512,6 +520,7 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     dependencies.vendorService ?? new DefaultVendorService();
   const getMonitoringService = () =>
     dependencies.monitoringService ?? new DefaultMonitoringService();
+  const getWorkHoursService = () => dependencies.workHoursService ?? new DefaultWorkHoursService();
   const getIssuesService = () => dependencies.issuesService ?? new DefaultIssuesService();
   const getCalendarService = () =>
     dependencies.calendarService ?? new DefaultCalendarService();
@@ -553,6 +562,7 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
 
     // Utilities
     { method: "GET", pattern: "/api/proxy/image", handler: (request) => handleImageProxyRoute(request, getAuthService()) },
+    { method: "GET", pattern: "/api/proxy/media", handler: (request) => handleMediaProxyRoute(request, getAuthService()) },
     { method: "GET", pattern: "/api/notifications", handler: (request) => handleNotificationsRoute(request, getAuthService()) },
 
     // Users
@@ -606,6 +616,10 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     { method: "POST", pattern: "/api/job-plan-runtime", handler: (request) => handleJobPlanRuntimeProxyRoute(request, "", getAuthService()) },
 
     // Monitoring
+    { method: "GET", pattern: "/api/monitoring/history", handler: (request) => handleMonitoringHistoryRoute(request, getAuthService(), getWorkHoursService()) },
+    { method: "GET", pattern: "/api/monitoring/work-hours", handler: (request) => handleWorkHoursRoute(request, getAuthService(), getWorkHoursService()) },
+    { method: "PUT", pattern: "/api/monitoring/work-hours/control", handler: (request) => handleWorkHoursControlSaveRoute(request, getAuthService(), getWorkHoursService()) },
+    { method: "DELETE", pattern: /^\/api\/monitoring\/work-hours\/control\/([^/]+)$/, handler: (request, match) => handleWorkHoursControlDeleteRoute(request, match![1], getAuthService(), getWorkHoursService()) },
     { method: "GET", pattern: "/api/monitoring/today", handler: (request) => handleMonitoringTodayRoute(request, getAuthService(), getMonitoringService()) },
     { method: "GET", pattern: "/api/monitoring/division", handler: (request) => handleMonitoringDivisionRoute(request, getAuthService(), getMonitoringService()) },
     { method: "GET", pattern: "/api/monitoring/unit", handler: (request) => handleMonitoringUnitRoute(request, getAuthService(), getMonitoringService()) },
@@ -624,6 +638,7 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     // Gallery
     { method: "GET", pattern: "/api/gallery", handler: (request) => handleGalleryListRoute(request, getAuthService(), getGalleryService()) },
     { method: "GET", pattern: "/api/gallery/upload-ticket", handler: (request) => handleGalleryUploadTicketRoute(request, getAuthService(), getGalleryService()) },
+    { method: "POST", pattern: "/api/gallery/upload", handler: (request) => handleGalleryUploadRoute(request, getAuthService(), getGalleryService()) },
     { method: "POST", pattern: "/api/gallery/photos", handler: (request) => handleGalleryCreatePhotoRoute(request, getAuthService(), getGalleryService()) },
 
     // Calendar
@@ -871,6 +886,10 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     { method: "DELETE", pattern: /^\/api\/units\/([^/]+)\/media\/([^/]+)$/, handler: (request, match) => handleUnitMediaDetailRoute(request, match![1], match![2], getAuthService(), getUnitsService()) },
     { method: "GET", pattern: /^\/api\/units\/([^/]+)\/workspace$/, handler: (request, match) => handleUnitWorkspaceRoute(request, match![1], getAuthService(), getUnitsService()) },
     { method: "GET", pattern: /^\/api\/units\/([^/]+)\/bom$/, handler: (request, match) => handleUnitBomRoute(request, match![1], getAuthService(), getUnitsService()) },
+    { method: "GET", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)\/media$/, handler: (request, match) => handlePanelMediaRoute(request, match![1], Number(match![2]), getAuthService(), getPanelMediaService()) },
+    { method: "POST", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)\/media$/, handler: (request, match) => handlePanelMediaRoute(request, match![1], Number(match![2]), getAuthService(), getPanelMediaService()) },
+    { method: "POST", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)\/media\/upload$/, handler: (request, match) => handlePanelMediaUploadRoute(request, match![1], Number(match![2]), getAuthService(), getPanelMediaService()) },
+    { method: "GET", pattern: /^\/api\/vendor\/([^/]+)\/media$/, handler: (request, match) => handleVendorMediaRoute(request, match![1], getAuthService(), getPanelMediaService()) },
     { method: "GET", pattern: "/api/catalog/components", handler: (request) => handleCatalogComponentsRoute(request, getAuthService(), getUnitCatalogService()) },
     { method: "GET", pattern: /^\/api\/catalog\/components\/(\d+)\/panels$/, handler: (request, match) => handleCatalogComponentPanelsRoute(request, Number.parseInt(match![1], 10), getAuthService(), getUnitCatalogService()) },
     { method: "PUT", pattern: /^\/api\/catalog\/components\/(\d+)\/panels\/batch$/, handler: (request, match) => handleCatalogComponentPanelsBatchRoute(request, Number.parseInt(match![1], 10), getAuthService(), getUnitCatalogService()) },

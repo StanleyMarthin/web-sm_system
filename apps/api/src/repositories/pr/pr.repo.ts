@@ -71,7 +71,7 @@ interface PrItemRow extends RowDataPacket {
   prId: string;
   itemName: string;
   description: string | null;
-  originType: "LOKAL" | "LN";
+  originType: "LOKAL" | "LN" | null;
   qty: number | null;
   uom: string | null;
   estimatedPrice: number | null;
@@ -450,7 +450,7 @@ async function nextPrNumber(
   return `${prefix}/${String(maxSequence + 1).padStart(3, "0")}/${month}/${year}`;
 }
 
-async function assertPanelHasCountdown(
+async function assertUnitMasterPanel(
   connection: PoolConnection,
   coreDb: string,
   carId: string,
@@ -467,19 +467,6 @@ async function assertPanelHasCountdown(
   );
   if (panelRows.length === 0) {
     throw new Error("UNIT_PANEL_NOT_FOUND");
-  }
-
-  const [countdownRows] = await connection.query<RowDataPacket[]>(
-    `
-      SELECT id
-      FROM ${qualifyTable(coreDb, "sm_jobdesc_countdown")}
-      WHERE panel_id = ?
-      LIMIT 1
-    `,
-    [panelId],
-  );
-  if (countdownRows.length === 0) {
-    throw new Error("PR_REQUIRES_COUNTDOWN");
   }
 
   return Number(panelRows[0]?.id);
@@ -705,7 +692,7 @@ export class MySqlPrRepository implements PrRepository {
       await connection.beginTransaction();
       let masterPanelId: number | null = null;
       if (input.panelId) {
-        masterPanelId = await assertPanelHasCountdown(
+        masterPanelId = await assertUnitMasterPanel(
           connection,
           this.env.DB_NAME,
           input.carId,

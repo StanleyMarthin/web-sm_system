@@ -29,6 +29,7 @@ export const countdownBoardRowSchema = z.object({
   divisionName: z.string().nullable(),
   panelId: z.number().int().nullable(),
   panelName: z.string().nullable(),
+  componentName: z.string().nullable().optional(),
   sectionName: z.string().nullable(),
   taskCategory: z.string(),
   jobTypeId: z.string().nullable(),

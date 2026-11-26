@@ -127,6 +127,9 @@ const jobPlanRecordBaseSchema = z.object({
   availablePlanHours: z.number().nullable().optional(),
   remainingHours: z.number().nullable(),
   progressPercent: z.number().nullable(),
+  actualId: z.string().nullable().optional(),
+  actualSubmittedToLedger: z.boolean().optional(),
+  actualHistoricalUnbilled: z.boolean().optional(),
   actualStartTime: z.string().nullable().optional(),
   actualFinishTime: z.string().nullable().optional(),
   actualStatus: z.string().nullable().optional(),
@@ -169,6 +172,7 @@ export const jobPlanGridReferenceSchema = z.object({
 });
 
 export const jobPlanGridQuerySchema = gridQueryStateSchema.extend({
+  coreId: z.string().trim().min(1).max(64).optional(),
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).default("2026-01-01"),
   window: jobPlanWindowSchema.default("daily"),
   mode: jobPlanModeSchema.default("normal"),

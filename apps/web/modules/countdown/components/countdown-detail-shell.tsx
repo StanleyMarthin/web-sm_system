@@ -237,13 +237,6 @@ function resolveOptionValue(options: SmartSelectOption[], raw: string) {
   return options.find((option) => [option.value, option.label, option.code].filter(Boolean).some((item) => String(item).toLowerCase() === value.toLowerCase()))?.value ?? value;
 }
 
-function copyCells<TRow extends { error: string | null }>(rows: TRow[], fields: Array<keyof TRow>) {
-  return rows.map((row) => fields.map((field) => {
-    const value = row[field];
-    return value == null ? "" : String(value);
-  }).join("\t")).join("\n");
-}
-
 const FreeTextSuggestCellEditor = forwardRef(function FreeTextSuggestCellEditor<TData>(
   props: FreeTextSuggestCellEditorProps<TData>,
   ref: React.ForwardedRef<unknown>,
@@ -956,13 +949,6 @@ export function CountdownDetailShell({
     const fields: Array<keyof JobPlanDraftRow> = ["divisionId", "employeeId", "taskDate", "startTime", "durationText", "jobDescription", "note"];
     const field = event.column.getColId() as keyof JobPlanDraftRow;
 
-    if ((keyboardEvent.ctrlKey || keyboardEvent.metaKey) && keyboardEvent.key.toLowerCase() === "c") {
-      const selectedRows = event.api.getSelectedRows();
-      await navigator.clipboard?.writeText(copyCells(selectedRows.length > 0 ? selectedRows : [event.data], fields));
-      keyboardEvent.preventDefault();
-      return;
-    }
-
     if ((keyboardEvent.ctrlKey || keyboardEvent.metaKey) && keyboardEvent.key.toLowerCase() === "v") {
       const text = await navigator.clipboard?.readText();
       if (!text) return;
@@ -1004,13 +990,6 @@ export function CountdownDetailShell({
         ? ["itemName", "qty", "uom", "estimate", "targetDate", "priority", "note"]
         : ["vendorName", "picVendor", "itemName", "qty", "uom", "targetDate", "note"];
     const field = event.column.getColId() as keyof OperationalDraftRow;
-
-    if ((keyboardEvent.ctrlKey || keyboardEvent.metaKey) && keyboardEvent.key.toLowerCase() === "c") {
-      const selectedRows = event.api.getSelectedRows();
-      await navigator.clipboard?.writeText(copyCells(selectedRows.length > 0 ? selectedRows : [event.data], fields));
-      keyboardEvent.preventDefault();
-      return;
-    }
 
     if ((keyboardEvent.ctrlKey || keyboardEvent.metaKey) && keyboardEvent.key.toLowerCase() === "v") {
       const text = await navigator.clipboard?.readText();

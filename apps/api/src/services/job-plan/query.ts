@@ -105,6 +105,7 @@ export function sanitizeJobPlanGridQuery(
 
   return jobPlanGridQuerySchema.parse({
     ...gridQuery,
+    coreId: searchParams.get("coreId")?.trim() || undefined,
     sortBy,
     date,
     window,

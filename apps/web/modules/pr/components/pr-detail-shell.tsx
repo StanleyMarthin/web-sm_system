@@ -351,7 +351,7 @@ export function PrDetailShell({
                   </div>
                 </div>
               </div>
-              <span>{item.originType}</span>
+              <span>{item.originType ?? "-"}</span>
               <span>{item.qty} {item.uom}</span>
               <span>{item.vendorName ?? "-"}</span>
               <span>{item.status ?? "-"}</span>

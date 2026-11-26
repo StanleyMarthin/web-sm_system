@@ -1,11 +1,45 @@
 "use client";
 
-import { AllCommunityModule, ModuleRegistry, type ColDef } from "ag-grid-community";
+import { AllCommunityModule, ModuleRegistry, type ColDef, type GridApi } from "ag-grid-community";
 import { AgGridReact, type AgGridReactProps } from "ag-grid-react";
-import type { ReactNode } from "react";
-import { useMemo } from "react";
+import type { ReactNode, Ref } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import { getAgGridClipboardData } from "./ag-grid-clipboard";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
+
+export function SmsAgGridCore<TRow>({ onGridReady, ...props }: AgGridReactProps<TRow> & { ref?: Ref<AgGridReact<TRow>> }) {
+  const api = useRef<GridApi<TRow> | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const copy = (event: ClipboardEvent) => {
+      if (event.defaultPrevented || !event.clipboardData || window.getSelection()?.toString()) return;
+      const active = document.activeElement;
+      if (!root.current?.contains(active) && !(event.target instanceof Node && root.current?.contains(event.target))) return;
+      for (const target of [active, event.target]) {
+        if (target instanceof Element && target.closest("input, textarea, select, [role='textbox']")) return;
+        if (target instanceof HTMLElement && target.isContentEditable) return;
+      }
+      if (!api.current) return;
+      const data = getAgGridClipboardData(api.current);
+      if (!data) return;
+      event.clipboardData.setData("text/plain", data.text);
+      event.clipboardData.setData("text/html", data.html);
+      event.preventDefault();
+    };
+    document.addEventListener("copy", copy);
+    return () => document.removeEventListener("copy", copy);
+  }, []);
+  return <div ref={root} className="contents">
+    <AgGridReact<TRow>
+      {...props}
+      enableCellTextSelection={props.enableCellTextSelection ?? true}
+      ensureDomOrder={props.ensureDomOrder ?? true}
+      onGridReady={(event) => { api.current = event.api; onGridReady?.(event); }}
+      onRowClicked={(event) => { if (!window.getSelection()?.toString()) props.onRowClicked?.(event); }}
+    />
+  </div>;
+}
 
 export const smsAgGridDefaultColDef = {
   resizable: true,
@@ -54,7 +88,7 @@ export function SmsAgGrid<TRow>({
   return (
     <div className={["ag-theme-alpine sms-ag-grid w-full", heightClassName, className].filter(Boolean).join(" ")}>
       {children}
-      <AgGridReact<TRow>
+      <SmsAgGridCore<TRow>
         {...props}
         defaultColDef={resolvedDefaultColDef}
         rowHeight={rowHeight}

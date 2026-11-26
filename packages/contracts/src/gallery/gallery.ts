@@ -176,6 +176,7 @@ export type GalleryPhotoSource = z.infer<typeof galleryPhotoSourceSchema>;
 export type GalleryActualStatus = z.infer<typeof galleryActualStatusSchema>;
 export type GalleryQuery = z.infer<typeof galleryQuerySchema>;
 export type GalleryRecord = z.infer<typeof galleryRecordSchema>;
+export type GalleryReferences = z.infer<typeof galleryReferencesSchema>;
 export type GalleryPhotoRecord = z.infer<typeof galleryPhotoRecordSchema>;
 export type GalleryActualSummary = z.infer<typeof galleryActualSummarySchema>;
 export type CreateGalleryPhotoRequest = z.infer<typeof createGalleryPhotoRequestSchema>;

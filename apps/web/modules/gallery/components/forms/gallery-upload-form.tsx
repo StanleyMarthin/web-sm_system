@@ -1,139 +1,322 @@
 "use client";
 
 import type { GalleryPhotoType } from "@smsystem/contracts/gallery";
-import { zodResolver } from "@hookform/resolvers/zod";
-import { FileUp, Link2, Upload, X } from "lucide-react";
-import { useRef, useState } from "react";
-import { useForm } from "react-hook-form";
-import { z } from "zod";
+import { FileUp, Upload, X } from "lucide-react";
+import { Dialog } from "radix-ui";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { CompactInput } from "@/shared/ui/compact";
+import {
+  galleryPhotoLabels,
+  isDriveUrl,
+  validateGalleryFile,
+} from "../../gallery-media";
 
-const uploadSchema = z.object({
-  photoType: z.enum(["BEFORE", "PROCESS", "AFTER", "DEFECT"]),
-  caption: z.string().optional(),
-});
-
-export type UploadFormValues = z.infer<typeof uploadSchema>;
-
+export interface UploadFormValues {
+  photoType: GalleryPhotoType;
+  caption?: string;
+  mediaType?: "PHOTO" | "VIDEO";
+}
 interface GalleryUploadFormProps {
   isUploading: boolean;
   isDisabled: boolean;
-  defaultCaption: string;
-  onSubmit: (data: UploadFormValues & { file: File }) => void;
-  onSubmitLink?: (data: { photoType: GalleryPhotoType; caption: string; url: string }) => void;
+  defaultCaption: (photoType: GalleryPhotoType) => string;
+  submissionError?: string | null;
+  children?: ReactNode;
+  showPhotoType?: boolean;
+  classifyDriveLink?: boolean;
+  onSubmit: (
+    data: UploadFormValues & { file: File },
+  ) => void | boolean | Promise<void | boolean>;
+  onSubmitLink?: (data: {
+    photoType: GalleryPhotoType;
+    caption: string;
+    url: string;
+    mediaType: "PHOTO" | "VIDEO";
+  }) => void | boolean | Promise<void | boolean>;
 }
+const buttonClass =
+  "inline-flex min-h-11 items-center justify-center gap-2 border border-border px-3 text-sm text-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-40";
 
-const photoTypes: GalleryPhotoType[] = ["BEFORE", "PROCESS", "AFTER", "DEFECT"];
-const inputCls = "h-9 rounded-lg border border-white/[0.08] bg-white/[0.03] px-2.5 text-[12px] text-foreground outline-none focus:border-primary/30";
-
-function humanizePhotoType(type: GalleryPhotoType): string {
-  return type === "BEFORE" ? "Sebelum" : type === "AFTER" ? "Sesudah" : type === "DEFECT" ? "Temuan" : "Proses";
-}
-
-export function GalleryUploadForm({ isUploading, isDisabled, defaultCaption, onSubmit, onSubmitLink }: GalleryUploadFormProps) {
-  const fileInputRef = useRef<HTMLInputElement>(null);
-  const [isOpen, setIsOpen] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [linkUrl, setLinkUrl] = useState("");
-  const [linkError, setLinkError] = useState<string | null>(null);
-  const { register, handleSubmit, watch, reset } = useForm<UploadFormValues>({
-    resolver: zodResolver(uploadSchema),
-    defaultValues: { photoType: "PROCESS", caption: defaultCaption },
-  });
-
-  function close() {
-    if (isUploading) return;
-    setIsOpen(false);
-    setSelectedFile(null);
-    setLinkUrl("");
-    setLinkError(null);
-    reset({ photoType: "PROCESS", caption: defaultCaption });
+export function GalleryUploadForm({
+  isUploading,
+  isDisabled,
+  defaultCaption,
+  submissionError,
+  children,
+  showPhotoType = true,
+  classifyDriveLink = false,
+  onSubmit,
+  onSubmitLink,
+}: GalleryUploadFormProps) {
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [open, setOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
+  const [source, setSource] = useState<"file" | "link">("file");
+  const [photoType, setPhotoType] = useState<GalleryPhotoType>("PROCESS");
+  const [caption, setCaption] = useState<string | null>(null);
+  const [url, setUrl] = useState("");
+  const [linkMediaType, setLinkMediaType] = useState<"PHOTO" | "VIDEO">("PHOTO");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const busy = isUploading || saving;
+  const photoCaption = caption ?? defaultCaption(photoType);
+  function reset() {
+    setFile(null);
+    setUrl("");
+    setLinkMediaType("PHOTO");
+    setCaption(null);
+    setPhotoType("PROCESS");
+    setError(null);
+    setSource("file");
   }
-
-  function submitFile(values: UploadFormValues) {
-    if (!selectedFile) return;
-    onSubmit({ ...values, file: selectedFile });
-    setIsOpen(false);
-    setSelectedFile(null);
+  function selectFile(next: File | null) {
+    setError(null);
+    try {
+      if (next) validateGalleryFile(next);
+      setFile(next);
+    } catch (failure) {
+      setFile(null);
+      setError(
+        failure instanceof Error ? failure.message : "File tidak valid.",
+      );
+    }
   }
-
-  function submitDriveLink() {
-    const parsed = URL.canParse(linkUrl.trim()) ? new URL(linkUrl.trim()) : null;
-    if (!parsed || parsed.protocol !== "https:" || !["drive.google.com", "docs.google.com"].includes(parsed.hostname.toLowerCase())) {
-      setLinkError("Masukkan link Google Drive yang valid.");
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy || isDisabled) return;
+    setError(null);
+    if (source === "file" && !file) {
+      setError("Pilih atau tarik file terlebih dahulu.");
       return;
     }
-    onSubmitLink?.({ photoType: watch("photoType"), caption: watch("caption") ?? "", url: parsed.toString() });
-    setIsOpen(false);
-    setLinkUrl("");
-    setLinkError(null);
+    if (source === "link" && !isDriveUrl(url.trim())) {
+      setError("Masukkan link Google Drive yang valid.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const result =
+        source === "link"
+          ? await onSubmitLink?.({
+              photoType,
+              caption: photoCaption.trim(),
+              url: url.trim(),
+              mediaType: linkMediaType,
+            })
+          : await onSubmit({ photoType, caption: photoCaption.trim(), mediaType: file!.type === "video/mp4" ? "VIDEO" : "PHOTO", file: file! });
+      if (result === false) {
+        setError(
+          "Media belum tersimpan. Periksa pesan pada gallery lalu coba lagi.",
+        );
+        return;
+      }
+      setOpen(false);
+      reset();
+    } catch (failure) {
+      setError(
+        failure instanceof Error
+          ? failure.message
+          : "Media belum bisa disimpan. Coba lagi.",
+      );
+    } finally {
+      setSaving(false);
+    }
   }
-
   return (
-    <>
-      <button
-        type="button"
-        onClick={() => setIsOpen(true)}
-        disabled={isDisabled}
-        title={isDisabled ? "Media sudah masuk Rekapan dan tidak dapat diubah." : undefined}
-        className="mt-4 inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-4 text-[12px] font-semibold text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-40"
+    <Dialog.Root
+      open={open}
+      onOpenChange={(value) => {
+        if (!busy) {
+          setOpen(value);
+          if (!value) reset();
+        }
+      }}
+    >
+      <Dialog.Trigger
+        disabled={isDisabled || isUploading}
+        title={isDisabled ? "Foto sudah masuk rekapan." : undefined}
+        className={`${buttonClass} border-primary/40 text-app-accent-ink`}
       >
         <Upload className="h-4 w-4" />
-        Tambah Media
-      </button>
-      {isDisabled ? <p className="mt-2 text-[11px] text-foreground/40">Media sudah masuk Rekapan sehingga tidak dapat ditambah lagi.</p> : null}
-
-      {isOpen ? (
-        <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm" onMouseDown={(event) => { if (event.target === event.currentTarget) close(); }}>
-          <div role="dialog" aria-modal="true" aria-labelledby="gallery-upload-title" className="w-full max-w-xl overflow-hidden border border-border bg-card shadow-2xl dark:border-white/[0.08]">
-            <div className="flex items-center justify-between border-b border-border px-4 py-3 dark:border-white/[0.06]">
-              <div>
-                <h3 id="gallery-upload-title" className="text-[14px] font-semibold text-foreground">Tambah Media</h3>
-                <p className="mt-0.5 text-[11px] text-muted-foreground">Upload file atau tempel link Google Drive.</p>
-              </div>
-              <button type="button" onClick={close} disabled={isUploading} aria-label="Tutup" className="p-2 text-muted-foreground hover:text-foreground"><X className="h-4 w-4" /></button>
+        Tambah media
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[80] bg-black/60" />
+        <Dialog.Content
+          onEscapeKeyDown={(event) => {
+            if (busy) event.preventDefault();
+          }}
+          className="fixed left-1/2 top-1/2 z-[80] max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-border bg-card p-4 text-foreground"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <Dialog.Title className="text-base font-semibold">
+                Tambah media
+              </Dialog.Title>
+              <Dialog.Description className="mt-1 text-sm text-muted-foreground">
+                Tambahkan dokumentasi foto atau video.
+              </Dialog.Description>
             </div>
-
-            <form onSubmit={handleSubmit(submitFile)} className="space-y-4 p-4">
-              <div className="grid gap-3 sm:grid-cols-[140px_minmax(0,1fr)]">
-                <select {...register("photoType")} className={inputCls} disabled={isUploading}>
-                  {photoTypes.map((type) => <option key={type} value={type}>{humanizePhotoType(type)}</option>)}
-                </select>
-                <input {...register("caption")} className={inputCls} placeholder="Keterangan (opsional)" disabled={isUploading} />
-              </div>
-
-              <input ref={fileInputRef} type="file" accept={onSubmitLink ? "image/jpeg,image/png,image/webp,video/mp4" : "image/*"} className="hidden" onChange={(event) => setSelectedFile(event.target.files?.[0] ?? null)} />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                onDragEnter={(event) => { event.preventDefault(); setIsDragging(true); }}
-                onDragOver={(event) => event.preventDefault()}
-                onDragLeave={() => setIsDragging(false)}
-                onDrop={(event) => { event.preventDefault(); setIsDragging(false); setSelectedFile(event.dataTransfer.files[0] ?? null); }}
-                className={`flex min-h-36 w-full flex-col items-center justify-center gap-2 border border-dashed p-5 text-center transition-colors ${isDragging ? "border-primary bg-primary/10" : "border-border bg-background/40 hover:border-primary/50 dark:border-white/[0.12]"}`}
-              >
-                <FileUp className="h-7 w-7 text-app-accent-ink" />
-                <span className="text-[13px] text-foreground">{selectedFile ? selectedFile.name : "Klik atau tarik file ke sini"}</span>
-                <span className="text-[11px] text-muted-foreground">JPG/PNG/WEBP maks. 10 MB · MP4 maks. 25 MB</span>
-              </button>
-              <button type="submit" disabled={!selectedFile || isUploading} className="h-9 w-full rounded-lg bg-primary px-4 text-[12px] font-semibold text-primary-foreground disabled:opacity-40">
-                {isUploading ? "Mengunggah..." : "Upload File"}
-              </button>
-
-              {onSubmitLink ? (
-                <div className="space-y-2 border-t border-border pt-4 dark:border-white/[0.06]">
-                  <div className="flex items-center gap-2 text-[12px] text-foreground/60"><Link2 className="h-4 w-4" /> Atau tempel link Google Drive</div>
-                  <div className="flex gap-2">
-                    <input type="url" value={linkUrl} onChange={(event) => { setLinkUrl(event.target.value); setLinkError(null); }} placeholder="https://drive.google.com/..." className={`${inputCls} min-w-0 flex-1`} disabled={isUploading} />
-                    <button type="button" onClick={submitDriveLink} disabled={!linkUrl.trim() || isUploading} className="rounded-lg border border-border px-4 text-[12px] text-foreground disabled:opacity-40 dark:border-white/[0.08]">Simpan Link</button>
-                  </div>
-                  {linkError ? <p className="text-[11px] text-destructive">{linkError}</p> : null}
-                </div>
-              ) : null}
-            </form>
+            <Dialog.Close
+              disabled={busy}
+              aria-label="Tutup form tambah media"
+              className={`${buttonClass} w-11 shrink-0 px-0`}
+            >
+              <X className="h-4 w-4" />
+            </Dialog.Close>
           </div>
-        </div>
-      ) : null}
-    </>
+          <form onSubmit={submit} className="mt-4 space-y-4">
+            {children}
+            <div className={`grid gap-3 ${showPhotoType ? "sm:grid-cols-2" : ""}`}>
+              {showPhotoType && <label className="block space-y-1 text-sm">
+                <span>Tahap dokumentasi</span>
+                <select
+                  aria-label="Tahap dokumentasi"
+                  value={photoType}
+                  onChange={(event) =>
+                    setPhotoType(event.target.value as GalleryPhotoType)
+                  }
+                  disabled={busy}
+                  className="min-h-11 w-full border border-border bg-background px-3 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-primary"
+                >
+                  {Object.entries(galleryPhotoLabels).map(([value, label]) => (
+                    <option key={value} value={value}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </label>}
+              <label className="block space-y-1 text-sm">
+                <span>Keterangan</span>
+                <CompactInput
+                  value={photoCaption}
+                  onChange={(event) => setCaption(event.target.value)}
+                  maxLength={255}
+                  disabled={busy}
+                  className="min-h-11"
+                />
+                <span className="block text-xs text-muted-foreground">
+                  Terisi otomatis, boleh diubah.
+                </span>
+              </label>
+            </div>
+            {onSubmitLink && (
+              <div className="flex gap-2" aria-label="Sumber media">
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-pressed={source === "file"}
+                  onClick={() => {
+                    setSource("file");
+                    setError(null);
+                  }}
+                  className={`${buttonClass} ${source === "file" ? "border-primary text-app-accent-ink" : ""}`}
+                >
+                  File
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-pressed={source === "link"}
+                  onClick={() => {
+                    setSource("link");
+                    setError(null);
+                  }}
+                  className={`${buttonClass} ${source === "link" ? "border-primary text-app-accent-ink" : ""}`}
+                >
+                  Link Google Drive
+                </button>
+              </div>
+            )}
+            {source === "file" ? (
+              <>
+                <input
+                  ref={fileInput}
+                  type="file"
+                  aria-label="Pilih file foto atau video"
+                  accept="image/jpeg,image/png,image/webp,video/mp4"
+                  className="hidden"
+                  onChange={(event) => {
+                    selectFile(event.target.files?.[0] ?? null);
+                    event.currentTarget.value = "";
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => fileInput.current?.click()}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    if (!busy) setDragging(true);
+                  }}
+                  onDragLeave={() => setDragging(false)}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    setDragging(false);
+                    if (!busy) selectFile(event.dataTransfer.files[0] ?? null);
+                  }}
+                  className={`flex min-h-36 w-full flex-col items-center justify-center gap-2 border border-dashed p-4 text-center focus-visible:outline-2 focus-visible:outline-primary ${dragging ? "border-primary bg-primary/10" : "border-border bg-background"}`}
+                >
+                  <FileUp className="h-6 w-6 text-app-accent-ink" />
+                  <span className="break-all text-sm">
+                    {file?.name || "Tarik dan lepas foto atau video di sini"}
+                  </span>
+                  <span className="text-sm text-app-accent-ink">
+                    {file ? "Pilih file lain" : "atau pilih file"}
+                  </span>
+                  <span className="text-xs text-muted-foreground">
+                    JPG, PNG, WEBP maksimal 10 MB · MP4 maksimal 25 MB
+                  </span>
+                </button>
+              </>
+            ) : (
+              <div className="space-y-3">
+              {classifyDriveLink && <label className="block space-y-1 text-sm">
+                <span>Isi link</span>
+                <select aria-label="Isi link" value={linkMediaType} disabled={busy}
+                  onChange={(event) => setLinkMediaType(event.target.value as "PHOTO" | "VIDEO")}
+                  className="min-h-11 w-full border border-border bg-background px-3 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-primary">
+                  <option value="PHOTO">Foto</option>
+                  <option value="VIDEO">Video</option>
+                </select>
+              </label>}
+              <label className="block space-y-1 text-sm">
+                <span>Link Google Drive</span>
+                <CompactInput
+                  type="url"
+                  value={url}
+                  onChange={(event) => {
+                    setUrl(event.target.value);
+                    setError(null);
+                  }}
+                  placeholder="https://drive.google.com/..."
+                  disabled={busy}
+                  className="min-h-11"
+                />
+              </label>
+              </div>
+            )}
+            {error && (
+              <p role="alert" className="text-sm text-destructive">
+                {submissionError || error}
+              </p>
+            )}
+            <div className="flex justify-end gap-2">
+              <Dialog.Close disabled={busy} className={buttonClass}>
+                Batal
+              </Dialog.Close>
+              <button
+                type="submit"
+                disabled={busy || isDisabled}
+                className={`${buttonClass} border-primary/40 text-app-accent-ink`}
+              >
+                {busy ? "Menyimpan..." : "Simpan media"}
+              </button>
+            </div>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

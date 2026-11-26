@@ -9,8 +9,8 @@ Side Effects: HTTP create/open panel, upload gambar, save catalog workspace.
 "use client";
 
 import type { ColDef } from "ag-grid-community";
-import { AllCommunityModule, ModuleRegistry } from "ag-grid-community";
-import { AgGridReact } from "ag-grid-react";
+import type { AgGridReact } from "ag-grid-react";
+import { SmsAgGridCore } from "@/shared/datagrid/sms-ag-grid";
 import type { CatalogOverview } from "@smsystem/contracts/unit-catalog";
 import { ArrowLeft, ImagePlus, MapPin, Save, Trash2 } from "lucide-react";
 import Link from "next/link";
@@ -43,8 +43,6 @@ import {
 import { getApiBaseUrl, getProxiedImageUrl } from "@/shared/api/config/config";
 import { ActionButton, CompactInput, PageHeader, SectionCard } from "@/shared/ui/compact";
 import { useSweetAlert } from "@/shared/ui/sweet-alert";
-
-ModuleRegistry.registerModules([AllCommunityModule]);
 
 interface UnitCatalogCreatePageProps {
   unitId: string;
@@ -281,7 +279,7 @@ function UnitCatalogCreateGrid({
           event.clipboardData.setData("text/plain", createCatalogRowsToClipboardTsv(getRowsForCopy()));
         }}
       >
-        <AgGridReact<CatalogDraftRow>
+        <SmsAgGridCore<CatalogDraftRow>
           ref={gridRef}
           rowData={rows}
           columnDefs={columnDefs}

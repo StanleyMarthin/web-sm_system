@@ -689,14 +689,14 @@ export class MySqlMonitoringRepository implements MonitoringRepository {
         params.employeeId,
         scopeParams,
         {
-          carId: "COALESCE(cd.car_id, p.car_id)",
-          divisionId: "COALESCE(cd.division_id, p.division_id)",
+          carId: "cd.car_id",
+          divisionId: "cd.division_id",
         },
       );
       const [rows] = await connection.query<Array<RowDataPacket & Record<string, unknown>>>(`
         SELECT a.submitted_to_ledger submittedToLedger, a.is_historical_unbilled historicalUnbilled, p.id planId, p.core_id countdownId,
-          COALESCE(cd.car_id, p.car_id) carId,
-          COALESCE(cd.division_id, p.division_id) divisionId,
+          cd.car_id carId,
+          cd.division_id divisionId,
           p.assigned_user_id employeeId,
           COALESCE(e.full_name, p.assigned_user_id) employeeName,
           DATE(COALESCE(a.start_time, p.task_date)) workDate, TIME(a.start_time) startTime,
@@ -710,6 +710,7 @@ export class MySqlMonitoringRepository implements MonitoringRepository {
               ELSE 0
             END
           ) overtimeHours,
+          COALESCE(a.is_overtime, p.is_overtime, 0) isOvertime,
           a.progres progressPercent, a.daily_notes progressNotes, a.status actualStatus
         FROM sm_jobdesc_actual a JOIN sm_jobdesc_plan p ON p.id = a.plandaily_id
         LEFT JOIN sm_jobdesc_countdown cd ON cd.id = p.core_id
@@ -723,7 +724,11 @@ export class MySqlMonitoringRepository implements MonitoringRepository {
         return { ledgerId: existing[0]?.id ?? "", alreadySubmitted: true };
       }
       if (row.historicalUnbilled) throw new Error("HISTORICAL_UNBILLED_LEDGER_FORBIDDEN");
-      if (!row.finishTime || !["done", "pending"].includes(String(row.actualStatus))) throw new Error("ACTUAL_NOT_READY");
+      const status = String(row.actualStatus).trim().toLowerCase().replace(/[_\s-]/gu, "");
+      const durationHours = Number(row.durationHours);
+      if (!row.startTime || !row.finishTime || !["done", "pending", "onprogress"].includes(status)
+        || !Number.isFinite(durationHours) || durationHours <= 0) throw new Error("ACTUAL_NOT_READY");
+      const overtimeHours = Number(row.isOvertime) === 1 ? durationHours : Number(row.overtimeHours ?? 0);
       const ledgerId = randomUUID();
       await connection.execute(`INSERT INTO sm_work_ledger (
         id, actual_id, plan_id, countdown_id, car_id, division_id, employee_id, employee_name,
@@ -732,8 +737,8 @@ export class MySqlMonitoringRepository implements MonitoringRepository {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [
         ledgerId, actualId, row.planId, row.countdownId, row.carId, row.divisionId,
         row.employeeId, row.employeeName, row.workDate, row.startTime, row.finishTime,
-        row.breakHours, row.durationHours, row.overtimeHours, row.progressPercent,
-        row.progressNotes, String(row.actualStatus) === "done" ? "DONE" : "ON_PROGRESS",
+        row.breakHours, durationHours, overtimeHours, row.progressPercent,
+        row.progressNotes, status === "done" ? "DONE" : "ON_PROGRESS",
         params.actorId, params.actorName,
       ]);
       await connection.execute(`INSERT INTO sm_work_ledger_photos (

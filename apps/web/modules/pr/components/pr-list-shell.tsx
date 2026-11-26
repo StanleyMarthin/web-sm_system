@@ -6,11 +6,16 @@ import type {
   PrRecord,
 } from "@smsystem/contracts/pr";
 import type { GridFilter } from "@smsystem/contracts/grid";
-import { AlertTriangle, PackageSearch, RefreshCcw, Loader2, UploadCloud, X, FileImage } from "lucide-react";
+import type { CreateUnitPanelRequest, UnitPanelRecord } from "@smsystem/contracts/unit-panel";
+import { AlertTriangle, PackageSearch, RefreshCcw, Loader2, UploadCloud, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState, useTransition } from "react";
+import { useRef, useState, useTransition } from "react";
 import { createPr, requestPrUploadTicket } from "@/shared/api/pr/pr";
+import { createUnitPanel, fetchUnitPanels } from "@/shared/api/units/units";
+import { MasterPanelCreateForm } from "@/modules/units/components/master-panel-create-form";
+import { SearchableSelect } from "@/shared/ui/compact";
+import { flattenPrMasterPanels, resolvePrMasterSelection } from "../pr-master-panels";
 import { SmartDataGrid } from "@/shared/datagrid/smart-data-grid";
 import type {
   SmartDataGridColumn,
@@ -39,12 +44,12 @@ interface PrListShellProps {
   };
   criticalRows: PrRecord[];
   canCreate: boolean;
+  canManagePanels: boolean;
 }
 
 interface PrItemState {
-  itemName: string;
+  panelId: number | null;
   description: string;
-  originType: "LOKAL" | "LN";
   qty: string;
   uom: string;
   estimatedPrice: string;
@@ -70,9 +75,8 @@ function emptyForm(): PrCreateFormState {
     notes: "",
     items: [
       {
-        itemName: "",
+        panelId: null,
         description: "",
-        originType: "LOKAL",
         qty: "1",
         uom: "pcs",
         estimatedPrice: "",
@@ -182,6 +186,7 @@ export function PrListShell({
   summary,
   criticalRows,
   canCreate,
+  canManagePanels,
 }: PrListShellProps) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
@@ -189,6 +194,57 @@ export function PrListShell({
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
+  const [panelRecords, setPanelRecords] = useState<UnitPanelRecord[]>([]);
+  const [isLoadingPanels, setIsLoadingPanels] = useState(false);
+  const [panelError, setPanelError] = useState<string | null>(null);
+  const [creatingPanelIndex, setCreatingPanelIndex] = useState<number | null>(null);
+  const [isSavingPanel, setIsSavingPanel] = useState(false);
+  const [panelCreateError, setPanelCreateError] = useState<string | null>(null);
+  const panelRequest = useRef(0);
+  const panelOptions = panelRecords.filter((record) => record.isActive && record.carId === form.carId).map((record) => ({
+    value: String(record.id),
+    label: `${record.name} · ${record.category ?? "Lainnya"} / ${record.section}${record.partNumber ? ` · ${record.partNumber}` : ""} (#${record.id})`,
+  }));
+
+  async function changeUnit(carId: string) {
+    const request = ++panelRequest.current;
+    setForm((current) => ({ ...current, carId, items: current.items.map((item) => ({ ...item, panelId: null })) }));
+    setPanelRecords([]);
+    setPanelError(null);
+    setError(null);
+    setIsLoadingPanels(Boolean(carId));
+    if (!carId) return;
+    const result = await fetchUnitPanels("", carId);
+    if (request !== panelRequest.current) return;
+    setIsLoadingPanels(false);
+    if (!result.payload) {
+      setPanelError("Master panel/part unit belum berhasil dimuat. Coba lagi.");
+      return;
+    }
+    setPanelRecords(flattenPrMasterPanels(result.payload.data.tree));
+  }
+
+  async function handleCreatePanel(input: CreateUnitPanelRequest) {
+    if (!canCreate || !canManagePanels || !form.carId || creatingPanelIndex === null || isSavingPanel) return;
+    const index = creatingPanelIndex;
+    const carId = form.carId;
+    setIsSavingPanel(true);
+    setPanelCreateError(null);
+    try {
+      const result = await createUnitPanel(carId, input);
+      if (!result.success) {
+        setPanelCreateError(result.message);
+        return;
+      }
+      setPanelRecords((current) => [...current, ...flattenPrMasterPanels([result.result])]);
+      setForm((current) => ({ ...current, items: current.items.map((item, itemIndex) => itemIndex === index ? { ...item, panelId: result.result.id } : item) }));
+      setCreatingPanelIndex(null);
+    } catch (cause) {
+      setPanelCreateError(cause instanceof Error ? cause.message : "Panel/part belum berhasil disimpan.");
+    } finally {
+      setIsSavingPanel(false);
+    }
+  }
 
   async function handleUploadFile(index: number, file: File) {
     if (!file) return;
@@ -266,16 +322,19 @@ export function PrListShell({
     setIsCreating(true);
 
     try {
+      if (isLoadingPanels || panelError) throw new Error("Muat master panel/part unit terlebih dahulu.");
+      const selection = resolvePrMasterSelection(form.carId, form.items.map((item) => item.panelId), panelRecords);
       const result = await createPr({
         carId: form.carId,
+        panelId: selection.panelId,
         divisionName: form.divisionName.trim() || null,
         targetDate: form.targetDate || null,
         priority: form.priority || "NORMAL",
         notes: form.notes.trim() || null,
-        items: form.items.map((item) => ({
-          itemName: item.itemName.trim(),
+        items: form.items.map((item, index) => ({
+          itemName: selection.names[index],
           description: item.description.trim() || null,
-          originType: item.originType,
+          originType: null,
           qty: Number(item.qty),
           uom: item.uom.trim(),
           estimatedPrice: item.estimatedPrice ? Number(item.estimatedPrice) : null,
@@ -292,6 +351,8 @@ export function PrListShell({
       setForm(emptyForm());
       router.push(`/pr/${result.result.prId}`);
       router.refresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "PR belum berhasil disimpan.");
     } finally {
       setIsCreating(false);
     }
@@ -399,8 +460,9 @@ export function PrListShell({
             <div className="mt-3 grid gap-3">
               <select
                 value={form.carId}
-                onChange={(event) => setForm((current) => ({ ...current, carId: event.target.value }))}
-                disabled={!canCreate}
+                onChange={(event) => void changeUnit(event.target.value)}
+                disabled={!canCreate || isCreating || creatingPanelIndex !== null}
+                aria-label="Unit PR"
                 className="h-11 rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 text-sm text-foreground outline-none focus:border-primary/30 disabled:opacity-40"
               >
                 <option value="">Pilih Unit</option>
@@ -410,6 +472,13 @@ export function PrListShell({
                   </option>
                 ))}
               </select>
+
+              {isLoadingPanels ? <p role="status" className="text-sm text-muted-foreground">Memuat master panel/part unit...</p> : panelError ? (
+                <div className="space-y-2">
+                  <p role="alert" className="text-sm text-destructive">{panelError}</p>
+                  <button type="button" onClick={() => void changeUnit(form.carId)} className="text-sm text-app-accent-ink focus-visible:ring-2 focus-visible:ring-primary">Coba lagi</button>
+                </div>
+              ) : form.carId && panelOptions.length === 0 ? <p role="status" className="text-sm text-muted-foreground">Belum ada master panel/part pada unit ini. {canManagePanels ? "Tambahkan melalui Buat panel/part baru." : "Minta pengelola master data menambahkan sparepart."}</p> : null}
 
               <div className="grid gap-3 md:grid-cols-2">
                 <div className="flex flex-col gap-1">
@@ -451,8 +520,9 @@ export function PrListShell({
                     type="button"
                     onClick={() => setForm((current) => ({
                       ...current,
-                      items: [...current.items, { itemName: "", description: "", originType: "LOKAL", qty: "1", uom: "pcs", estimatedPrice: "", photoUrl: "" }]
+                      items: [...current.items, { panelId: null, description: "", qty: "1", uom: "pcs", estimatedPrice: "", photoUrl: "" }]
                     }))}
+                    disabled={!canCreate || isCreating || creatingPanelIndex !== null}
                     className="text-xs text-app-accent-ink hover:text-app-accent-ink font-semibold transition-colors"
                   >
                     + Tambah Item
@@ -467,6 +537,7 @@ export function PrListShell({
                         {form.items.length > 1 && (
                           <button
                             type="button"
+                            disabled={!canCreate || isCreating || creatingPanelIndex !== null}
                             onClick={() => setForm((current) => ({
                               ...current,
                               items: current.items.filter((_, idx) => idx !== index)
@@ -478,38 +549,24 @@ export function PrListShell({
                         )}
                       </div>
 
-                      <input
-                        value={item.itemName}
-                        onChange={(event) => {
-                          const val = event.target.value;
-                          setForm((current) => {
-                            const newItems = [...current.items];
-                            newItems[index] = { ...newItems[index], itemName: val };
-                            return { ...current, items: newItems };
-                          });
-                        }}
-                        disabled={!canCreate}
-                        placeholder="Nama barang"
-                        className="w-full h-10 rounded-xl border border-white/[0.06] bg-white/[0.03] px-3 text-xs text-foreground outline-none placeholder:text-foreground/20 focus:border-primary/30"
-                      />
+                      <div role="group" aria-label={`Nama sparepart item ${index + 1}`} className="space-y-2">
+                        <p className="text-sm text-muted-foreground">Nama sparepart</p>
+                        <SearchableSelect
+                          key={form.carId}
+                          value={item.panelId === null ? "" : String(item.panelId)}
+                          options={panelOptions}
+                          onChange={(value) => setForm((current) => ({ ...current, items: current.items.map((row, itemIndex) => itemIndex === index ? { ...row, panelId: value ? Number(value) : null } : row) }))}
+                          disabled={!canCreate || !form.carId || isLoadingPanels || Boolean(panelError) || isCreating || creatingPanelIndex !== null}
+                          placeholder={!form.carId ? "Pilih unit terlebih dahulu" : "Pilih panel/part dari master data"}
+                        />
+                        {canCreate && canManagePanels ? (
+                          <button type="button" disabled={!form.carId || isLoadingPanels || Boolean(panelError) || isCreating || creatingPanelIndex !== null}
+                            onClick={() => { setPanelCreateError(null); setCreatingPanelIndex(index); }}
+                            className="min-h-11 text-sm text-app-accent-ink focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40">Buat panel/part baru</button>
+                        ) : null}
+                      </div>
 
-                      <div className="grid gap-2 grid-cols-3">
-                        <select
-                          value={item.originType}
-                          onChange={(event) => {
-                            const val = event.target.value as "LOKAL" | "LN";
-                            setForm((current) => {
-                              const newItems = [...current.items];
-                              newItems[index] = { ...newItems[index], originType: val };
-                              return { ...current, items: newItems };
-                            });
-                          }}
-                          disabled={!canCreate}
-                          className="h-10 rounded-xl border border-white/[0.06] bg-white/[0.03] px-2 text-xs text-foreground outline-none focus:border-primary/30"
-                        >
-                          <option value="LOKAL">LOKAL</option>
-                          <option value="LN">LN</option>
-                        </select>
+                      <div className="grid gap-2 grid-cols-2">
                         <input
                           value={item.qty}
                           onChange={(event) => {
@@ -643,9 +700,12 @@ export function PrListShell({
                 disabled={
                   !canCreate ||
                   isCreating ||
+                  isLoadingPanels ||
+                  Boolean(panelError) ||
+                  creatingPanelIndex !== null ||
                   !form.carId ||
                   !form.targetDate ||
-                  form.items.some((it) => !it.itemName.trim() || !it.qty.trim() || !it.uom.trim())
+                  form.items.some((it) => it.panelId === null || !it.qty.trim() || !it.uom.trim())
                 }
                 onClick={() => {
                   void handleCreate();
@@ -673,6 +733,10 @@ export function PrListShell({
         savedViews={savedViews}
         emptyMessage="Belum ada PR yang cocok dengan query saat ini."
       />
+      {creatingPanelIndex !== null ? (
+        <MasterPanelCreateForm records={panelRecords} initialCategory="" initialParentId={form.items[creatingPanelIndex]?.panelId ?? null}
+          isSaving={isSavingPanel} error={panelCreateError} onClose={() => setCreatingPanelIndex(null)} onSubmit={handleCreatePanel} />
+      ) : null}
     </div>
   );
 }

@@ -884,6 +884,15 @@ export class DefaultJobPlanService implements JobPlanService {
         mode: query.mode,
       }),
     ]);
+    if (query.coreId && !references.countdowns.some((item) => item.value === query.coreId)) {
+      const requested = await this.repository.listReferences({
+        employeeId: session.user.employeeId,
+        scope: session.user.scope,
+        mode: query.mode,
+        countdownIds: [query.coreId],
+      });
+      references.countdowns.push(...requested.countdowns);
+    }
     const allDrafts = await this.readDrafts(
       session,
       this.getDraftDivisionIds(session, { query, references }),

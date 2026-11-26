@@ -32,6 +32,8 @@ export interface JobPlanRuntimeListParams {
   employeeId?: string;
   coreId?: string;
   workMode?: JobPlanMode;
+  page?: number;
+  limit?: number;
 }
 
 function appendParam(params: URLSearchParams, key: string, value: string | number | undefined) {
@@ -45,6 +47,8 @@ export function buildJobPlanRuntimeQueryString(input: JobPlanRuntimeListParams):
   appendParam(params, "userId", input.userId);
   appendParam(params, "view", input.view ?? "browse");
   appendParam(params, "date", input.date);
+  appendParam(params, "page", input.page);
+  appendParam(params, "limit", input.limit);
   appendParam(params, "unitId", input.unitId);
   appendParam(params, "divisionId", input.divisionId);
   appendParam(params, "employeeId", input.employeeId);

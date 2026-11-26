@@ -10,8 +10,8 @@ Side Effects: Tidak ada langsung.
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CellMouseDownEvent, CellMouseOverEvent, ColDef } from "ag-grid-community";
-import { AllCommunityModule, ModuleRegistry } from "ag-grid-community";
-import { AgGridReact } from "ag-grid-react";
+import type { AgGridReact } from "ag-grid-react";
+import { SmsAgGridCore } from "@/shared/datagrid/sms-ag-grid";
 import { CheckCircle2, Eye } from "lucide-react";
 import {
   CompactInput,
@@ -26,8 +26,6 @@ import {
   type CatalogGridField,
   type CatalogDraftRow,
 } from "@/modules/units/helpers/unit-catalog-sheet";
-
-ModuleRegistry.registerModules([AllCommunityModule]);
 
 interface UnitCatalogEditorProps {
   rows: CatalogDraftRow[];
@@ -356,7 +354,7 @@ export function UnitCatalogEditor({
           event.clipboardData.setData("text/plain", getClipboardText());
         }}
       >
-        <AgGridReact<CatalogDraftRow>
+        <SmsAgGridCore<CatalogDraftRow>
           ref={gridRef}
           rowData={rows}
           columnDefs={columnDefs}

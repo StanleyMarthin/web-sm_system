@@ -29,6 +29,7 @@ import {
   findJobPlanPanelValue,
   isJobPlanCountdownPlannable,
   jobPlanBreakMinutesForWindow,
+  jobPlanEmployeeName,
   jobPlanComponentNames,
   jobPlanPanelNames,
   jobPlanPartNames,
@@ -53,6 +54,9 @@ import {
 } from "../job-plan-planner";
 import { parseClipboardTsv } from "@/shared/datagrid/clipboard";
 import { normalizeSmsDurationText, normalizeSmsTimeText, parseSmsDurationMinutes, parseSmsReference } from "@/shared/datagrid/parsers";
+import { collectJobPlanGridReport, downloadJobPlanReport } from "../job-plan-report";
+import { createReplanJobPlanDraft } from "../job-plan-replan";
+import { JobPlanInstructionSuggestions } from "./job-plan-instruction-suggestions";
 
 type PlannerMode = "planner" | "approval";
 type WorkMode = "normal" | "overtime";
@@ -93,6 +97,8 @@ interface JobPlanPlannerShellProps {
   supplemental?: boolean;
   ownRequestsOnly?: boolean;
   initialCoreId: string | null;
+  initialReplan?: boolean;
+  initialEmployeeId?: string | null;
   initialDate: string | null;
   initialMode: string | null;
   initialWorkMode: string | null;
@@ -174,7 +180,7 @@ function draftToDisplay(
     unitName: countdown?.unitName ?? draft.carId ?? "-",
     panelName: countdown?.panelName ?? draft.panelName ?? panel?.panelName ?? "-",
     instructionText: draft.note,
-    employeeName: employee?.label ?? "",
+    employeeName: jobPlanEmployeeName(employee?.label ?? "", draft.employeeId),
     divisionName: resolveJobPlanDivisionName(draft.divisionId, divisions, employees, countdowns, countdown?.divisionName ?? jobType?.divisionName),
     jobDescription: draft.jobDescription || jobType?.jobName || draft.jobDescription,
     finishTime: minutesToTime(startMinute + duration),
@@ -212,16 +218,6 @@ function resolveOption(value: string, options: SmartSelectOption[], label: strin
   if (matches.length === 1) return { value: matches[0].value } as const;
   if (matches.length > 1) return { value: null, error: `${label} "${value}" cocok ke beberapa pilihan.` } as const;
   return exact;
-}
-
-function copyPlannerValue(row: PlannerRow, field: string) {
-  if (field === "coreId") return row.jobDescription;
-  if (field === "employeeId") return row.employeeName;
-  if (field === "divisionId") return row.divisionName;
-  if (field === "carId") return row.unitName;
-  if (field === "panelId") return row.panelName;
-  const value = row[field as keyof PlannerRow];
-  return value == null ? "" : String(value);
 }
 
 function viewForMode(mode: PlannerMode) {
@@ -351,8 +347,8 @@ function buildReportTableHtml(rows: PlannerRow[], meta: { date: string; kp: stri
       <td>${escapeHtml(row.instructionText || row.note || "")}</td>
       <td>${escapeHtml(row.targetTotalText)}</td>
       <td>${escapeHtml(row.remainingText)}</td>
-      <td>${escapeHtml(`${row.taskDate} ${row.startTime}`)}</td>
-      <td>${escapeHtml(`${row.taskDate} ${row.finishTime}`)}</td>
+      <td>${escapeHtml(row.startTime)}</td>
+      <td>${escapeHtml(row.finishTime)}</td>
       <td>${escapeHtml(row.durationText)}</td>
     </tr>
     `;
@@ -790,6 +786,8 @@ export function JobPlanPlannerShell({
   supplemental = false,
   ownRequestsOnly = false,
   initialCoreId,
+  initialReplan = false,
+  initialEmployeeId = null,
   initialDate,
   initialMode,
   initialWorkMode,
@@ -804,11 +802,18 @@ export function JobPlanPlannerShell({
   const [requestKind, setRequestKind] = useState("Tambahan");
   const [requestReason, setRequestReason] = useState("");
   const [items, setItems] = useState<JobPlanRuntimeReadItem[]>([]);
-  const [drafts, setDrafts] = useState<JobPlanRuntimePlannerDraft[]>([]);
+  const [drafts, setDrafts] = useState<JobPlanRuntimePlannerDraft[]>(() => {
+    const context = countdowns.find((item) => item.value === initialCoreId);
+    if (!canCreate || !initialReplan || !context || !isJobPlanCountdownPlannable(context)) return [];
+    const employeeId = employees.some((item) => item.value === initialEmployeeId && item.divisionId === context.divisionId) ? initialEmployeeId! : "";
+    return [createReplanJobPlanDraft(context, employeeId, initialDate ?? toLocalDateValue())];
+  });
+  const [instructionTarget, setInstructionTarget] = useState<{ clientId: string; coreId: string } | null>(() => drafts[0] ? { clientId: drafts[0].clientId, coreId: drafts[0].coreId } : null);
   const [editDrafts, setEditDrafts] = useState<Array<JobPlanRuntimePlannerDraft & { editPlanId: string; editVersion: number }>>([]);
   const [gridApi, setGridApi] = useState<GridApi<PlannerRow> | null>(null);
   const [mode, setMode] = useState<PlannerMode>(() => initialPlannerMode(initialMode));
   const [isLoading, setIsLoading] = useState(true);
+  const [isDownloading, setIsDownloading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [selectedRows, setSelectedRows] = useState<PlannerRow[]>([]);
@@ -860,6 +865,7 @@ export function JobPlanPlannerShell({
     [countdowns, lazyJobs],
   );
   const selectedContext = useMemo(() => contextForCore(activeCountdowns, initialCoreId), [activeCountdowns, initialCoreId]);
+  const instructionDraft = [...drafts, ...editDrafts].find((draft) => draft.clientId === instructionTarget?.clientId && draft.coreId === instructionTarget.coreId);
   const planableCountdowns = useMemo(() => activeCountdowns.filter(isJobPlanCountdownPlannable), [activeCountdowns]);
   const technicalDivisionOptions = useMemo(() => {
     const fromReferences = divisions
@@ -918,9 +924,9 @@ export function JobPlanPlannerShell({
   function personOptions(row: Partial<PlannerRow> | Partial<JobPlanRuntimePlannerDraft> | null | undefined) {
     const divisionId = rowDivisionId(row);
     const cached = lazyEmployees[String(divisionId ?? "all")];
-    if (cached) return toOptions(ownRequestsOnly ? cached.filter((item) => item.value === userId) : cached);
-    const source = employees.filter((item) => (!ownRequestsOnly || item.value === userId) && (divisionId === null || item.divisionId === divisionId));
-    return toOptions(source);
+    const source = cached ?? employees.filter((item) => divisionId === null || item.divisionId === divisionId);
+    return toOptions(source.filter((item) => !ownRequestsOnly || item.value === userId))
+      .map((option) => ({ ...option, label: jobPlanEmployeeName(option.label, option.value) }));
   }
 
   function unitOptions(row: Partial<PlannerRow> | Partial<JobPlanRuntimePlannerDraft> | null | undefined) {
@@ -1469,6 +1475,7 @@ export function JobPlanPlannerShell({
     {
       headerName: "STATUS",
       field: "approval",
+      valueFormatter: ({ data, value }) => data ? statusLabel(data) : String(value ?? ""),
       editable: false,
       minWidth: 140,
       filterValueGetter: ({ data }) => data ? statusLabel(data) : "",
@@ -1498,7 +1505,9 @@ export function JobPlanPlannerShell({
       workMode: defaultDraftWorkMode,
       isOvertime: isOvertimeMode(defaultDraftWorkMode),
     };
-    setDrafts((current) => [...current, normalizeDraftSelection(nextDraft)]);
+    const normalized = normalizeDraftSelection(nextDraft);
+    setDrafts((current) => [...current, normalized]);
+    if (normalized.sourceType === "countdown" && normalized.coreId) setInstructionTarget({ clientId: normalized.clientId, coreId: normalized.coreId });
     window.setTimeout(() => gridApi?.deselectAll(), 0);
   }
 
@@ -1689,6 +1698,7 @@ export function JobPlanPlannerShell({
         ...next,
       });
       setEditDrafts((current) => current.map((draft) => draft.clientId === row.clientId ? { ...draft, ...normalized } : draft));
+      selectInstructionDraft(normalized);
       return;
     }
     const currentDraft = drafts.find((draft) => draft.clientId === row.clientId);
@@ -1700,6 +1710,19 @@ export function JobPlanPlannerShell({
       ...draft,
       ...normalized,
     } : draft));
+    selectInstructionDraft(normalized);
+  }
+
+  function selectInstructionDraft(row: Pick<JobPlanRuntimePlannerDraft, "clientId" | "coreId"> | null | undefined) {
+    setInstructionTarget(row?.coreId && !parseAdditionalJobValue(row.coreId)
+      ? { clientId: row.clientId, coreId: row.coreId } : null);
+  }
+
+  function applyInstruction(instruction: string) {
+    if (!instructionTarget) return;
+    const apply = <T extends JobPlanRuntimePlannerDraft>(draft: T): T => draft.clientId === instructionTarget.clientId && draft.coreId === instructionTarget.coreId ? { ...draft, note: instruction } : draft;
+    setDrafts((current) => current.map(apply));
+    setEditDrafts((current) => current.map(apply));
   }
 
   async function handleGridKeyDown(event: CellKeyDownEvent<PlannerRow>) {
@@ -1732,15 +1755,6 @@ export function JobPlanPlannerShell({
     }
 
     if (!keyboardEvent.ctrlKey && !keyboardEvent.metaKey) return;
-
-    if (keyboardEvent.key.toLowerCase() === "c" && event.data) {
-      const selectedRows = event.api.getSelectedRows();
-      const copyRows = selectedRows.length > 1 ? selectedRows : [event.data];
-      const text = copyRows.map((row) => copyPlannerValue(row, field)).join("\n");
-      await navigator.clipboard?.writeText(text);
-      keyboardEvent.preventDefault();
-      return;
-    }
 
     if (keyboardEvent.key.toLowerCase() !== "v" || !canCreate) return;
     const text = await navigator.clipboard?.readText();
@@ -2160,6 +2174,16 @@ export function JobPlanPlannerShell({
     await reviewRows(selectedRows, "reject", reason);
   }
 
+  async function downloadReport() {
+    if (!gridApi || isLoading || isDownloading) return;
+    setIsDownloading(true);
+    try {
+      const report = collectJobPlanGridReport(gridApi, "Rencana Pekerjaan", dateFilter);
+      await downloadJobPlanReport(report, `job-plan-${workModeFilter}-${dateFilter}.xlsx`);
+    } catch (error) { setError(error instanceof Error ? error.message : "Data belum bisa diunduh. Coba lagi."); }
+    finally { setIsDownloading(false); }
+  }
+
   function openReportPrint() {
     const visibleRows: PlannerRow[] = [];
     gridApi?.forEachNodeAfterFilterAndSort((node) => {
@@ -2239,6 +2263,7 @@ export function JobPlanPlannerShell({
               {selectedContext.unitName} · {selectedContext.panelName ?? "-"} · {selectedContext.jobName ?? selectedContext.label}
             </p>
           ) : null}
+          {initialReplan && (!selectedContext || !isJobPlanCountdownPlannable(selectedContext)) ? <p className="text-[12px] text-muted-foreground" role="status">Pekerjaan ini belum dapat direncanakan lagi. Periksa status unit dan sisa waktu Countdown.</p> : null}
           </div>
           <p className="text-[11px] text-muted-foreground">{filteredRows.length} dari {rows.length} baris</p>
         </div>
@@ -2298,6 +2323,7 @@ export function JobPlanPlannerShell({
           setStatusFilter("");
           setWorkModeFilter("all");
         }}>Reset</ActionButton>
+        <ActionButton disabled={!gridApi || isLoading || isDownloading} onClick={() => void downloadReport()}>{isDownloading ? "Mengunduh..." : "Unduh Excel"}</ActionButton>
         <ActionButton onClick={openReportPrint}>Print</ActionButton>
       </div>
       {supplemental ? <Link href={`/monitoring/employee?date=${encodeURIComponent(dateFilter)}`} className="inline-flex min-h-11 items-center text-[12px] text-app-accent-ink hover:underline">Kembali ke Tugas</Link> : null}
@@ -2410,6 +2436,12 @@ export function JobPlanPlannerShell({
           Referensi PIC belum tersedia. Pembuatan rencana ditahan agar tidak menebak PIC.
         </p>
       ) : null}
+      {canCreate && mode === "planner" && instructionDraft ? <JobPlanInstructionSuggestions
+        key={`${instructionDraft.clientId}:${instructionDraft.coreId}`}
+        userId={userId}
+        coreId={instructionDraft.coreId}
+        onChoose={applyInstruction}
+      /> : null}
       <SmsAgGrid<PlannerRow>
         heightClassName="h-[calc(100vh-330px)] min-h-[28rem]"
         rowData={filteredRows}
@@ -2430,7 +2462,12 @@ export function JobPlanPlannerShell({
           },
         }}
         onGridReady={(event: GridReadyEvent<PlannerRow>) => setGridApi(event.api)}
-        onSelectionChanged={(event: SelectionChangedEvent<PlannerRow>) => setSelectedRows(event.api.getSelectedRows())}
+        onSelectionChanged={(event: SelectionChangedEvent<PlannerRow>) => {
+          const selected = event.api.getSelectedRows();
+          setSelectedRows(selected);
+          selectInstructionDraft(selected.find((row) => row.isNew || row.editPlanId));
+        }}
+        onCellClicked={(event) => selectInstructionDraft(event.data && (event.data.isNew || event.data.editPlanId) ? event.data : null)}
         onCellValueChanged={updateDraft}
         onCellKeyDown={(event) => {
           if ("column" in event) void handleGridKeyDown(event);

@@ -98,6 +98,12 @@ const navigationModules: NavigationItem[] = [
         permission: permissionCodes.listCarProgress,
       },
       {
+        id: "monitoring-work-hours",
+        label: "Jam Karyawan",
+        href: "/monitoring/work-hours",
+        permission: permissionCodes.listCarProgress,
+      },
+      {
         id: "gallery",
         label: "Gallery",
         href: "/gallery",
@@ -192,7 +198,6 @@ const navigationModules: NavigationItem[] = [
       { id: "reports-summary", label: "Rekapan", href: "/reports", permission: permissionCodes.reportView },
       { id: "reports-division", label: "Per Divisi", href: "/monitoring/division", permission: permissionCodes.listCarProgress },
       { id: "reports-unit", label: "Unit", href: "/monitoring/unit", permission: permissionCodes.listCarProgress },
-      { id: "reports-employee", label: "Karyawan", href: "/monitoring/employee?nav=reports", permission: permissionCodes.listCarProgress },
       { id: "reports-materials", label: "Bahan", href: "/warehouse?tab=usage", permission: permissionCodes.warehouseView },
       { id: "reports-bubut", label: "Rekap Bubut", href: "/invoice/wo-bubut", permission: permissionCodes.bubutInvoiceView },
     ],

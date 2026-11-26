@@ -3,16 +3,17 @@ import { getApiEnv } from "@/config/env";
 import { errorResponse, withCors } from "@/http/response";
 import { requireSession } from "@/middleware/auth.middleware";
 import type { AuthService } from "@/services/auth/auth.service";
-import { MAX_IMAGE_UPLOAD_BYTES } from "@/security/upload-ticket";
+import { MAX_IMAGE_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES } from "@/security/upload-ticket";
 import { getR2Client } from "@/services/storage/r2.client";
 
 function stripTrailingSlash(value: string): string {
   return value.replace(/\/$/u, "");
 }
 
-export async function handleImageProxyRoute(
+async function handleStorageProxyRoute(
   request: Request,
   authService: AuthService,
+  allowVideo: boolean,
 ): Promise<Response> {
   const sessionResult = await requireSession(request, authService);
   if ("response" in sessionResult) {
@@ -59,11 +60,14 @@ export async function handleImageProxyRoute(
     return withCors(request, new Response("Forbidden", { status: 403 }));
   }
 
-  const objectKey = decodeURIComponent(
-    publicBasePath
+  let objectKey: string;
+  try {
+    objectKey = decodeURIComponent(publicBasePath
       ? parsedTargetUrl.pathname.slice(publicBasePath.length + 1)
-      : parsedTargetUrl.pathname.replace(/^\//u, ""),
-  );
+      : parsedTargetUrl.pathname.replace(/^\//u, ""));
+  } catch {
+    return withCors(request, new Response("Invalid key", { status: 400 }));
+  }
 
   if (!objectKey) {
     return withCors(request, new Response("Invalid key", { status: 400 }));
@@ -87,23 +91,46 @@ export async function handleImageProxyRoute(
       return withCors(request, new Response("Invalid object metadata", { status: 502 }));
     }
     const contentLength = rawContentLength;
-    if (contentLength > MAX_IMAGE_UPLOAD_BYTES) {
+    const contentType = (head.ContentType || "image/jpeg").toLowerCase();
+    const video = allowVideo && contentType.split(";")[0]?.trim() === "video/mp4";
+    if (contentLength > (video ? MAX_VIDEO_UPLOAD_BYTES : MAX_IMAGE_UPLOAD_BYTES)) {
       return errorResponse(
         request,
-        "Ukuran gambar maksimal 10MB.",
+        video ? "Ukuran video maksimal 25MB." : "Ukuran gambar maksimal 10MB.",
         413,
-        "IMAGE_TOO_LARGE",
+        video ? "VIDEO_TOO_LARGE" : "IMAGE_TOO_LARGE",
       );
     }
 
-    const contentType = head.ContentType || "image/jpeg";
-    if (!contentType.toLowerCase().startsWith("image/")) {
+    if (!contentType.startsWith("image/") && !video) {
       return withCors(request, new Response("Unsupported media type", { status: 415 }));
     }
 
+    let range: string | undefined;
+    let start = 0;
+    let end = contentLength - 1;
+    const requestedRange = allowVideo ? request.headers.get("range") : null;
+    if (requestedRange) {
+      const match = /^bytes=(\d*)-(\d*)$/u.exec(requestedRange);
+      if (!match || (!match[1] && !match[2]))
+        return withCors(request, new Response(null, { status: 416, headers: { "Content-Range": `bytes */${contentLength}` } }));
+      if (match[1]) {
+        start = Number(match[1]);
+        if (match[2]) end = Math.min(Number(match[2]), end);
+      } else {
+        const suffix = Number(match[2]);
+        if (!Number.isSafeInteger(suffix) || suffix <= 0)
+          return withCors(request, new Response(null, { status: 416, headers: { "Content-Range": `bytes */${contentLength}` } }));
+        start = Math.max(0, contentLength - suffix);
+      }
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end)
+        return withCors(request, new Response(null, { status: 416, headers: { "Content-Range": `bytes */${contentLength}` } }));
+      range = `bytes=${start}-${end}`;
+    }
     const command = new GetObjectCommand({
       Bucket: env.R2_BUCKET_NAME,
       Key: objectKey,
+      ...(range ? { Range: range } : {}),
     });
 
     const res = await s3.send(command);
@@ -113,14 +140,25 @@ export async function handleImageProxyRoute(
     }
 
     return withCors(request, new Response(body.transformToWebStream(), {
+      status: range ? 206 : 200,
       headers: {
         "Content-Type": contentType,
-        "Content-Length": String(contentLength),
-        "Cache-Control": "public, max-age=86400",
+        "Content-Length": String(end - start + 1),
+        "Cache-Control": "private, max-age=3600",
+        ...(allowVideo ? { "Accept-Ranges": "bytes" } : {}),
+        ...(range ? { "Content-Range": `bytes ${start}-${end}/${contentLength}` } : {}),
       },
     }));
   } catch (error) {
-    console.error("[proxy] image fetch failed");
-    return withCors(request, new Response("Failed to fetch image", { status: 500 }));
+    console.error("[proxy] media fetch failed");
+    return withCors(request, new Response("Failed to fetch media", { status: 500 }));
   }
+}
+
+export async function handleImageProxyRoute(request: Request, authService: AuthService) {
+  return handleStorageProxyRoute(request, authService, false);
+}
+
+export async function handleMediaProxyRoute(request: Request, authService: AuthService) {
+  return handleStorageProxyRoute(request, authService, true);
 }

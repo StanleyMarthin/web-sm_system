@@ -15,12 +15,15 @@ import {
 import { getApiEnv } from "@/config/env";
 import type { WebSession } from "@/services/auth/session.service";
 import { S3GalleryUploadTicketProvider } from "@/services/storage/r2-upload.service";
+import { fetchWithTimeout } from "@/http/fetch-with-timeout";
 import {
   consumeUploadTicketForPublicUrl,
   createUploadNonce,
   extensionForGalleryMediaContentType,
   normalizeAllowedGalleryMediaContentType,
   storeUploadTicket,
+  assertImageMagicBytes,
+  parseGalleryMediaContentLength,
 } from "@/security/upload-ticket";
 
 const INDONESIAN_MONTHS = [
@@ -112,6 +115,9 @@ export interface GalleryService {
     session: WebSession,
     input: CreateGalleryPhotoRequest,
   ): Promise<GalleryPhotoRecord>;
+  uploadFile(session: WebSession, input: {
+    actualId: string; photoType: GalleryPhotoType; filename: string; contentType: string; bytes: Uint8Array<ArrayBuffer>;
+  }): Promise<{ publicUrl: string; objectKey: string }>;
   updatePhoto(
     session: WebSession,
     photoId: string,
@@ -243,6 +249,27 @@ export class DefaultGalleryService implements GalleryService {
     return ticket;
   }
 
+  async uploadFile(session: WebSession, input: {
+    actualId: string; photoType: GalleryPhotoType; filename: string; contentType: string; bytes: Uint8Array<ArrayBuffer>;
+  }) {
+    const contentType = normalizeAllowedGalleryMediaContentType(input.contentType);
+    const contentLength = parseGalleryMediaContentLength(String(input.bytes.byteLength), contentType);
+    if (contentType === "video/mp4") {
+      if (input.bytes.length < 12 || new TextDecoder().decode(input.bytes.subarray(4, 8)) !== "ftyp") throw new Error("INVALID_UPLOAD_CONTENT_TYPE");
+    } else assertImageMagicBytes(contentType, input.bytes);
+    const ticket = await this.createUploadTicket(session, { ...input, contentType, contentLength });
+    try {
+      const response = await fetchWithTimeout(ticket.uploadUrl, {
+        method: "PUT", headers: { "Content-Type": contentType }, body: input.bytes,
+        redirect: "error", timeoutMs: 30_000,
+      });
+      if (!response.ok) throw new Error("GALLERY_UPLOAD_FAILED");
+    } catch {
+      throw new Error("GALLERY_UPLOAD_FAILED");
+    }
+    return { publicUrl: ticket.publicUrl, objectKey: ticket.objectKey };
+  }
+
   async createPhoto(session: WebSession, input: CreateGalleryPhotoRequest) {
     const actual = await this.repository.getActualContext({
       employeeId: session.user.employeeId,
@@ -316,6 +343,14 @@ export class DefaultGalleryService implements GalleryService {
       throw new Error("PHOTO_MUTATION_LOCKED");
     }
 
+    const actual = await this.repository.getActualContext({
+      employeeId: session.user.employeeId,
+      scope: session.user.scope,
+      actualId: existing.actualId,
+    });
+    if (!actual) throw new Error("ACTUAL_NOT_FOUND");
+    if (actual.submittedToLedger) throw new Error("PHOTO_MUTATION_LOCKED");
+
     if (input.photoUrl) {
       await consumeUploadTicketForPublicUrl({
         employeeId: session.user.employeeId,
@@ -351,6 +386,14 @@ export class DefaultGalleryService implements GalleryService {
     if (existing.source !== "TEMP" || !existing.canDelete) {
       throw new Error("PHOTO_MUTATION_LOCKED");
     }
+
+    const actual = await this.repository.getActualContext({
+      employeeId: session.user.employeeId,
+      scope: session.user.scope,
+      actualId: existing.actualId,
+    });
+    if (!actual) throw new Error("ACTUAL_NOT_FOUND");
+    if (actual.submittedToLedger) throw new Error("PHOTO_MUTATION_LOCKED");
 
     await this.repository.deletePhoto(photoId);
     await this.auditService.log({

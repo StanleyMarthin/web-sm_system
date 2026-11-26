@@ -78,26 +78,29 @@ harus diperbarui secara eksplisit; setup tidak mereset volume yang sudah diisi.
 
 | Folder | Tanggung jawab |
 | --- | --- |
-| `apps/api/src` | Route HTTP, service bisnis, repository dan unit test di dekat implementasi |
-| `apps/api/tests` | Pengujian route/kontrak API dengan dependency sintetis |
-| `apps/web/modules` | UI dan helper per fitur beserta tesnya |
-| `apps/web/shared` | API client, auth, navigasi, komponen bersama dan tesnya |
-| `packages/contracts` | Schema payload dan normalisasi status bersama |
-| `packages/permissions` | Permission, scope dan kebijakan RBAC bersama |
+| `apps/api/src` | Route HTTP, service bisnis dan repository |
+| `apps/api/tests` | Pengujian route/kontrak API; `unit/` mengikuti struktur `src/` |
+| `apps/web/modules` | UI dan helper per fitur |
+| `apps/web/shared` | API client, auth, navigasi dan komponen bersama |
+| `apps/web/tests` | Tes web dengan susunan `app/`, `modules/` dan `shared/` sesuai source |
+| `packages/contracts/src` dan `packages/contracts/tests` | Schema payload serta tes kontraknya, dalam folder terpisah |
+| `packages/permissions/src` dan `packages/permissions/tests` | Kebijakan RBAC serta tesnya, dalam folder terpisah |
 | `packages/config` | Konfigurasi TypeScript bersama |
-| `tools/local` | Bootstrap schema kosong, login lokal dan pengujian kontraknya |
+| `tools/local` | Bootstrap schema kosong dan login lokal; pengujian di `tests/` |
 
 ```bash
 npm test                 # Seluruh suite web/API/shared dan bootstrap lokal
-npm run test:unit        # Tes dekat source API, web dan shared packages
-npm run test:api         # Suite route/kontrak API
+npm run test:unit        # Unit API, web dan shared packages
+npm run test:api         # Seluruh tes API
+npm run test:web         # Seluruh tes web
 npm run test:local       # Batas lokal serta kontrak login/refresh
 npm run typecheck       # TypeScript API, web dan bootstrap lokal
 npm run lint            # ESLint web
-bun --no-env-file test --isolate ./path/to/file.spec.ts
+bun --no-env-file test --isolate apps/web/tests/shared/datagrid/ag-grid-clipboard.spec.ts
 ```
 
 Tes memakai isolasi per file untuk mencegah mock atau variabel global bocor.
+File pengujian dipisahkan dari source dan tidak disertakan dalam build Docker.
 Jangan memuat environment produksi untuk menjalankan tes. Dua tes konektivitas
 hanya aktif saat `RUN_CONNECTIVITY_TESTS=1` diberikan secara eksplisit; gunakan
 lingkungan disposable untuk probe tersebut. Tes SQL dengan fake pool memeriksa
@@ -109,7 +112,12 @@ pembuatan query dan guard, bukan membuktikan eksekusi pada MySQL sesungguhnya.
   tetap bisa dibaca. Draft dipertahankan sampai submit berhasil. Tes planner
   mencakup jadwal, target harian dan identitas retry.
 - **Monitoring:** scope pemeriksa dan riwayat sesi mengikuti eksekusi pekerja.
-  Input monitoring tidak menghidupkan atau menghentikan timer pekerja.
+  Input monitoring tidak menghidupkan atau menghentikan timer pekerja. Status
+  aktual yang masih berjalan tetap Sedang Dikerjakan; setelah sesi ditutup,
+  status mengikuti hasil pekerja atau monitoring. Kolom QC kosong sampai Done.
+  Koreksi jam, progres, status dan catatan aktual di web hanya untuk MIS dengan
+  permission `TASK_CHECKPOINT`; catatan wajib dan jam jeda tetap dikecualikan.
+  Data yang sudah masuk ledger atau historis terlindungi tetap menolak koreksi.
 - **QC:** pemeriksaan KD dibedakan dari keputusan akhir QA. Rework memakai
   Countdown yang sama dan masuk draft Job Plan; hanya kekurangan waktu yang
   ditambahkan. Retry tidak membuat rework ganda; kegagalan penyimpanan rollback.
@@ -119,6 +127,35 @@ pembuatan query dan guard, bukan membuktikan eksekusi pada MySQL sesungguhnya.
 - **Unit/panel:** unit HOLD menolak pekerjaan baru. Item child menggunakan
   hubungan parent yang sudah ada. Normalisasi status tidak menciptakan bukti
   penyelesaian, monitoring atau QC.
+- **Dashboard:** pantauan divisi menghitung pekerja unik dari Job Plan/Actual
+  sesuai tanggal, unit dan divisi. Sudah kirim berarti semua tugas aktif sudah
+  ditutup; tugas jeda masih belum kirim. Klik persentase membuka pekerja yang
+  belum kirim. Pending sebelum Play dan Cancel dilewati. Monitoring serta QC
+  menggunakan bukti tersimpan, dengan QA sebagai keputusan QC akhir. Jam kerja
+  Semua/Normal/Lembur memakai target harian plan dan durasi aktual, termasuk
+  sesi berjalan; jeda tidak menambah waktu. Ringkasan horizontal tiap divisi
+  dapat dibuka untuk melihat total target dan aktual per unit. Target tugas
+  Cancel, Pending sebelum Play, dan tugas yang diganti dilewati; durasi yang
+  sudah dikerjakan tetap dihitung. Angka jam tidak dihitung dari persentase progres.
+- **Gallery:** daftar aktual menggunakan AG Grid. Setiap aktual memiliki media
+  tersendiri dengan pratinjau, unduh, tambah, ganti file, edit jenis/keterangan,
+  serta hapus sesuai permission database. Unggah melalui drag-and-drop, pilih
+  file, atau link Google Drive; foto maksimal 10 MB dan MP4 maksimal 25 MB.
+  Foto yang masuk rekapan tetap dapat dibaca dan diunduh, tetapi tidak diubah.
+  Monitoring hanya menyimpan unggahan baru dari event eksekusi, sehingga foto
+  yang sudah dihapus atau diganti tidak dipulihkan dari snapshot lama. Web/API
+  dan layanan Job Plan harus dirilis bersama untuk sinkronisasi ini.
+- **Unit / Tracking panel & part:** tombol Media membuka foto dan video dari
+  pendataan awal, seluruh aktual yang terkait, vendor/WOV, dan item SPF.
+  Hubungan memakai ID unit dan Master Panel, bukan kemiripan nama. Unggahan
+  memilih proses tujuan; jobdesc juga memilih Sebelum/Proses/Sesudah/Temuan.
+  Permission dan penguncian rekapan/periode tetap mengikuti sumbernya.
+  Video MP4 dapat diputar dan digeser waktunya melalui proxy media berautentikasi;
+  file Google Drive memakai pratinjau Drive dan tetap memerlukan akses file.
+  Lampiran WOV memakai migration `apps/api/db/migrations/20261117_add_vendor_media.sql`;
+  jalankan pada database purchase yang dituju saat rilis. Snapshot lokal sudah
+  menyertakannya untuk instalasi baru. Caption SPF juga memerlukan perubahan
+  pendamping pada layanan `backend-sm-spf`. PR/warehouse belum diubah.
 - **Bootstrap:** koneksi terisolasi, password hash, refresh terikat device,
   rotasi token, dan autentikasi endpoint sinkronisasi sesi lokal.
 

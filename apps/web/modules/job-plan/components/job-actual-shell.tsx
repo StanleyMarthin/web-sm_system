@@ -1,12 +1,14 @@
 "use client";
 
 import type { JobPlanRuntimeReadItem } from "@smsystem/contracts/job-plan-runtime";
-import type { JobPlanRecord } from "@smsystem/contracts/job-plan";
+import type { JobPlanMode, JobPlanRecord } from "@smsystem/contracts/job-plan";
 import type { QcInspectionRecord } from "@smsystem/contracts/qc";
-import type { ColDef, ICellRendererParams } from "ag-grid-community";
+import type { MonitoringHistoryEntry } from "@smsystem/contracts/monitoring";
+import type { ColDef, GridApi, ICellRendererParams, RowSelectionOptions } from "ag-grid-community";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
+import { CalendarPlus, Check, ChevronDown, ClipboardCheck, Download, Pencil, Printer } from "lucide-react";
 import {
   createJobPlanCommandId,
   fetchJobPlanRuntimeList,
@@ -17,9 +19,15 @@ import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
 import { DataGridStatusBadge } from "@/shared/datagrid/status-badge";
 import { fetchQcDetail, passQc, rejectQc } from "@/shared/api/qc/qc";
 import { fetchJobActualRows } from "@/shared/api/job-plan/job-plan";
+import { fetchMonitoringHistory } from "@/shared/api/monitoring/history";
+import { submitActualRecap } from "@/shared/api/monitoring/recap";
+import { notifyWorkHoursChanged } from "@/shared/api/monitoring/work-hours";
 import { ActionButton, CompactDateInput, PageHeader } from "@/shared/ui/compact";
 import { useSweetAlert } from "@/shared/ui/sweet-alert";
 import { normalizeSmsDurationText, normalizeSmsTimeText } from "@/shared/datagrid/parsers";
+import { buildJobActualPrintHtml, collectJobPlanGridReport, downloadJobPlanReport } from "../job-plan-report";
+import { buildReplanJobPlanHref, canReplanJob } from "../job-plan-replan";
+import { canRecapActual } from "../job-actual-recap";
 import {
   buildManualExecutionJobPlanRuntimePayload,
   createManualExecutionDraft,
@@ -28,10 +36,12 @@ import {
   liveJobPlanUnverifiedMinutes,
   jobActualQcStatus as qcStatus,
   jobActualWorkStatus as actualWorkStatus,
+  jobActualWorkLabel as actualWorkLabel,
   minutesToDuration,
   toJobPlanRuntimeDisplayRows,
   canPerformJobPlanAction,
   toLocalDateValue,
+  timeFromDateTime,
   validateManualExecutionDraft,
   type JobPlanCountdownOption,
   type JobPlanEmployeeOption,
@@ -42,9 +52,12 @@ import {
 interface JobActualShellProps {
   userId: string;
   canInput: boolean;
+  canEditActual?: boolean;
+  canRecap?: boolean;
   canMonitor: boolean;
   canValidate: boolean;
   canRequestJobdesc?: boolean;
+  canCreatePlan?: boolean;
   initialDate: string | null;
   countdowns: JobPlanCountdownOption[];
   employees: JobPlanEmployeeOption[];
@@ -65,6 +78,7 @@ interface JobActualReviewDraft {
   jobDescription: string;
   verifiedMinutes: number;
   status: ActualProgressStatus;
+  canChangeStatus: boolean;
   progressText: string;
   noteText: string;
   qcResult: QcResultDraft;
@@ -84,7 +98,9 @@ interface JobActualReviewDraft {
 
 interface JobActualMonitoringDetail {
   row: JobPlanRuntimeDisplayRow;
-  actual?: JobPlanRecord;
+  history: MonitoringHistoryEntry[];
+  loading: boolean;
+  error: string | null;
 }
 
 const progressStatusLabels: Record<ActualProgressStatus, string> = {
@@ -93,9 +109,9 @@ const progressStatusLabels: Record<ActualProgressStatus, string> = {
   done: "Selesai",
 };
 
-function monitoringStatus(row: JobPlanRuntimeDisplayRow) {
-  if (row.persistedWorkMinutes > 0) return "Sudah monitoring";
-  if (row.unverifiedWorkMinutes > 0 || row.accumulatedWorkMinutes > 0) return "Perlu monitoring";
+function monitoringStatus(row: JobPlanRuntimeDisplayRow, hasHistory = false) {
+  if (hasHistory || row.hasMonitoring === true || row.monitoringHistory.length > 0) return "Sudah monitoring";
+  if (row.persistedWorkMinutes > 0 || row.unverifiedWorkMinutes > 0 || row.accumulatedWorkMinutes > 0) return "Lihat monitoring";
   return "Belum ada aktual";
 }
 
@@ -122,14 +138,8 @@ function uniqueByValue(options: Array<{ value: string; label: string }>) {
   }).sort((left, right) => left.label.localeCompare(right.label));
 }
 
-function timeFromDateTime(value: string) {
-  return value.includes("T") ? value.split("T")[1]?.slice(0, 5) ?? "" : value.slice(0, 5);
-}
-
 function timeOnly(value: string | null | undefined) {
-  if (!value) return "-";
-  const timePart = value.includes("T") ? value.split("T")[1] : value.split(" ")[1] ?? value;
-  return timePart.slice(0, 5) || "-";
+  return timeFromDateTime(value ?? "") || "-";
 }
 
 function timeFromDate(value: Date) {
@@ -142,29 +152,6 @@ function actualTimeText(row: JobPlanRuntimeDisplayRow | undefined, actual: JobPl
   const value = runtimeValue ?? legacyValue ?? "";
   if (!value && kind === "finish" && row?.executionState === "RUNNING" && row.activeSegmentStartedAt) return timeFromDate(now);
   return value ? timeFromDateTime(value) : "-";
-}
-
-function monitoringDetailText(row: JobPlanRuntimeDisplayRow, actual: JobPlanRecord | undefined, now: Date) {
-  const start = actualTimeText(row, actual, "start", now);
-  const finish = actualTimeText(row, actual, "finish", now);
-  const liveMinutes = liveJobPlanActualMinutes(row, now);
-  const durationMinutes = row.persistedWorkMinutes > 0 ? row.persistedWorkMinutes : liveMinutes;
-  const progress = row.progressPercent ?? actual?.actualProgressPercent ?? (row.persistedWorkMinutes > 0 ? 100 : 0);
-  const duration = minutesToDuration(durationMinutes);
-  if (start !== "-" && finish !== "-") return `${start} - ${finish} | ${duration} (${progress}%)`;
-  return `${duration} (${progress}%)`;
-}
-
-function monitoringHistoryEntries(row: JobPlanRuntimeDisplayRow, actual: JobPlanRecord | undefined, now: Date) {
-  const entries = row.monitoringHistory
-    .slice(0, 3)
-    .map((item, index) => ({
-      sequence: item.sequence || index + 1,
-      text: `${item.time ? timeFromDateTime(item.time) : "-"} (${item.progress ?? 0}%)`,
-    }));
-  if (entries.length > 0) return entries;
-  if (row.persistedWorkMinutes <= 0) return [];
-  return [{ sequence: 1, text: monitoringDetailText(row, actual, now).replace(/\s\|\s\d{2}:\d{2}/u, "") }];
 }
 
 function canAddMonitoring(row: JobPlanRuntimeDisplayRow, actual?: JobPlanRecord) {
@@ -194,6 +181,24 @@ function normalizeActualDraftTimes(draft: JobPlanRuntimeManualExecutionDraft): J
   };
 }
 
+function localDateTime(value: string) {
+  const date = new Date(value);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}T${timeFromDate(date)}`;
+}
+
+function createActualCorrectionDraft(row: JobPlanRuntimeDisplayRow): JobPlanRuntimeManualExecutionDraft {
+  return {
+    ...createManualExecutionDraft(row),
+    correctActual: true,
+    commandId: createJobPlanCommandId("web-actual-correction"),
+    actualStart: row.actualStartAt ? localDateTime(row.actualStartAt) : "",
+    actualFinish: row.actualFinishAt ? localDateTime(row.actualFinishAt) : "",
+    status: row.executionStatus === "done" ? "done" : row.executionStatus === "cancel" ? "pending" : "on_progress",
+    progressText: String(row.progressPercent ?? 0),
+    noteText: "",
+  };
+}
+
 function createActualDraft(row: JobPlanRuntimeDisplayRow): JobPlanRuntimeManualExecutionDraft {
   return {
     ...createManualExecutionDraft(row),
@@ -213,7 +218,8 @@ function createReviewDraft(action: ReviewAction, row: JobPlanRuntimeDisplayRow, 
     panelName: row.panelName,
     jobDescription: row.jobDescription,
     verifiedMinutes: row.accumulatedWorkMinutes,
-    status: "done",
+    status: row.executionStatus === "done" ? "done" : row.executionStatus === "cancel" ? "pending" : "on_progress",
+    canChangeStatus: ["FINISHED_PENDING_VALIDATION", "VALIDATED"].includes(row.executionState),
     progressText: String(progress),
     noteText: action === "qc" ? "Pekerjaan selesai dan siap ditutup final." : "",
     qcResult: "lolos",
@@ -312,9 +318,12 @@ function fieldClassName() {
 export function JobActualShell({
   userId,
   canInput,
+  canEditActual = false,
+  canRecap = false,
   canMonitor,
   canValidate,
   canRequestJobdesc = false,
+  canCreatePlan = false,
   initialDate,
   countdowns,
   employees,
@@ -324,7 +333,10 @@ export function JobActualShell({
   const [currentActualRows, setCurrentActualRows] = useState(actualRows);
   const loadRequest = useRef(0);
   const qcRequest = useRef(0);
+  const monitoringRequest = useRef(0);
+  const monitoringDialog = useRef<HTMLDialogElement>(null);
   const [dateFilter, setDateFilter] = useState(initialDate ?? toLocalDateValue());
+  const [workModeFilter, setWorkModeFilter] = useState<JobPlanMode>("all");
   const [kpFilter, setKpFilter] = useState("");
   const [qaFilter, setQaFilter] = useState("");
   const [divisionFilter, setDivisionFilter] = useState("");
@@ -332,12 +344,22 @@ export function JobActualShell({
   const [draft, setDraft] = useState<JobPlanRuntimeManualExecutionDraft | null>(null);
   const [reviewDraft, setReviewDraft] = useState<JobActualReviewDraft | null>(null);
   const [monitoringDetail, setMonitoringDetail] = useState<JobActualMonitoringDetail | null>(null);
+  const [monitoredPlans, setMonitoredPlans] = useState<Set<string>>(() => new Set());
   const [qcDetail, setQcDetail] = useState<{
     row: JobPlanRuntimeDisplayRow; history: QcInspectionRecord[]; loading: boolean; error: string | null;
   } | null>(null);
   const [photoPreview, setPhotoPreview] = useState<{ url: string; label: string } | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [recapProgress, setRecapProgress] = useState<{ completed: number; total: number } | null>(null);
+  const [selectedRows, setSelectedRows] = useState<JobPlanRuntimeDisplayRow[]>([]);
+  const [recapFailures, setRecapFailures] = useState<Array<{ planId: string; label: string; message: string }>>([]);
+  const [recappedPlans, setRecappedPlans] = useState<Set<string>>(() => new Set());
+  const recapCommands = useRef(new Map<string, { userId: string; commandId: string; expectedVersion: number }>());
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportMenu = useRef<HTMLDivElement>(null);
+  const [gridApi, setGridApi] = useState<GridApi<JobPlanRuntimeDisplayRow> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => new Date());
   const sweetAlert = useSweetAlert();
@@ -346,7 +368,7 @@ export function JobActualShell({
     const request = ++loadRequest.current;
     setIsLoading(true);
     const [result, actual] = await Promise.all([
-      fetchJobPlanRuntimeList({ userId, view: "execution", date: dateFilter }),
+      fetchJobPlanRuntimeList({ userId, view: "execution", date: dateFilter, workMode: "all" }),
       fetchJobActualRows(dateFilter),
     ]);
     if (request !== loadRequest.current) return;
@@ -368,19 +390,34 @@ export function JobActualShell({
     return () => {
       loadRequest.current += 1;
       qcRequest.current += 1;
+      monitoringRequest.current += 1;
       window.removeEventListener("focus", refresh);
     };
   }, [userId, dateFilter]);
 
   useEffect(() => {
+    if (monitoringDetail && !monitoringDialog.current?.open) monitoringDialog.current?.showModal();
+    else if (!monitoringDetail) monitoringDialog.current?.close();
+  }, [monitoringDetail]);
+
+  useEffect(() => {
     function beforeUnload(event: BeforeUnloadEvent) {
-      if (!draft && !reviewDraft) return;
+      if (!draft && !reviewDraft && !recapProgress) return;
       event.preventDefault();
       event.returnValue = "Ada perubahan yang belum disimpan.";
     }
     window.addEventListener("beforeunload", beforeUnload);
     return () => window.removeEventListener("beforeunload", beforeUnload);
-  }, [draft, reviewDraft]);
+  }, [draft, reviewDraft, recapProgress]);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const close = (event: PointerEvent) => {
+      if (!exportMenu.current?.contains(event.target as Node)) setExportMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [exportMenuOpen]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowTick(new Date()), 30_000);
@@ -395,6 +432,101 @@ export function JobActualShell({
     return { ...row, accumulatedWorkMinutes, unverifiedWorkMinutes, isLiveProjected: true };
   }), [baseRows, nowTick]);
   const actualByPlanId = useMemo(() => new Map(currentActualRows.map((row) => [row.planId, row])), [currentActualRows]);
+
+  function updateSelection(api: GridApi<JobPlanRuntimeDisplayRow>) {
+    const selected: JobPlanRuntimeDisplayRow[] = [];
+    api.forEachNodeAfterFilter((node) => {
+      if (node.isSelected() && node.data) selected.push(node.data);
+    });
+    setSelectedRows(selected);
+  }
+
+  async function recapSelectedActuals() {
+    if (!canRecap || recapProgress || !gridApi || isLoading || isSaving || draft || reviewDraft) return;
+    const selected: JobPlanRuntimeDisplayRow[] = [];
+    gridApi.forEachNodeAfterFilter((node) => {
+      const row = node.data;
+      if (node.isSelected() && row?.planId && !recappedPlans.has(row.planId) && canRecapActual(row, actualByPlanId.get(row.planId))) selected.push(row);
+    });
+    if (selected.length === 0) return;
+    setRecapProgress({ completed: 0, total: selected.length });
+    try {
+      const confirmed = await sweetAlert.confirm({
+        title: `Rekap ${selected.length} pekerjaan?`,
+        description: `${selected.length} pekerjaan terpilih dengan total ${minutesToDuration(selected.reduce((total, row) => total + row.accumulatedWorkMinutes, 0))} jam aktual akan masuk report dan dikunci.`,
+        confirmLabel: "Masukkan ke rekap",
+      });
+      if (!confirmed) return;
+      setRecapFailures([]);
+      const failures: typeof recapFailures = [];
+      let succeeded = 0;
+      for (const [index, row] of selected.entries()) {
+        const planId = row.planId!;
+        try {
+          const actual = actualByPlanId.get(planId);
+          const runtime = items.find((item) => item.plan_id === planId);
+          let prepare;
+          if (runtime?.source === "V2_REDIS") {
+            if (!row.version) throw new Error("Versi aktual belum tersedia. Muat ulang lalu coba lagi.");
+            prepare = recapCommands.current.get(planId);
+            if (!prepare || prepare.expectedVersion !== row.version) {
+              prepare = { userId, commandId: createJobPlanCommandId("web-recap"), expectedVersion: row.version };
+              recapCommands.current.set(planId, prepare);
+            }
+          }
+          await submitActualRecap({ planId, actualId: actual?.actualId, prepare });
+          succeeded++;
+          setRecappedPlans((current) => new Set(current).add(planId));
+          recapCommands.current.delete(planId);
+          if (!gridApi.isDestroyed()) gridApi.getRowNode(row.clientId)?.setSelected(false);
+        } catch (failure) {
+          failures.push({ planId, label: `${row.employeeName} · ${row.jobDescription}`, message: failure instanceof Error ? failure.message : "Rekap belum terkonfirmasi. Coba lagi." });
+        }
+        setRecapProgress({ completed: index + 1, total: selected.length });
+      }
+      setRecapFailures(failures);
+      if (succeeded > 0) {
+        notifyWorkHoursChanged();
+        sweetAlert.notifySuccess(`${succeeded} pekerjaan sudah direkap`, "Aktual sudah masuk report. Jam Karyawan tetap dihitung satu kali.");
+      }
+      if (failures.length > 0) sweetAlert.notifyWarning(`${failures.length} pekerjaan belum direkap`, "Periksa rinciannya lalu coba lagi untuk pekerjaan yang masih dipilih.");
+      await load();
+    } catch (failure) {
+      sweetAlert.notifyError("Rekap belum terkonfirmasi", failure instanceof Error ? failure.message : "Coba lagi dengan data yang sama.");
+    } finally { setRecapProgress(null); }
+  }
+
+  const rowSelection = useMemo<RowSelectionOptions<JobPlanRuntimeDisplayRow>>(() => ({
+    mode: "multiRow",
+    selectAll: "filtered",
+    enableClickSelection: false,
+    isRowSelectable: ({ data }) => Boolean(canRecap && data?.planId && !recappedPlans.has(data.planId)
+      && canRecapActual(data, actualByPlanId.get(data.planId))),
+  }), [canRecap, actualByPlanId, recappedPlans]);
+
+  function closeExportMenu() {
+    setExportMenuOpen(false);
+    exportMenu.current?.querySelector("button")?.focus();
+  }
+
+  async function openMonitoringDetail(row: JobPlanRuntimeDisplayRow) {
+    const request = ++monitoringRequest.current;
+    setDraft(null);
+    setReviewDraft(null);
+    qcRequest.current += 1;
+    setQcDetail(null);
+    setMonitoringDetail({ row, history: [], loading: true, error: null });
+    try {
+      if (!row.planId) throw new Error("Rencana pekerjaan belum tersedia untuk membuka riwayat monitoring.");
+      const history = await fetchMonitoringHistory(row.planId);
+      if (request === monitoringRequest.current && history.length > 0) setMonitoredPlans((current) => new Set(current).add(row.planId!));
+      if (request === monitoringRequest.current) setMonitoringDetail((current) => current?.row.planId === row.planId
+        ? { row, history, loading: false, error: null } : current);
+    } catch (failure) {
+      if (request === monitoringRequest.current) setMonitoringDetail((current) => current?.row.planId === row.planId
+        ? { row, history: [], loading: false, error: failure instanceof Error ? failure.message : "Riwayat monitoring belum bisa dimuat. Coba lagi." } : current);
+    }
+  }
 
   async function openQcDetail(row: JobPlanRuntimeDisplayRow) {
     const request = ++qcRequest.current;
@@ -414,14 +546,13 @@ export function JobActualShell({
   }
   const filteredRows = useMemo(() => rows.filter((row) => {
     if (dateFilter && row.taskDate !== dateFilter) return false;
+    if (workModeFilter !== "all" && row.workMode !== workModeFilter) return false;
     if (kpFilter && row.kpId !== kpFilter) return false;
     if (qaFilter && !row.qaIds.includes(qaFilter)) return false;
     if (divisionFilter && row.divisionName !== divisionFilter) return false;
-    if (statusFilter === "CANCEL") {
-      if (row.executionStatus !== "cancel") return false;
-    } else if (statusFilter && (row.executionStatus === "cancel" || (row.executionState !== statusFilter && row.approvalState !== statusFilter))) return false;
+    if (statusFilter && actualWorkStatus(row) !== statusFilter) return false;
     return true;
-  }), [dateFilter, divisionFilter, kpFilter, qaFilter, rows, statusFilter]);
+  }), [dateFilter, divisionFilter, kpFilter, qaFilter, rows, statusFilter, workModeFilter]);
 
   const kpOptions = useMemo(() => uniqueByValue(countdowns.map((item) => ({
     value: item.kpId ?? "",
@@ -436,25 +567,17 @@ export function JobActualShell({
     label: row.divisionName,
   }))), [rows]);
   const statusOptions = [
-    ["DRAFT", "Draft"],
-    ["DIVISION_REVIEW", "Review QA"],
-    ["UNIT_REVIEW", "Review KP"],
-    ["MANAGEMENT_REVIEW", "Review PM"],
-    ["NOT_STARTED", "Plan"],
-    ["RUNNING", "Berjalan"],
-    ["HOLD", "Jeda / Pending"],
-    ["CANCEL", "Dibatalkan"],
-    ["FINISHED_PENDING_VALIDATION", "Selesai"],
-    ["VALIDATED", "Tervalidasi"],
+    ["PLAN", "Rencana"], ["ONPROGRESS", "Sedang dikerjakan / On Progress"],
+    ["JEDA", "Jeda"], ["PENDING", "Pending"], ["CANCEL", "Dibatalkan"], ["DONE", "Selesai"],
   ] as const;
   const summaryItems = useMemo(() => [
-    { label: "Siap Input", value: rows.filter((row) => row.approvalState === "APPROVED" && row.executionState === "NOT_STARTED").length },
-    { label: "Menunggu QC / QA", value: rows.filter((row) => ["Menunggu QC", "QC_KD · Menunggu QA"].includes(qcStatus(row, row.planId ? actualByPlanId.get(row.planId) : undefined))).length, tone: "warn" as const },
-    { label: "Lolos QC", value: rows.filter((row) => qcStatus(row, row.planId ? actualByPlanId.get(row.planId) : undefined) === "Lolos QC").length, tone: "up" as const },
-  ], [rows, actualByPlanId]);
+    { label: "Siap Input", value: filteredRows.filter((row) => row.approvalState === "APPROVED" && row.executionState === "NOT_STARTED").length },
+    { label: "Menunggu QC / QA", value: filteredRows.filter((row) => ["Menunggu QC", "QC_KD · Menunggu QA"].includes(qcStatus(row, row.planId ? actualByPlanId.get(row.planId) : undefined))).length, tone: "warn" as const },
+    { label: "Lolos QC", value: filteredRows.filter((row) => qcStatus(row, row.planId ? actualByPlanId.get(row.planId) : undefined) === "Lolos QC").length, tone: "up" as const },
+  ], [filteredRows, actualByPlanId]);
 
   const columnDefs = useMemo<ColDef<JobPlanRuntimeDisplayRow>[]>(() => [
-    { headerName: "TEAM", field: "divisionName", minWidth: 125, pinned: "left" },
+    { headerName: "DIVISI", field: "divisionName", minWidth: 125, pinned: "left" },
     { headerName: "PERSONIL", field: "employeeName", minWidth: 155, flex: 0.8 },
     { headerName: "NAMA UNIT", field: "unitName", minWidth: 120 },
     { headerName: "NAMA PANEL / PART", field: "panelName", minWidth: 160, flex: 0.9 },
@@ -470,33 +593,36 @@ export function JobActualShell({
       minWidth: 120,
       valueFormatter: ({ value }) => minutesToDuration(Number(value ?? 0)),
     },
-    { headerName: "STATUS", minWidth: 115, valueGetter: ({ data }) => data ? actualWorkStatus(data) : "", cellRenderer: ({ data }: ICellRendererParams<JobPlanRuntimeDisplayRow>) => data ? <DataGridStatusBadge value={actualWorkStatus(data)} /> : null },
+    { headerName: "STATUS", minWidth: 145, valueGetter: ({ data }) => data ? actualWorkLabel(data) : "", cellRenderer: ({ data }: ICellRendererParams<JobPlanRuntimeDisplayRow>) => data ? <DataGridStatusBadge value={actualWorkStatus(data)} label={actualWorkLabel(data)} /> : null },
     { headerName: "PERSENTASE", minWidth: 115, valueGetter: ({ data }) => data ? actualProgressText(data, data.planId ? actualByPlanId.get(data.planId) : undefined) : "" },
     {
       headerName: "MONITORING",
       minWidth: 155,
-      valueGetter: ({ data }) => data ? monitoringStatus(data) : "",
+      valueGetter: ({ data }) => data ? monitoringStatus(data, monitoredPlans.has(data.planId ?? "")) : "",
       cellRenderer: ({ data }: ICellRendererParams<JobPlanRuntimeDisplayRow>) => data ? (
         <button
           type="button"
           className="inline-flex h-full items-center"
-          onClick={() => {
-            setDraft(null);
-            setReviewDraft(null);
-            qcRequest.current += 1;
-            setQcDetail(null);
-            setMonitoringDetail({ row: data, actual: data.planId ? actualByPlanId.get(data.planId) : undefined });
-          }}
+          aria-label={`Lihat hasil monitoring ${data.jobDescription}`}
+          onClick={() => void openMonitoringDetail(data)}
         >
-          <DataGridStatusBadge value={monitoringStatus(data)} />
+          <DataGridStatusBadge value={monitoringStatus(data, monitoredPlans.has(data.planId ?? ""))} />
         </button>
       ) : null,
     },
-    { headerName: "QC", minWidth: 245, valueGetter: ({ data }) => data ? qcStatus(data, data.planId ? actualByPlanId.get(data.planId) : undefined) : "", cellRenderer: ({ data }: ICellRendererParams<JobPlanRuntimeDisplayRow>) => data ? (
-      <button type="button" className="inline-flex h-full items-center" aria-label={`Lihat riwayat QC ${data.jobDescription}`} onClick={() => void openQcDetail(data)}>
-        <DataGridStatusBadge value={qcStatus(data, data.planId ? actualByPlanId.get(data.planId) : undefined)} />
-      </button>
-    ) : null },
+    {
+      headerName: "QC", minWidth: 245,
+      valueGetter: ({ data }) => data ? qcStatus(data, data.planId ? actualByPlanId.get(data.planId) : undefined) : "",
+      cellRenderer: ({ data }: ICellRendererParams<JobPlanRuntimeDisplayRow>) => {
+        if (!data) return null;
+        const status = qcStatus(data, data.planId ? actualByPlanId.get(data.planId) : undefined);
+        if (status === "-") return <span className="text-muted-foreground">-</span>;
+        return <button type="button" className="inline-flex h-full items-center" aria-label={`Lihat riwayat QC ${data.jobDescription}`} onClick={() => void openQcDetail(data)}>
+          <DataGridStatusBadge value={status} />
+        </button>;
+      },
+    },
+
     {
       headerName: "CATATAN AKTUAL",
       minWidth: 180,
@@ -526,53 +652,76 @@ export function JobActualShell({
     },
     {
       headerName: "AKSI",
-      width: 230,
+      colId: "actions",
+      width: (canEditActual ? 285 : 230) + (canCreatePlan ? 45 : 0),
       pinned: "right",
       sortable: false,
       filter: false,
-      cellRenderer: ({ data }: ICellRendererParams<JobPlanRuntimeDisplayRow>) => data ? (
+      cellRenderer: ({ data }: ICellRendererParams<JobPlanRuntimeDisplayRow>) => data?.planId && (actualByPlanId.get(data.planId)?.actualSubmittedToLedger || recappedPlans.has(data.planId))
+        ? <span className="inline-flex h-full items-center gap-1.5 text-[11px] text-muted-foreground"><Check className="h-3.5 w-3.5" aria-hidden="true" />Sudah direkap</span>
+        : data ? (
         <div className="flex h-full items-center gap-1">
           <button type="button" className="border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted" disabled={!canInput || !canPerformJobPlanAction(data, "manual_execution") || !data.planId || !data.version || data.executionStatus === "cancel"} onClick={() => {
             setReviewDraft(null);
             setMonitoringDetail(null);
             setDraft(createActualDraft(data));
           }}>Input</button>
+
           <button type="button" className="border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted" disabled={!canMonitor || !canPerformJobPlanAction(data, "monitor") || !data.planId || !data.version || data.accumulatedWorkMinutes <= 0 || !canAddMonitoring(data, data.planId ? actualByPlanId.get(data.planId) : undefined)} onClick={() => {
             setDraft(null);
             setMonitoringDetail(null);
             setReviewDraft(createReviewDraft("monitor", data, data.planId ? actualByPlanId.get(data.planId) : undefined));
           }}>Monitor</button>
-          <button type="button" className="border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted" disabled={!canValidate || !data.planId || !data.version || data.accumulatedWorkMinutes <= 0 || !["READY_QC", "DONE"].includes(actualWorkStatus(data))} onClick={() => {
+          <button type="button" className="border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted" disabled={!canValidate || !data.planId || !data.version || data.accumulatedWorkMinutes <= 0 || actualWorkStatus(data) !== "DONE"} onClick={() => {
             setDraft(null);
             setMonitoringDetail(null);
             setReviewDraft(createReviewDraft("qc", data, data.planId ? actualByPlanId.get(data.planId) : undefined));
           }}>QC</button>
+          {canCreatePlan && canReplanJob(data, countdowns.find((item) => item.value === data.coreId)) ? <Link href={buildReplanJobPlanHref(data)} title="Rencanakan lagi" aria-label={`Rencanakan lagi ${data.jobDescription}`} className="inline-flex h-9 w-9 shrink-0 items-center justify-center border border-border text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50"><CalendarPlus className="h-3.5 w-3.5" aria-hidden="true" /></Link> : null}
+          {canEditActual && data.availableActions?.includes("correct_actual") ? <button type="button" title="Edit aktual" aria-label={`Edit aktual ${data.jobDescription}`} className="inline-flex h-9 w-9 shrink-0 items-center justify-center border border-border text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50" disabled={!data.planId || !data.version} onClick={() => {
+            setReviewDraft(null);
+            setMonitoringDetail(null);
+            setDraft(createActualCorrectionDraft(data));
+          }}><Pencil className="h-3.5 w-3.5" aria-hidden="true" /></button> : null}
         </div>
       ) : null,
     },
-  ], [actualByPlanId, canInput, canMonitor, canValidate, nowTick]);
+  ], [actualByPlanId, canInput, canEditActual, canCreatePlan, canMonitor, canValidate, countdowns, monitoredPlans, nowTick, recappedPlans]);
 
   async function saveActual() {
-    if (!draft || isSaving || !canInput) return;
+    if (!draft || isSaving || (draft.correctActual ? !canEditActual : !canInput)) return;
     const row = rows.find(item => item.planId === draft.planId);
-    if (!row || !canPerformJobPlanAction(row, "manual_execution")) return;
+    if (!row || !canPerformJobPlanAction(row, draft.correctActual ? "correct_actual" : "manual_execution")) return;
     const normalizedDraft = normalizeActualDraftTimes(draft);
-    const message = validateManualExecutionDraft(normalizedDraft);
+    const message = normalizedDraft.correctActual && !normalizedDraft.noteText?.trim() ? "Catatan koreksi wajib diisi." : validateManualExecutionDraft(normalizedDraft);
     if (message) {
       setDraft({ ...normalizedDraft, error: message });
       return;
     }
     setIsSaving(true);
-    const result = await manualExecuteJobPlan(normalizedDraft.planId, buildManualExecutionJobPlanRuntimePayload(normalizedDraft, userId, createJobPlanCommandId("web-actual")));
-    if (!result.success) {
-      setDraft({ ...normalizedDraft, error: result.message });
-      setError(result.message);
-    } else {
-      setDraft(null);
-      setMonitoringDetail(null);
-      await load();
+    try {
+      const result = normalizedDraft.correctActual
+        ? await monitorJobPlan(normalizedDraft.planId, {
+          userId, commandId: normalizedDraft.commandId ?? createJobPlanCommandId("web-actual-correction"), expectedVersion: normalizedDraft.expectedVersion,
+          correctActual: true, actualStart: new Date(normalizedDraft.actualStart).toISOString(), actualFinish: new Date(normalizedDraft.actualFinish).toISOString(),
+          progressSeen: Number(normalizedDraft.progressText), status: normalizedDraft.status === "pending" ? "cancel" : normalizedDraft.status === "on_progress" ? "onprogress" : "done",
+          note: normalizedDraft.noteText!.trim(),
+        })
+        : await manualExecuteJobPlan(normalizedDraft.planId, buildManualExecutionJobPlanRuntimePayload(normalizedDraft, userId, createJobPlanCommandId("web-actual")));
+      if (!result.success) {
+        setDraft({ ...normalizedDraft, error: result.message });
+        setError(result.message);
+      } else {
+        setDraft(null);
+        setMonitoringDetail(null);
+        notifyWorkHoursChanged();
+        await load();
+      }
+    } catch {
+      setDraft({ ...normalizedDraft, error: "Penyimpanan belum terkonfirmasi. Coba lagi dengan data yang sama." });
+    } finally {
+      setIsSaving(false);
     }
-    setIsSaving(false);
   }
 
   async function saveReview() {
@@ -604,7 +753,9 @@ export function JobActualShell({
     };
     let result: Awaited<ReturnType<typeof monitorJobPlan>> | Awaited<ReturnType<typeof passQc>> | Awaited<ReturnType<typeof rejectQc>>;
     if (reviewDraft.action === "monitor") {
-      result = await monitorJobPlan(reviewDraft.planId, { ...input, progressSeen: progress });
+      result = await monitorJobPlan(reviewDraft.planId, { ...input, progressSeen: progress,
+        ...(reviewDraft.canChangeStatus ? { status: reviewDraft.status === "pending" ? "cancel" : reviewDraft.status === "on_progress" ? "onprogress" : "done" } : {}),
+      });
     } else {
       const duration = optionalPositiveInteger(reviewDraft.qcDurationMinutesText, "Durasi QC").value;
       const photoBeforeUrl = optionalUrl(reviewDraft.qcPhotoBeforeUrl, "Foto QC 1").value;
@@ -637,18 +788,40 @@ export function JobActualShell({
     } else {
       setReviewDraft(null);
       setMonitoringDetail(null);
+      notifyWorkHoursChanged();
     }
     await load();
     setIsSaving(false);
   }
 
-  const monitoringDetailEntries = monitoringDetail
-    ? monitoringHistoryEntries(monitoringDetail.row, monitoringDetail.actual, nowTick)
-    : [];
-  const monitoringDetailCanInput = monitoringDetail
-    ? canAddMonitoring(monitoringDetail.row, monitoringDetail.actual)
-    : false;
+  async function downloadReport() {
+    if (!gridApi || isLoading || isDownloading) return;
+    setIsDownloading(true);
+    try {
+      await downloadJobPlanReport(collectJobPlanGridReport(gridApi, "Hasil Pekerjaan", dateFilter), `job-actual-${workModeFilter}-${dateFilter}.xlsx`);
+    } catch (error) { setError(error instanceof Error ? error.message : "Data belum bisa diunduh. Coba lagi."); }
+    finally { setIsDownloading(false); }
+  }
 
+  function openReportPrint() {
+    if (!gridApi || isLoading || gridApi.isDestroyed()) return;
+    try {
+      const report = collectJobPlanGridReport(gridApi, "Hasil Pekerjaan", dateFilter);
+      const iframe = document.createElement("iframe");
+      iframe.title = "Cetak aktual";
+      iframe.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0";
+      iframe.onload = () => {
+        try {
+          const target = iframe.contentWindow;
+          if (!target) throw new Error("Halaman cetak belum tersedia.");
+          target.onafterprint = () => iframe.remove();
+          target.focus(); target.print();
+        } catch { iframe.remove(); setError("Halaman cetak belum bisa dibuka. Coba lagi."); }
+      };
+      iframe.srcdoc = buildJobActualPrintHtml(report);
+      document.body.appendChild(iframe);
+    } catch (error) { setError(error instanceof Error ? error.message : "Data cetak belum bisa dimuat."); }
+  }
   return (
     <div className="space-y-3">
       {sweetAlert.alertElement}
@@ -657,6 +830,17 @@ export function JobActualShell({
           eyebrow="JOB ACTUAL"
           title="Hasil Pekerjaan"
           actions={<div className="flex flex-wrap items-center gap-3">
+            <div className="inline-flex h-9 border border-border bg-background" role="group" aria-label="Mode pekerjaan">
+              {([ ["all", "Semua"], ["normal", "Normal"], ["overtime", "Lembur"] ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={workModeFilter === value}
+                  onClick={() => setWorkModeFilter((current) => current === value && value !== "all" ? "all" : value)}
+                  className={`border-r border-border px-2.5 font-mono text-[11px] uppercase tracking-[0.08em] last:border-r-0 ${workModeFilter === value ? "bg-primary/15 text-app-accent-ink" : "text-muted-foreground hover:bg-muted hover:text-foreground"}`}
+                >{label}</button>
+              ))}
+            </div>
             <p className="text-[11px] text-muted-foreground">{filteredRows.length} dari {rows.length} baris</p>
             {canRequestJobdesc ? <Link href={`/monitoring/employee?supplemental=1&date=${encodeURIComponent(dateFilter)}`} className="inline-flex min-h-11 items-center border border-primary/40 px-3 text-[12px] font-medium text-app-accent-ink hover:bg-primary/10">Tambah / ganti jobdesc</Link> : null}
           </div>}
@@ -716,53 +900,60 @@ export function JobActualShell({
           setQaFilter("");
           setDivisionFilter("");
           setStatusFilter("");
+          setWorkModeFilter("all");
         }}>Reset</ActionButton>
+        <div ref={exportMenu} className="relative" onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setExportMenuOpen(false);
+        }} onKeyDown={(event) => {
+          if (event.key === "Escape" && exportMenuOpen) { event.preventDefault(); closeExportMenu(); }
+        }}>
+          <ActionButton disabled={!gridApi || isLoading} aria-expanded={exportMenuOpen} aria-controls="actual-export-options" onClick={() => setExportMenuOpen((open) => !open)}>
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />Unduh / Cetak<ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+          </ActionButton>
+          {exportMenuOpen ? <div id="actual-export-options" aria-label="Pilihan unduh dan cetak" className="absolute right-0 top-full z-50 mt-1 w-44 border border-border bg-card p-1 shadow-sm">
+            <button type="button" disabled={!gridApi || isLoading || isDownloading} className="flex min-h-9 w-full items-center gap-2 px-2 text-left text-[12px] hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:opacity-50" onClick={() => { closeExportMenu(); void downloadReport(); }}><Download className="h-3.5 w-3.5" aria-hidden="true" />{isDownloading ? "Mengunduh..." : "Unduh Excel"}</button>
+            <button type="button" disabled={!gridApi || isLoading} className="flex min-h-9 w-full items-center gap-2 px-2 text-left text-[12px] hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 disabled:opacity-50" onClick={() => { closeExportMenu(); openReportPrint(); }}><Printer className="h-3.5 w-3.5" aria-hidden="true" />Cetak</button>
+          </div> : null}
+        </div>
+        {canRecap ? <ActionButton variant="primary" disabled={selectedRows.length === 0 || isLoading || isSaving || Boolean(draft || reviewDraft) || recapProgress !== null} onClick={() => void recapSelectedActuals()}>
+          <ClipboardCheck className="h-3.5 w-3.5" aria-hidden="true" />{recapProgress ? `Memproses ${recapProgress.completed}/${recapProgress.total}` : `Masukkan ke rekap${selectedRows.length ? ` (${selectedRows.length})` : ""}`}
+        </ActionButton> : null}
       </div>
 
       {error ? <p className="border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm text-destructive">{error}</p> : null}
+      {recapFailures.length > 0 ? <div role="alert" className="border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm">
+        <p className="font-medium">{recapFailures.length} pekerjaan belum direkap. Pilihan tetap disimpan untuk dicoba lagi.</p>
+        <ul className="mt-1 max-h-40 space-y-1 overflow-auto text-[12px] text-muted-foreground">{recapFailures.map((failure) => <li key={failure.planId}>{failure.label}: {failure.message}</li>)}</ul>
+      </div> : null}
 
+      <dialog ref={monitoringDialog} aria-labelledby="actual-monitoring-title" onCancel={() => setMonitoringDetail(null)} onClose={() => setMonitoringDetail(null)} className="m-auto max-h-[90vh] w-[min(94vw,760px)] overflow-auto border border-border bg-card p-0 text-foreground backdrop:bg-black/50">
       {monitoringDetail ? (
-        <div className="space-y-3 border border-border bg-card p-3">
+        <div className="space-y-4 p-5">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-muted-foreground">Detail Monitoring</p>
-              <h2 className="text-sm font-semibold text-foreground">{monitoringDetail.row.unitName} · {monitoringDetail.row.jobDescription}</h2>
-              <p className="mt-1 text-[12px] text-muted-foreground">{monitoringStatus(monitoringDetail.row)}</p>
+              <h2 id="actual-monitoring-title" className="text-base font-semibold text-foreground">Hasil monitoring</h2>
+              <p className="mt-1 text-[13px] text-muted-foreground">{monitoringDetail.row.unitName} · {monitoringDetail.row.jobDescription}</p>
             </div>
-            <div className="flex gap-2">
-              <ActionButton onClick={() => setMonitoringDetail(null)}>Tutup</ActionButton>
-              <ActionButton
-                variant="primary"
-                disabled={!canMonitor || !canPerformJobPlanAction(monitoringDetail.row, "monitor") || !monitoringDetail.row.planId || !monitoringDetail.row.version || monitoringDetail.row.accumulatedWorkMinutes <= 0 || !monitoringDetailCanInput}
-                onClick={() => {
-                  setDraft(null);
-                  setReviewDraft(createReviewDraft(
-                    "monitor",
-                    monitoringDetail.row,
-                    monitoringDetail.row.planId ? actualByPlanId.get(monitoringDetail.row.planId) : undefined,
-                  ));
-                  setMonitoringDetail(null);
-                }}
-              >
-                Input Monitoring
-              </ActionButton>
-            </div>
+            <ActionButton onClick={() => setMonitoringDetail(null)}>Tutup</ActionButton>
           </div>
-          <div className="grid gap-2 md:grid-cols-3">
-            {monitoringDetailEntries.length > 0 ? monitoringDetailEntries.map((entry) => (
-              <div key={entry.sequence} className="border border-border bg-background px-3 py-2">
-                <p className="text-[11px] text-muted-foreground">Monitoring {entry.sequence}</p>
-                <p className="mt-1 font-mono text-sm text-foreground">{entry.text}</p>
-              </div>
-            )) : (
-              <div className="border border-border bg-background px-3 py-2">
-                <p className="text-[11px] text-muted-foreground">Monitoring</p>
-                <p className="mt-1 font-mono text-sm text-foreground">Belum ada</p>
-              </div>
-            )}
-          </div>
+          {monitoringDetail.loading ? <p role="status" className="text-sm text-muted-foreground">Memuat hasil monitoring...</p>
+            : monitoringDetail.error ? <div className="space-y-3"><p role="alert" className="text-sm text-destructive">{monitoringDetail.error}</p><ActionButton onClick={() => void openMonitoringDetail(monitoringDetail.row)}>Coba lagi</ActionButton></div>
+            : monitoringDetail.history.length === 0 ? <p className="text-sm text-muted-foreground">Belum ada hasil monitoring untuk pekerjaan ini.</p>
+            : <ul className="divide-y divide-border border border-border">{monitoringDetail.history.map((entry) => (
+              <li key={entry.id} className="space-y-3 p-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-2"><p className="text-sm font-semibold">{entry.reviewerName || entry.reviewerId || "Pemeriksa belum tercatat"}</p><p className="text-xs text-muted-foreground">{entry.reviewerRole ? `${entry.reviewerRole} · ` : ""}Sesi {entry.sequence}</p></div>
+                <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-[13px]">
+                  <dt className="text-muted-foreground">Waktu</dt><dd>{entry.startedAt ? `${timeOnly(entry.startedAt)} - ` : ""}{timeOnly(entry.finishedAt)}</dd>
+                  <dt className="text-muted-foreground">Durasi monitoring</dt><dd className="font-mono">{entry.workedMinutes == null ? "-" : minutesToDuration(entry.workedMinutes)}</dd>
+                  <dt className="text-muted-foreground">Status</dt><dd>{entry.status ? <DataGridStatusBadge value={entry.status} /> : "-"}</dd>
+                  <dt className="text-muted-foreground">Progres</dt><dd>{entry.progress == null ? "-" : `${entry.progress}%`}</dd>
+                  <dt className="text-muted-foreground">Catatan</dt><dd className="whitespace-pre-wrap break-words">{entry.note || "-"}</dd>
+                </dl>
+              </li>
+            ))}</ul>}
         </div>
       ) : null}
+      </dialog>
 
       {qcDetail ? (
         <section className="space-y-3 border border-border bg-card p-3" aria-label="Riwayat QC">
@@ -834,10 +1025,10 @@ export function JobActualShell({
         <div className="space-y-3 border border-border bg-card p-3">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
-              <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-muted-foreground">Input Hasil</p>
-              <h2 className="text-sm font-semibold text-foreground">Jam kerja aktual, istirahat, status, dan persentase</h2>
+              <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-muted-foreground">{draft.correctActual ? "Edit Aktual" : "Input Hasil"}</p>
+              <h2 className="text-sm font-semibold text-foreground">{draft.correctActual ? "Jam aktual, status, progres, dan catatan" : "Jam kerja aktual, istirahat, status, dan persentase"}</h2>
               <p className="mt-1 text-[12px] text-muted-foreground">
-                Durasi kerja: <span className="font-mono text-foreground">{minutesToDuration(manualExecutionDraftActualMinutes(draft).value ?? 0)}</span>
+                {draft.correctActual ? "Sesi jeda tetap dikecualikan dari durasi kerja." : <>Durasi kerja: <span className="font-mono text-foreground">{minutesToDuration(manualExecutionDraftActualMinutes(draft).value ?? 0)}</span></>}
               </p>
             </div>
             <div className="flex gap-2">
@@ -846,23 +1037,24 @@ export function JobActualShell({
             </div>
           </div>
           {draft.error ? <p className="border border-destructive/25 bg-destructive/5 px-3 py-2 text-sm text-destructive">{draft.error}</p> : null}
-          <div className="grid gap-2 md:grid-cols-5">
+          <div className={`grid gap-2 ${draft.correctActual ? "md:grid-cols-4" : "md:grid-cols-5"}`}>
             <label className="text-[11px] text-muted-foreground">
               Jam mulai aktual
               <input
-                type="text"
+                type={draft.correctActual ? "datetime-local" : "text"}
                 inputMode="numeric"
                 placeholder="Contoh: 8 atau 08:30"
-                value={timeFromDateTime(draft.actualStart)}
-                onChange={(event) => setDraft({ ...draft, actualStart: setDateTimeClock(draft.actualStart, event.target.value), error: null })}
+                value={draft.correctActual ? draft.actualStart : timeFromDateTime(draft.actualStart)}
+                onChange={(event) => setDraft({ ...draft, actualStart: draft.correctActual ? event.target.value : setDateTimeClock(draft.actualStart, event.target.value), error: null })}
                 onBlur={() => {
+                  if (draft.correctActual) return;
                   const normalized = normalizeDateTimeClock(draft.actualStart, "Jam mulai aktual");
                   if (normalized) setDraft({ ...draft, actualStart: normalized, error: null });
                 }}
                 className={fieldClassName()}
               />
             </label>
-            <label className="text-[11px] text-muted-foreground">
+            {!draft.correctActual ? <label className="text-[11px] text-muted-foreground">
               Jam istirahat
               <input
                 type="text"
@@ -875,16 +1067,17 @@ export function JobActualShell({
                 }}
                 className={fieldClassName()}
               />
-            </label>
+            </label> : null}
             <label className="text-[11px] text-muted-foreground">
               Jam selesai
               <input
-                type="text"
+                type={draft.correctActual ? "datetime-local" : "text"}
                 inputMode="numeric"
                 placeholder="Contoh: 17 atau 17:00"
-                value={timeFromDateTime(draft.actualFinish)}
-                onChange={(event) => setDraft({ ...draft, actualFinish: setDateTimeClock(draft.actualFinish, event.target.value), error: null })}
+                value={draft.correctActual ? draft.actualFinish : timeFromDateTime(draft.actualFinish)}
+                onChange={(event) => setDraft({ ...draft, actualFinish: draft.correctActual ? event.target.value : setDateTimeClock(draft.actualFinish, event.target.value), error: null })}
                 onBlur={() => {
+                  if (draft.correctActual) return;
                   const normalized = normalizeDateTimeClock(draft.actualFinish, "Jam selesai");
                   if (normalized) setDraft({ ...draft, actualFinish: normalized, error: null });
                 }}
@@ -919,13 +1112,16 @@ export function JobActualShell({
                 onChange={(event) => setDraft({
                   ...draft,
                   progressText: event.target.value,
-                  status: event.target.value === "100" ? "done" : draft.status === "done" ? "on_progress" : draft.status,
+                  status: event.target.value !== "100" && draft.status === "done" ? "on_progress" : draft.status,
                   error: null,
                 })}
                 className={fieldClassName()}
               />
             </label>
           </div>
+          {draft.correctActual ? <label className="block text-[11px] text-muted-foreground">Catatan koreksi
+            <textarea required maxLength={2000} value={draft.noteText ?? ""} onChange={(event) => setDraft({ ...draft, noteText: event.target.value, error: null })} className="mt-1 min-h-20 w-full border border-border bg-background p-2 text-sm text-foreground" />
+          </label> : null}
         </div>
       ) : null}
 
@@ -972,11 +1168,20 @@ export function JobActualShell({
                   onChange={(event) => setReviewDraft({
                     ...reviewDraft,
                     progressText: event.target.value,
+                    status: event.target.value !== "100" && reviewDraft.status === "done" ? "on_progress" : reviewDraft.status,
                     error: null,
                   })}
                   className={fieldClassName()}
                 />
               </label>
+              {reviewDraft.canChangeStatus ? <label className="text-[11px] text-muted-foreground">Status hasil monitoring
+                <select value={reviewDraft.status} onChange={(event) => {
+                  const status = event.target.value as ActualProgressStatus;
+                  setReviewDraft({ ...reviewDraft, status, progressText: status === "done" ? "100" : reviewDraft.progressText, error: null });
+                }} className={fieldClassName()}>
+                  {Object.entries(progressStatusLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </select>
+              </label> : null}
               <label className="text-[11px] text-muted-foreground">
                 Keterangan opsional
                 <input
@@ -1172,6 +1377,12 @@ export function JobActualShell({
         heightClassName="h-[calc(100vh-330px)] min-h-[28rem]"
         rowData={filteredRows}
         columnDefs={columnDefs}
+        onGridReady={({ api }) => setGridApi(api)}
+        rowSelection={canRecap ? rowSelection : undefined}
+        selectionColumnDef={{ pinned: "left", width: 42, minWidth: 42, maxWidth: 42, resizable: false }}
+        onSelectionChanged={({ api }) => updateSelection(api)}
+        onFilterChanged={({ api }) => updateSelection(api)}
+        onRowDataUpdated={({ api }) => updateSelection(api)}
         getRowId={(params) => params.data.clientId}
         loading={isLoading}
         defaultColDef={{ floatingFilter: true, filter: "agTextColumnFilter", filterParams: { trimInput: true, debounceMs: 150 } }}

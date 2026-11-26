@@ -2,27 +2,31 @@
 
 import type { CountdownBoardRow } from "@smsystem/contracts/countdown";
 import type { GridQueryState } from "@smsystem/contracts/grid";
-import type { ColDef, ICellRendererParams } from "ag-grid-community";
+import type { ColDef, GridApi, IDatasource, ICellRendererParams } from "ag-grid-community";
 import {
   createCountdownRecord,
   deleteCountdownRecord,
   downloadCountdownTemplate,
   downloadCountdownWorkbook,
+  fetchCountdownBoard,
   updateCountdownRecord,
   uploadCountdownWorkbook,
 } from "@/shared/api/countdown/countdown";
 import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
+import { useDataGridState } from "@/shared/datagrid/use-data-grid-state";
 import {
-  ActionButton, CompactSelect, FieldLabel, PageHeader,
+  ActionButton, CompactInput, CompactSelect, FieldLabel, PageHeader,
 } from "@/shared/ui/compact";
 import { parseHHMMToDecimal } from "@/shared/format/time";
 import { CountdownBoardForm, emptyCountdownFormValues, type CountdownFormValues } from "./forms/countdown-board-form";
-import { Download, FileText, FileUp, Pencil, Plus, RefreshCcw, Trash2, Upload, X } from "lucide-react";
+import { Download, FileText, FileUp, Pencil, Plus, Printer, RefreshCcw, Search, Trash2, Upload, X } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSweetAlert } from "@/shared/ui/sweet-alert";
 import { formatCountdownImportIssue, formatCountdownStatus } from "../countdown-copy";
+import { buildCountdownGridRequest, COUNTDOWN_BLOCK_SIZE, loadCountdownPrintRows, type CountdownGridSnapshot } from "../countdown-grid";
+import { buildCountdownPrintHtml } from "../countdown-print";
 import {
   buildCountdownExportParams,
   resolveCountdownEntryMode,
@@ -67,10 +71,6 @@ interface CountdownBoardShellProps {
   state: GridQueryState;
 }
 
-// componentName belum dikirim API countdown; kolom disiapkan agar tinggal terisi saat payload menambahkannya.
-type CountdownBoardGridRow = CountdownBoardRow & { componentName?: string | null };
-
-
 function normalizeTextInput(value: string): string | null {
   const v = value.trim();
   return v.length > 0 ? v : null;
@@ -97,7 +97,7 @@ function buildCountdownColumns(
   canManage: boolean,
   onEdit: (row: CountdownBoardRow) => void,
   onDelete: (row: CountdownBoardRow) => void,
-): ColDef<CountdownBoardGridRow>[] {
+): ColDef<CountdownBoardRow>[] {
   return [
     {
       headerName: "Unit",
@@ -105,7 +105,7 @@ function buildCountdownColumns(
       pinned: "left",
       minWidth: 175,
       flex: 0.8,
-      cellRenderer: ({ value, data }: ICellRendererParams<CountdownBoardGridRow>) => (
+      cellRenderer: ({ value, data }: ICellRendererParams<CountdownBoardRow>) => (
         <div className="space-y-0.5">
           <Link
             href={`/countdown/${String(data?.countdownId ?? "")}`}
@@ -129,13 +129,13 @@ function buildCountdownColumns(
         </div>
       ),
     },
-    { headerName: "Component", field: "componentName", minWidth: 140 },
+    { headerName: "Komponen", field: "componentName", minWidth: 140, valueFormatter: ({ value }) => String(value ?? "-") },
     {
       headerName: "Panel",
       field: "panelName",
       minWidth: 160,
       flex: 1,
-      cellRenderer: ({ value }: ICellRendererParams<CountdownBoardGridRow>) => (
+      cellRenderer: ({ value }: ICellRendererParams<CountdownBoardRow>) => (
         <div className="space-y-0.5">
           <p className="text-[12px] text-foreground">{String(value ?? "-")}</p>
         </div>
@@ -157,6 +157,7 @@ function buildCountdownColumns(
       minWidth: 105,
       valueFormatter: ({ value }) => formatDecimalToHHMM(Number(value)) || "00:00",
       cellClass: "text-right tabular-nums",
+      filterParams: { filterOptions: ["equals"], maxNumConditions: 1, trimInput: true, debounceMs: 300 },
     },
     { 
       headerName: "Aktual",
@@ -164,6 +165,7 @@ function buildCountdownColumns(
       minWidth: 92,
       valueFormatter: ({ value }) => formatDecimalToHHMM(Number(value)) || "00:00",
       cellClass: "text-right tabular-nums",
+      filterParams: { filterOptions: ["equals"], maxNumConditions: 1, trimInput: true, debounceMs: 300 },
     },
     { 
       headerName: "Sisa",
@@ -171,14 +173,15 @@ function buildCountdownColumns(
       minWidth: 92,
       valueFormatter: ({ value }) => formatDecimalToHHMM(Number(value)) || "00:00",
       cellClass: "text-right tabular-nums",
+      filterParams: { filterOptions: ["equals"], maxNumConditions: 1, trimInput: true, debounceMs: 300 },
     },
-    { headerName: "Progress", field: "actualProgressPercent", minWidth: 95, valueFormatter: ({ value }) => `${formatNumber(Number(value ?? 0))}%`, cellClass: "text-right" },
+    { headerName: "Progress", field: "actualProgressPercent", minWidth: 95, valueFormatter: ({ value }) => `${formatNumber(Number(value ?? 0))}%`, cellClass: "text-right", filter: "agNumberColumnFilter", filterParams: { filterOptions: ["equals", "greaterThan", "greaterThanOrEqual", "lessThan", "lessThanOrEqual"], maxNumConditions: 1, debounceMs: 300 } },
     { headerName: "Mulai", field: "startDate", minWidth: 105 },
     {
       headerName: "Deadline",
       field: "deadlineDate",
       minWidth: 130,
-      cellRenderer: ({ value, data }: ICellRendererParams<CountdownBoardGridRow>) => (
+      cellRenderer: ({ value, data }: ICellRendererParams<CountdownBoardRow>) => (
         <div className="space-y-0.5">
           <p className="text-[12px] text-foreground">{String(value ?? "-")}</p>
           {data?.isOverdue ? (
@@ -204,6 +207,9 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
+  const gridState = useDataGridState(state);
+  const [searchInput, setSearchInput] = useState(state.search);
+  useEffect(() => setSearchInput(state.search), [state.search]);
   const sweetAlert = useSweetAlert();
   const [isUploading, setIsUploading] = useState(false);
   const [entryMode, setEntryMode] = useState<CountdownEntryMode>("manual");
@@ -222,7 +228,45 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
   const [exportStatus, setExportStatus] = useState("");
   const [initialFormValues, setInitialFormValues] = useState<CountdownFormValues | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [isPrinting, setIsPrinting] = useState(false);
+  const [gridApi, setGridApi] = useState<GridApi<CountdownBoardRow> | null>(null);
+  const [columnState, setColumnState] = useState<CountdownGridSnapshot>({ filterModel: {}, sortModel: [] });
+  const [lazyTotal, setLazyTotal] = useState(meta.total);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const saveInFlightRef = useRef(false);
+  const useLazyLoading = Boolean(state.search || state.filters.length || Object.keys(columnState.filterModel).length);
+  useEffect(() => setLazyTotal(meta.total), [meta.total, state]);
+
+  const datasource = useMemo<IDatasource>(() => {
+    const lifecycle = { destroyed: false, latestSignature: "" };
+    return {
+      async getRows(params) {
+        if (lifecycle.destroyed || params.api.isDestroyed()) return;
+        const signature = JSON.stringify([params.filterModel, params.sortModel]);
+        lifecycle.latestSignature = signature;
+        params.api.setGridOption("activeOverlay", undefined);
+        try {
+          const page = Math.floor(params.startRow / COUNTDOWN_BLOCK_SIZE) + 1;
+          const { payload } = await fetchCountdownBoard("", buildCountdownGridRequest(state, { filterModel: params.filterModel, sortModel: params.sortModel }, page));
+          if (lifecycle.destroyed || params.api.isDestroyed() || signature !== lifecycle.latestSignature) return;
+          if (!payload) throw new Error("Countdown belum bisa dimuat. Klik Muat Ulang untuk mencoba lagi.");
+          setLoadError(null); setLazyTotal(payload.meta.total);
+          params.successCallback(payload.data, payload.meta.total);
+          if (!params.api.isDestroyed()) params.api.setGridOption("activeOverlay", payload.meta.total === 0 ? "agNoRowsOverlay" : undefined);
+        } catch (error) {
+          if (lifecycle.destroyed || params.api.isDestroyed() || signature !== lifecycle.latestSignature) return;
+          setLoadError(error instanceof Error ? error.message : "Countdown belum bisa dimuat.");
+          params.failCallback();
+        }
+      },
+      destroy() { lifecycle.destroyed = true; },
+    };
+  }, [state, useLazyLoading]);
+
+  function rememberGridState(api: GridApi<CountdownBoardRow>) {
+    const next = { filterModel: api.getFilterModel(), sortModel: api.getState().sort?.sortModel ?? [] };
+    setColumnState((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
+  }
 
   const activeUnitFilter = state.filters?.find((f) => f.field === "unitId");
   const activeDivisionFilter = state.filters?.find((f) => f.field === "divisionId");
@@ -408,8 +452,32 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
     return `${pathname}?${params.toString()}`;
   }
 
+  async function openReportPrint() {
+    if (!gridApi || gridApi.isDestroyed() || isPrinting) return;
+    const snapshot = structuredClone({ filterModel: gridApi.getFilterModel(), sortModel: gridApi.getState().sort?.sortModel ?? [] });
+    setIsPrinting(true);
+    try {
+      const printRows = await loadCountdownPrintRows(state, snapshot);
+      if (!printRows.length) throw new Error("Tidak ada countdown sesuai filter untuk dicetak.");
+      const iframe = document.createElement("iframe");
+      iframe.title = "Cetak countdown";
+      iframe.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0";
+      iframe.onload = () => {
+        try {
+          const target = iframe.contentWindow;
+          if (!target) throw new Error("Halaman cetak belum tersedia.");
+          target.onafterprint = () => iframe.remove();
+          target.focus(); target.print();
+        } catch { iframe.remove(); setError("Halaman cetak belum bisa dibuka. Coba lagi."); }
+      };
+      iframe.srcdoc = buildCountdownPrintHtml(printRows, { unit: activeUnitLabel ?? "", division: activeDivisionLabel ?? "", search: state.search });
+      document.body.appendChild(iframe);
+    } catch (error) { setError(error instanceof Error ? error.message : "Data cetak belum bisa dimuat."); }
+    finally { setIsPrinting(false); }
+  }
+
   return (
-    <div className="space-y-3">
+    <div className="space-y-3" aria-busy={gridState.isPending}>
       {/* ── Header ── */}
       <PageHeader
         eyebrow="Countdown"
@@ -436,42 +504,16 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
               <Download className="h-3 w-3" />Unduh
             </ActionButton>
 
-            <ActionButton onClick={() => router.refresh()}>
+            <ActionButton disabled={!gridApi || isPrinting || gridState.isPending} onClick={() => void openReportPrint()}>
+              <Printer className="h-3 w-3" />{isPrinting ? "Menyiapkan..." : "Cetak"}
+            </ActionButton>
+
+            <ActionButton onClick={() => { setLoadError(null); if (useLazyLoading) gridApi?.purgeInfiniteCache(); else router.refresh(); }}>
               <RefreshCcw className="h-3 w-3" />Muat Ulang
             </ActionButton>
           </>
         }
       />
-
-      {/* ── Active Filter Indicator ── */}
-      {(activeUnitId || activeDivisionId) ? (
-        <div className="flex flex-wrap items-center gap-2 border border-primary/15 bg-primary/[0.04] px-3 py-2">
-          <span className="text-[10px] font-mono uppercase tracking-[0.12em] text-app-accent-ink/60">
-            Filter aktif:
-          </span>
-          {activeUnitLabel ? (
-            <span className="border border-white/10 bg-white/[0.03] px-2 py-0.5 text-[10px] font-mono text-foreground/70">
-              Unit: {activeUnitLabel}
-            </span>
-          ) : null}
-          {activeDivisionLabel ? (
-            <span className="border border-white/10 bg-white/[0.03] px-2 py-0.5 text-[10px] font-mono text-foreground/70">
-              Divisi: {activeDivisionLabel}
-            </span>
-          ) : null}
-          {!activeUnitId ? (
-            <span className="border border-primary/20 bg-primary/[0.06] px-2 py-0.5 text-[10px] font-mono text-app-accent-ink">
-              Filter unit belum dipilih
-            </span>
-          ) : null}
-        </div>
-      ) : (
-        <div className="flex items-center gap-2 border border-white/[0.04] bg-white/[0.02] px-3 py-2">
-          <span className="text-[10px] font-mono text-foreground/25">
-            Belum ada filter tabel aktif
-          </span>
-        </div>
-      )}
 
       {sweetAlert.alertElement}
 
@@ -581,36 +623,78 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
       ) : null}
 
       <section className="border border-border bg-card">
+        <form
+          role="search"
+          aria-label="Pencarian countdown"
+          className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3"
+          onSubmit={(event) => { event.preventDefault(); gridState.setSearch(searchInput.trim()); }}
+        >
+          <label htmlFor="countdown-search" className="sr-only">Cari semua data countdown</label>
+          <CompactInput
+            id="countdown-search"
+            type="search"
+            name="search"
+            maxLength={100}
+            value={searchInput}
+            onChange={(event) => setSearchInput(event.target.value)}
+            placeholder={activeUnitId ? "Cari komponen, panel/part, jobdesc, divisi, PIC..." : "Cari unit, komponen, panel/part, jobdesc, PIC..."}
+            className="min-w-0 flex-1 basis-64"
+          />
+          <ActionButton type="submit" disabled={gridState.isPending}>
+            <Search className="h-3.5 w-3.5" aria-hidden="true" />Cari
+          </ActionButton>
+          {searchInput || state.search ? (
+            <ActionButton
+              disabled={gridState.isPending}
+              title="Hapus pencarian"
+              onClick={() => { setSearchInput(""); gridState.setSearch(""); }}
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="sr-only">Hapus pencarian</span>
+            </ActionButton>
+          ) : null}
+        </form>
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3">
           <div>
             <p className="text-[12px] font-mono uppercase tracking-[0.14em] text-muted-foreground">Daftar Countdown</p>
             <p className="mt-1 text-sm text-muted-foreground">
-              {meta.total} data · halaman {meta.page}/{meta.totalPages}
+              {useLazyLoading ? `${lazyTotal} data · Gulir untuk memuat berikutnya` : `${meta.total} data · halaman ${meta.page}/${meta.totalPages}`}
             </p>
           </div>
           <div className="flex items-center gap-2 text-[12px] text-muted-foreground">
-            <span>Gunakan filter kolom AG Grid untuk pencarian cepat di halaman ini.</span>
             <Link
-              aria-disabled={!meta.hasPrev}
-              href={meta.hasPrev ? pageHref(meta.page - 1) : "#"}
-              className={`border border-border px-2 py-1 ${meta.hasPrev ? "hover:text-foreground" : "pointer-events-none opacity-40"}`}
+              aria-disabled={useLazyLoading || !meta.hasPrev}
+              href={!useLazyLoading && meta.hasPrev ? pageHref(meta.page - 1) : "#"}
+              onClick={(event) => { if (useLazyLoading || !meta.hasPrev) event.preventDefault(); }}
+              tabIndex={useLazyLoading || !meta.hasPrev ? -1 : undefined}
+              className={`border border-border px-2 py-1 ${!useLazyLoading && meta.hasPrev ? "hover:text-foreground" : "pointer-events-none opacity-40"}`}
             >
               Prev
             </Link>
             <Link
-              aria-disabled={!meta.hasNext}
-              href={meta.hasNext ? pageHref(meta.page + 1) : "#"}
-              className={`border border-border px-2 py-1 ${meta.hasNext ? "hover:text-foreground" : "pointer-events-none opacity-40"}`}
+              aria-disabled={useLazyLoading || !meta.hasNext}
+              href={!useLazyLoading && meta.hasNext ? pageHref(meta.page + 1) : "#"}
+              onClick={(event) => { if (useLazyLoading || !meta.hasNext) event.preventDefault(); }}
+              tabIndex={useLazyLoading || !meta.hasNext ? -1 : undefined}
+              className={`border border-border px-2 py-1 ${!useLazyLoading && meta.hasNext ? "hover:text-foreground" : "pointer-events-none opacity-40"}`}
             >
               Next
             </Link>
           </div>
         </div>
-        <SmsAgGrid<CountdownBoardGridRow>
+        {loadError ? <p role="alert" className="border-b border-border px-4 py-2 text-sm text-destructive">{loadError}</p> : null}
+        <SmsAgGrid<CountdownBoardRow>
+          key={useLazyLoading ? "lazy" : "paged"}
           heightClassName="h-[calc(100vh-310px)] min-h-[28rem]"
           className="[&_.ag-row]:cursor-pointer"
-          rowData={rows}
+          {...(useLazyLoading ? { rowModelType: "infinite" as const, datasource, cacheBlockSize: COUNTDOWN_BLOCK_SIZE, maxBlocksInCache: 5, maxConcurrentDatasourceRequests: 1 } : { rowData: rows })}
           columnDefs={columns}
+          defaultColDef={{ filter: "agTextColumnFilter", floatingFilter: true, filterParams: { filterOptions: ["contains"], maxNumConditions: 1, trimInput: true, debounceMs: 300 } }}
+          initialState={{ filter: { filterModel: columnState.filterModel }, sort: { sortModel: columnState.sortModel } }}
+          suppressMultiSort
+          onGridReady={({ api }) => setGridApi(api)}
+          onFilterChanged={({ api }) => rememberGridState(api)}
+          onSortChanged={({ api }) => rememberGridState(api)}
           getRowId={(params) => params.data.countdownId}
           onRowClicked={({ data }) => {
             if (data) router.push(`/countdown/${encodeURIComponent(data.countdownId)}`);

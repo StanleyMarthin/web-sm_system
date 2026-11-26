@@ -2,8 +2,7 @@
 
 import type { CreateUnitPanelRequest, UnitPanelDetail, UnitPanelRecord, UpdateUnitPanelRequest } from "@smsystem/contracts/unit-panel";
 import type { CellKeyDownEvent, CellValueChangedEvent, ColDef, ICellRendererParams, SelectionChangedEvent } from "ag-grid-community";
-import { AllCommunityModule, ModuleRegistry } from "ag-grid-community";
-import { AgGridReact } from "ag-grid-react";
+import { SmsAgGridCore } from "@/shared/datagrid/sms-ag-grid";
 import { ArrowLeft, ChevronRight, Image as ImageIcon, ListPlus, Plus, RefreshCw, Search, X } from "lucide-react";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { createUnitPanel, deleteUnitPanel, fetchUnitPanelDetail, fetchUnitPanels, updateUnitPanel } from "@/shared/api/units/units";
@@ -16,8 +15,6 @@ import { MasterPanelWovGrid } from "./master-panel-wov-grid";
 import { MasterPanelCreateForm } from "./master-panel-create-form";
 
 const ICON_STROKE_WIDTH = 2.5;
-
-ModuleRegistry.registerModules([AllCommunityModule]);
 
 function displayCategory(value: string | null | undefined): string {
   return value?.trim() || "Lainnya";
@@ -566,17 +563,6 @@ export function MasterPanelManager({ unitId, canManage, canCreateWo, canCreatePr
   const handlePartKeyDown = useCallback((event: CellKeyDownEvent<MasterPartGridRow>) => {
     const keyboardEvent = event.event as KeyboardEvent | undefined;
     if (!keyboardEvent || !event.data) return;
-    if ((keyboardEvent.ctrlKey || keyboardEvent.metaKey) && keyboardEvent.key.toLowerCase() === "c") {
-      const row = event.data;
-      void navigator.clipboard?.writeText([
-        row.name,
-        row.aliasName ?? "",
-        row.partNumber ?? "",
-        displayCondition(row),
-        displayCurrentStatus(row),
-        formatNumber(row.qty),
-      ].join("\t"));
-    }
     if (!canManage || isSubmitting) return;
     if ((keyboardEvent.ctrlKey || keyboardEvent.metaKey) && keyboardEvent.key.toLowerCase() === "d" && focusedPartCell) {
       const target = partGridRows[focusedPartCell.rowIndex + 1];
@@ -939,7 +925,7 @@ export function MasterPanelManager({ unitId, canManage, canCreateWo, canCreatePr
           ) : (
             <div className="space-y-4 p-4">
               {!expandedComponent && <div className="ag-theme-alpine sms-ag-grid h-[32rem] w-full border border-border">
-                <AgGridReact<MasterPanelComponentGroup>
+                <SmsAgGridCore<MasterPanelComponentGroup>
                   rowData={filteredComponents}
                   columnDefs={componentColumnDefs}
                   context={gridContext}
@@ -974,7 +960,7 @@ export function MasterPanelManager({ unitId, canManage, canCreateWo, canCreatePr
                     </div>
                   </div>}
                   {!expandedPanel && <div className="ag-theme-alpine sms-ag-grid h-[32rem] w-full">
-                    <AgGridReact<MasterPanelPanelGroup>
+                    <SmsAgGridCore<MasterPanelPanelGroup>
                       rowData={filteredPanels}
                       columnDefs={panelColumnDefs}
                       context={gridContext}
@@ -1058,7 +1044,7 @@ export function MasterPanelManager({ unitId, canManage, canCreateWo, canCreatePr
                           applyPastedRows(text);
                         }}
                       >
-                        <AgGridReact<MasterPartGridRow>
+                        <SmsAgGridCore<MasterPartGridRow>
                           rowData={partGridRows}
                           columnDefs={partColumnDefs}
                           context={gridContext}

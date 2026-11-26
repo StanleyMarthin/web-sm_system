@@ -107,14 +107,9 @@ export function ActionButton({
   disabled,
   className = "",
   title,
-}: {
-  children: ReactNode;
-  onClick?: () => void;
+  ...buttonProps
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: "default" | "primary" | "danger" | "success";
-  type?: "button" | "submit";
-  disabled?: boolean;
-  className?: string;
-  title?: string;
 }) {
   const styles: Record<string, string> = {
     default:  "border border-border text-muted-foreground hover:border-border hover:bg-muted hover:text-foreground dark:border-white/[0.08] dark:text-foreground/60 dark:hover:text-foreground",
@@ -125,6 +120,7 @@ export function ActionButton({
 
   return (
     <button
+      {...buttonProps}
       type={type}
       onClick={onClick}
       disabled={disabled}
@@ -153,12 +149,14 @@ export function CompactDateInput({
   className = "",
   panelClassName = "",
   panelAlign = "right",
+  dayStep = 1,
 }: {
   value: string;
   onChange: (value: string) => void;
   className?: string;
   panelClassName?: string;
   panelAlign?: "left" | "right";
+  dayStep?: 1 | 7;
 }) {
   const [open, setOpen] = useState(false);
   const [viewMonth, setViewMonth] = useState(startOfUtcMonth(value));
@@ -181,7 +179,11 @@ export function CompactDateInput({
     year: "numeric",
     timeZone: "UTC",
   }).format(isoToUtcDate(viewMonth));
-  const selectedLabel = formatCompactDate(value);
+  const weekStart = addUtcDays(value, -((isoToUtcDate(value).getUTCDay() + 6) % 7));
+  const weekEnd = addUtcDays(weekStart, 6);
+  const selectedLabel = dayStep === 7
+    ? new Intl.DateTimeFormat("id-ID", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).formatRange(isoToUtcDate(weekStart), isoToUtcDate(weekEnd))
+    : formatCompactDate(value);
 
   function toggleOpen() {
     setOpen((currentValue) => {
@@ -206,9 +208,9 @@ export function CompactDateInput({
       <div className="flex w-full min-w-0 items-center gap-1">
         <button
           type="button"
-          onClick={() => shiftDay(-1)}
-          aria-label="Tanggal sebelumnya"
-          title="Tanggal sebelumnya"
+          onClick={() => shiftDay(-dayStep)}
+          aria-label={dayStep === 7 ? "Minggu sebelumnya" : "Tanggal sebelumnya"}
+          title={dayStep === 7 ? "Minggu sebelumnya" : "Tanggal sebelumnya"}
           className="inline-flex h-9 w-9 shrink-0 items-center justify-center border border-border bg-card text-muted-foreground transition-colors hover:border-primary/35 hover:text-foreground focus:border-primary/55 focus:outline-none dark:border-white/[0.08] dark:bg-muted dark:text-foreground/45 dark:hover:text-foreground"
         >
           <ChevronLeft className="h-3.5 w-3.5" />
@@ -216,6 +218,8 @@ export function CompactDateInput({
         <button
           type="button"
           onClick={toggleOpen}
+          aria-expanded={open}
+          aria-label={dayStep === 7 ? `Pilih minggu kerja ${selectedLabel}` : undefined}
           className={`${inputBase} relative flex min-w-[8.5rem] flex-1 items-center justify-between gap-2 pl-8 pr-2 text-left`}
         >
           <CalendarDays className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground dark:text-foreground/30" />
@@ -224,9 +228,9 @@ export function CompactDateInput({
         </button>
         <button
           type="button"
-          onClick={() => shiftDay(1)}
-          aria-label="Tanggal berikutnya"
-          title="Tanggal berikutnya"
+          onClick={() => shiftDay(dayStep)}
+          aria-label={dayStep === 7 ? "Minggu berikutnya" : "Tanggal berikutnya"}
+          title={dayStep === 7 ? "Minggu berikutnya" : "Tanggal berikutnya"}
           className="inline-flex h-9 w-9 shrink-0 items-center justify-center border border-border bg-card text-muted-foreground transition-colors hover:border-primary/35 hover:text-foreground focus:border-primary/55 focus:outline-none dark:border-white/[0.08] dark:bg-muted dark:text-foreground/45 dark:hover:text-foreground"
         >
           <ChevronRight className="h-3.5 w-3.5" />
@@ -240,7 +244,7 @@ export function CompactDateInput({
           <div className="border-b border-border bg-muted px-3 py-2 dark:border-white/[0.08] dark:bg-muted">
             <div className="flex items-center justify-between gap-3">
               <p className="font-mono text-[12px] font-semibold text-foreground">{monthLabel}</p>
-              <p className="font-mono text-[11px] text-muted-foreground">Tanggal</p>
+              <p className="font-mono text-[11px] text-muted-foreground">{dayStep === 7 ? "Minggu kerja" : "Tanggal"}</p>
             </div>
             <p className="mt-1 text-[11px] text-muted-foreground">{selectedLabel}</p>
           </div>
@@ -271,7 +275,7 @@ export function CompactDateInput({
                 </span>
               ))}
               {monthCells.map((cell) => {
-                const isActive = cell.iso === value;
+                const isActive = dayStep === 7 ? cell.iso >= weekStart && cell.iso <= weekEnd : cell.iso === value;
                 if (!cell.inMonth) {
                   return <div key={cell.iso} className="h-8" aria-hidden="true" />;
                 }
@@ -280,7 +284,7 @@ export function CompactDateInput({
                     key={cell.iso}
                     type="button"
                     onClick={() => {
-                      onChange(cell.iso);
+                      onChange(dayStep === 7 ? addUtcDays(cell.iso, -((isoToUtcDate(cell.iso).getUTCDay() + 6) % 7)) : cell.iso);
                       setOpen(false);
                     }}
                     className={[

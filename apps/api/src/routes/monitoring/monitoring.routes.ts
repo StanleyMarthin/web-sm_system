@@ -478,6 +478,8 @@ export async function handleMonitoringLedgerSubmitRoute(
 ): Promise<Response> {
   const sessionResult = await requireMonitoringSession(request, authService);
   if ("response" in sessionResult) return sessionResult.response;
+  const permission = requirePermission(request, sessionResult.session, permissionCodes.taskCheckpoint);
+  if ("response" in permission) return permission.response;
   try {
     const result = await monitoringService.submitActualToLedger(sessionResult.session, actualId);
     return withCors(request, Response.json({

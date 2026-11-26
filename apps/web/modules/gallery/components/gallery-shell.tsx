@@ -3,18 +3,22 @@
 import type {
   GalleryQuery,
   GalleryRecord,
+  GalleryReferences,
 } from "@smsystem/contracts/gallery";
-import { Camera } from "lucide-react";
+import type { ColDef, ICellRendererParams } from "ag-grid-community";
+import {
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  RefreshCcw,
+  Search,
+} from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useMemo, useState, useTransition } from "react";
-import { SmartDataGrid } from "@/shared/datagrid/smart-data-grid";
-import type {
-  SmartDataGridColumn,
-  SmartDataGridRow,
-  SmartDataGridSortOption,
-} from "@/shared/datagrid/types";
-import { GalleryPhotoDrawer } from "@/modules/gallery/components/gallery-photo-drawer";
+import { useEffect, useMemo, useState, useTransition } from "react";
+import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
+import { DataGridStatusBadge } from "@/shared/datagrid/status-badge";
 import { CompactDateInput } from "@/shared/ui/compact";
+import { GalleryPhotoDrawer } from "./gallery-photo-drawer";
 
 interface GalleryShellProps {
   rows: GalleryRecord[];
@@ -27,24 +31,10 @@ interface GalleryShellProps {
     hasPrev: boolean;
   };
   state: GalleryQuery;
-  references: {
-    units: Array<{ value: string; label: string }>;
-    divisions: Array<{ value: string; label: string }>;
-    panels: Array<{ value: string; label: string }>;
-    statuses: Array<{ value: string; label: string }>;
-  };
+  references: GalleryReferences;
   canManagePhotos: boolean;
   canDownloadPhotos: boolean;
 }
-
-const sortOptions: SmartDataGridSortOption[] = [
-  { label: "Tanggal kerja", value: "workDate" },
-  { label: "Unit", value: "unitName" },
-  { label: "Panel / Part", value: "panelName" },
-  { label: "Pekerjaan", value: "jobName" },
-  { label: "PIC", value: "employeeName" },
-  { label: "Status", value: "actualStatus" },
-];
 
 export function GalleryShell({
   rows,
@@ -57,111 +47,237 @@ export function GalleryShell({
   const pathname = usePathname();
   const router = useRouter();
   const searchParams = useSearchParams();
+  const linkedActualId = searchParams.get("actualId");
   const [isPending, startTransition] = useTransition();
-  const [selectedActualId, setSelectedActualId] = useState<string | null>(null);
-
-  const gridRows = rows.map((row) => ({
-    actualId: row.actualId,
-    workDate: row.workDate,
-    unitName: row.unitName,
-    divisionName: row.divisionName,
-    panelName: row.panelName,
-    partName: row.partName,
-    panelPart: [row.panelName, row.partName].filter((value) => value && value !== "-").join(" / ") || "-",
-    jobName: row.jobName,
-    jobDescription: row.jobDescription,
-    employeeName: row.employeeName,
-    actualStatus: row.actualStatus,
-  }));
-
-  const columns = useMemo<SmartDataGridColumn[]>(
+  const [selectedActualId, setSelectedActualId] = useState<string | null>(linkedActualId);
+  const [search, setSearch] = useState(state.search);
+  useEffect(() => setSearch(state.search), [state.search]);
+  useEffect(
+    () => setSelectedActualId(linkedActualId),
+    [
+      state.date,
+      state.unitId,
+      state.divisionId,
+      state.panelId,
+      state.status,
+      state.search,
+      state.page,
+      linkedActualId,
+    ],
+  );
+  function change(values: Record<string, string>) {
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete("actualId");
+    params.set("page", "1");
+    for (const [key, value] of Object.entries(values)) {
+      if (value) params.set(key, value);
+      else params.delete(key);
+    }
+    startTransition(() =>
+      router.replace(`${pathname}?${params}`, { scroll: false }),
+    );
+  }
+  const columns = useMemo<ColDef<GalleryRecord>[]>(
     () => [
-      { key: "workDate", label: "Tanggal", kind: "mono" },
-      { 
-        key: "unitName", 
-        label: "Unit", 
-        sticky: true,
-        filterKey: "unitId",
-        filterOptions: references.units 
-      },
-      { 
-        key: "divisionName", 
-        label: "Divisi",
-        filterKey: "divisionId",
-        filterOptions: references.divisions
-      },
+      { field: "unitName", headerName: "Unit", minWidth: 180, flex: 1 },
+      { field: "divisionName", headerName: "Divisi", width: 140 },
       {
-        key: "panelPart",
-        label: "Panel / Part",
-        filterKey: "panelId",
-        filterOptions: references.panels 
+        headerName: "Panel / part",
+        minWidth: 200,
+        valueGetter: ({ data }) =>
+          data
+            ? [data.panelName, data.partName]
+                .filter((value) => value && value !== "-")
+                .join(" / ")
+            : "",
       },
+      { field: "jobName", headerName: "Jobdesc", minWidth: 190 },
       {
-        key: "jobName",
-        label: "Pekerjaan",
-        filterKey: "jobSearch",
-        renderCell: (value) => (
-          <span className="inline-flex items-center gap-2 text-left text-app-accent-ink">
-            <Camera className="h-3.5 w-3.5 text-app-accent-ink/80" />
-            <span>{value ? String(value) : "-"}</span>
-          </span>
+        field: "jobDescription",
+        headerName: "Instruksi kerja",
+        minWidth: 240,
+        tooltipField: "jobDescription",
+      },
+      { field: "employeeName", headerName: "Pekerja", minWidth: 180 },
+      {
+        field: "actualStatus",
+        headerName: "Status aktual",
+        width: 150,
+        cellRenderer: ({ value }: ICellRendererParams<GalleryRecord>) => (
+          <DataGridStatusBadge value={value} />
         ),
       },
-      { key: "jobDescription", label: "Instruksi Kerja" },
-      { key: "employeeName", label: "PIC" },
-      { 
-        key: "actualStatus", 
-        label: "Status", 
-        kind: "status",
-        filterKey: "status",
-        filterOptions: references.statuses 
+      {
+        field: "progressPercent",
+        headerName: "Progres",
+        width: 100,
+        valueFormatter: ({ value }) => `${value ?? 0}%`,
+      },
+      {
+        field: "photoCount",
+        headerName: "Media",
+        width: 100,
+        pinned: "right",
+        cellRenderer: ({ data }: ICellRendererParams<GalleryRecord>) =>
+          data ? (
+            <button
+              type="button"
+              className="inline-flex h-9 items-center gap-2 px-2 text-app-accent-ink focus-visible:outline-2"
+              aria-label={`Buka ${data.photoCount} media ${data.jobName}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                setSelectedActualId(data.actualId);
+              }}
+            >
+              <Camera className="h-4 w-4" aria-hidden="true" />
+              {data.photoCount}
+            </button>
+          ) : null,
       },
     ],
-    [references],
+    [],
   );
-
-  function handleDateChange(newDate: string) {
-    if (!newDate) return;
-    const params = new URLSearchParams(searchParams.toString());
-    params.set("date", newDate);
-    params.set("page", "1");
-    startTransition(() => {
-      router.replace(`${pathname}?${params.toString()}`, { scroll: false });
-    });
-  }
-
+  const inputClass =
+    "min-h-11 min-w-0 border border-border bg-background px-3 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-primary";
   return (
-    <div className="space-y-6">
-      <SmartDataGrid
-        viewportClassName="max-h-[calc(100svh-260px)]"
-        title="Daftar jobdesc"
-        description=""
-        columns={columns}
-        rows={gridRows}
-        meta={meta}
-        state={state}
-        searchPlaceholder="Cari unit, panel/part, pekerjaan, instruksi, atau PIC..."
-        sortOptions={sortOptions}
-        emptyMessage="Belum ada jobdesc yang cocok dengan filter gallery saat ini."
-        onRowClick={(row: SmartDataGridRow) => setSelectedActualId(String(row.actualId))}
-        getRowAriaLabel={(row: SmartDataGridRow) =>
-          `Buka foto pekerjaan ${String(row.jobName ?? "jobdesc")} untuk unit ${String(row.unitName ?? "-")}`
-        }
-        headerActions={
+    <div className="space-y-3" aria-busy={isPending}>
+      <div className="flex flex-wrap items-center justify-between gap-3 border border-border bg-card p-3">
+        <div>
+          <h1 className="text-base font-semibold">Gallery pekerjaan</h1>
+          <p className="text-sm text-muted-foreground">
+            Pilih pekerjaan untuk melihat atau menambahkan foto.
+          </p>
+        </div>
+        <div className="flex max-w-full flex-wrap items-center gap-3">
           <CompactDateInput
             value={state.date}
-            onChange={handleDateChange}
-            className="w-[180px]"
+            onChange={(date) => {
+              if (date) change({ date });
+            }}
+            className="w-60 shrink-0"
           />
-        }
+          <button
+            type="button"
+            aria-label="Muat ulang gallery"
+            title="Muat ulang"
+            disabled={isPending}
+            onClick={() => startTransition(() => router.refresh())}
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center border border-border text-muted-foreground hover:bg-muted focus-visible:outline-2"
+          >
+            <RefreshCcw className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-2 border border-border bg-card p-3">
+        <form
+          className="flex min-w-0 flex-1 gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            change({ search: search.trim() });
+          }}
+        >
+          <input
+            aria-label="Cari pekerjaan gallery"
+            value={search}
+            onChange={(event) => setSearch(event.target.value)}
+            placeholder="Cari unit, jobdesc, atau pekerja"
+            className={`${inputClass} w-full min-w-40`}
+          />
+          <button
+            type="submit"
+            aria-label="Cari gallery"
+            className="inline-flex h-11 w-11 shrink-0 items-center justify-center border border-border hover:bg-muted focus-visible:outline-2"
+          >
+            <Search className="h-4 w-4" />
+          </button>
+        </form>
+        {(
+          [
+            ["unitId", "Semua unit", references.units],
+            ["divisionId", "Semua divisi", references.divisions],
+            ["panelId", "Semua panel", references.panels],
+            ["status", "Semua status", references.statuses],
+          ] as const
+        ).map(([key, label, options]) => (
+          <select
+            key={key}
+            aria-label={label}
+            value={state[key] ?? ""}
+            onChange={(event) => change({ [key]: event.target.value })}
+            className={`${inputClass} max-w-full`}
+          >
+            <option value="">{label}</option>
+            {options.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        ))}
+      </div>
+      <SmsAgGrid<GalleryRecord>
+        rowData={rows}
+        columnDefs={columns}
+        getRowId={({ data }) => data.actualId}
+        loading={isPending}
+        heightClassName="h-[calc(100svh-340px)] min-h-[24rem]"
+        defaultColDef={{ filter: true, floatingFilter: true }}
+        onRowClicked={({ data }) => {
+          if (data) setSelectedActualId(data.actualId);
+        }}
+        emptyMessage="Belum ada aktual sesuai filter. Pilih tanggal atau filter lain."
       />
-
+      <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-muted-foreground">
+        <span>
+          {meta.total} aktual · Halaman {meta.page} dari {meta.totalPages}
+        </span>
+        <div className="flex items-center gap-2">
+          <select
+            aria-label="Jumlah aktual per halaman"
+            className={inputClass}
+            value={state.limit}
+            onChange={(event) => change({ limit: event.target.value })}
+          >
+            {[25, 50, 100, 200].map((limit) => (
+              <option key={limit} value={limit}>
+                {limit} / halaman
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            aria-label="Halaman sebelumnya"
+            disabled={!meta.hasPrev || isPending}
+            onClick={() => change({ page: String(meta.page - 1) })}
+            className="inline-flex h-11 w-11 items-center justify-center border border-border disabled:opacity-40"
+          >
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            aria-label="Halaman berikutnya"
+            disabled={!meta.hasNext || isPending}
+            onClick={() => change({ page: String(meta.page + 1) })}
+            className="inline-flex h-11 w-11 items-center justify-center border border-border disabled:opacity-40"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
       <GalleryPhotoDrawer
+        key={selectedActualId ?? "closed"}
         actualId={selectedActualId}
         isOpen={selectedActualId !== null}
         canManagePhotos={canManagePhotos}
         canDownloadPhotos={canDownloadPhotos}
-        onClose={() => setSelectedActualId(null)}
+        onClose={() => {
+          setSelectedActualId(null);
+          if (linkedActualId) {
+            const params = new URLSearchParams(searchParams.toString());
+            params.delete("actualId");
+            router.replace(`${pathname}?${params}`, { scroll: false });
+          }
+        }}
       />
     </div>
   );

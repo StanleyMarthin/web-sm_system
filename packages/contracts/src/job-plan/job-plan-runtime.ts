@@ -1,5 +1,32 @@
 import { z } from "zod";
 
+export const jobPlanRecapRequestSchema = z.object({
+  userId: z.string().trim().min(1),
+  commandId: z.string().trim().min(1).max(120),
+  expectedVersion: z.number().int().positive(),
+});
+
+export const jobPlanRecapEnvelopeSchema = z.object({
+  success: z.literal(true),
+  data: z.object({ actualId: z.string().min(1), version: z.number().int().positive(), reused: z.boolean() }),
+});
+
+export const jobPlanInstructionHistoryItemSchema = z.object({
+  planId: z.string().trim().min(1),
+  taskDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u),
+  instruction: z.string().trim().min(1),
+  executionNote: z.string().nullable(),
+  progressPercent: z.number().min(0).max(100),
+  status: z.string().trim().min(1),
+});
+
+export const jobPlanInstructionHistoryEnvelopeSchema = z.object({
+  success: z.literal(true),
+  data: z.object({ items: z.array(jobPlanInstructionHistoryItemSchema).max(5) }),
+});
+
+export type JobPlanInstructionHistoryItem = z.infer<typeof jobPlanInstructionHistoryItemSchema>;
+
 export const jobPlanRuntimeApprovalStateSchema = z.string().trim().toUpperCase().pipe(z.enum([
   "DRAFT",
   "DIVISION_REVIEW",
@@ -114,6 +141,9 @@ const jobPlanRuntimeReadItemBaseSchema = z.object({
   execution_budget_minutes: z.number().int().positive().nullable().optional(),
   execution_deadline: z.string().datetime({ offset: true }).nullable().optional(),
   continuation_of: z.string().nullable().optional(),
+  replaced_by_plan_id: z.string().nullable().optional(),
+  has_monitoring: z.boolean().nullable().optional(),
+  qc_reviewed: z.boolean().nullable().optional(),
   progress_percent: z.number().min(0).max(100).nullable().optional(),
   execution_note: z.string().nullable().optional(),
   execution_segments: z.array(jobPlanRuntimeExecutionSegmentSchema).optional(),
@@ -204,6 +234,10 @@ export const monitorJobPlanRuntimeRequestSchema = z.object({
   expectedVersion: z.number().int().positive(),
   verifiedTotalMinutes: z.number().int().min(0).optional(),
   progressSeen: z.number().min(0).max(100).optional(),
+  status: jobPlanRuntimeExecutionStatusSchema.optional(),
+  correctActual: z.boolean().optional(),
+  actualStart: z.string().trim().min(1).max(80).optional(),
+  actualFinish: z.string().trim().min(1).max(80).optional(),
   note: z.string().trim().max(2000).nullable().optional(),
 });
 

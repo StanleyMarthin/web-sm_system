@@ -444,7 +444,7 @@ export async function exportSpfPeriod(periodId: string): Promise<SpfMutationResu
 export async function uploadSpfItemMedia(
   itemId: string,
   file: File,
-  _metadata: { caption?: string; display_order?: number } = {},
+  metadata: { caption?: string; display_order?: number } = {},
 ): Promise<SpfMutationResult<Record<string, unknown>>> {
   try {
     const dataUrl = await new Promise<string>((resolve, reject) => {
@@ -468,6 +468,7 @@ export async function uploadSpfItemMedia(
       file_name: file.name,
       mime_type: mimeType,
       file_data: matches[2],
+      ...(metadata.caption === undefined ? {} : { caption: metadata.caption.trim() }),
     });
   } catch {
     return { success: false, status: 503, message: "Gagal memproses file.", errorCode: "FILE_READ_ERROR" };

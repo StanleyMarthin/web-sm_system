@@ -194,6 +194,17 @@ export async function createGalleryPhoto(input: CreateGalleryPhotoRequest) {
   };
 }
 
+export async function uploadGalleryFile(input: { actualId: string; photoType: GalleryPhotoType; file: File }) {
+  const params = new URLSearchParams({ actualId: input.actualId, photoType: input.photoType, filename: input.file.name });
+  const response = await fetch(`${getApiBaseUrl()}/api/gallery/upload?${params}`, {
+    method: "POST", credentials: "include", headers: { "Content-Type": input.file.type }, body: input.file,
+  });
+  if (!response.ok) return { ...(await parseFailure(response)), success: false as const };
+  const payload = await response.json() as { data: { publicUrl: string; objectKey: string } };
+  if (!URL.canParse(payload.data?.publicUrl) || typeof payload.data.objectKey !== "string") throw new Error("Respons unggah tidak valid.");
+  return { success: true as const, result: payload.data };
+}
+
 export async function updateGalleryPhoto(photoId: string, input: UpdateGalleryPhotoRequest) {
   const response = await fetch(`${getApiBaseUrl()}/api/gallery/photos/${photoId}`, {
     method: "PUT",

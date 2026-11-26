@@ -17,6 +17,40 @@ function auth(currentSession: WebSession | null = session): AuthService {
 }
 
 describe("Job Plan API runtime proxy", () => {
+  it("recap requires both monitoring write and report access and binds the authenticated actor", async () => {
+    for (const permissions of [["TASK_CHECKPOINT"], ["LIST_CAR_PROGRESS"], ["TASK_CHECKPOINT", "LIST_CAR_PROGRESS"]]) {
+      let called = false;
+      const response = await handleJobPlanRuntimeProxyRoute(
+        new Request("http://api.test/api/job-plan-runtime/PLAN/recap", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ userId: "OTHER", commandId: "recap", expectedVersion: 3 }) }),
+        "PLAN/recap", auth({ ...session, user: { ...session.user, permissions } }),
+        async (_request, init) => {
+          called = true;
+          expect(JSON.parse(String(init?.body)).userId).toBe("EMP-007");
+          return Response.json({ success: true, data: { actualId: "A", version: 4, reused: false } });
+        }, "https://jobplan.test",
+      );
+      expect(response.status).toBe(permissions.length === 2 ? 200 : 403);
+      expect(called).toBe(permissions.length === 2);
+    }
+  });
+  it("uses the authenticated actor for same-core instruction history", async () => {
+    let upstreamUrl = "";
+    const response = await handleJobPlanRuntimeProxyRoute(
+      new Request("http://api.test/api/job-plan-runtime/instruction-history?userId=OTHER&coreId=CORE%2F1"),
+      "instruction-history", auth(),
+      async (request) => {
+        upstreamUrl = String(request);
+        return Response.json({ success: true, data: { items: [] } });
+      },
+      "https://jobplan.test",
+    );
+    expect(response.status).toBe(200);
+    const upstream = new URL(upstreamUrl);
+    expect(upstream.pathname).toBe("/sm/job-plans/v2/instruction-history");
+    expect(upstream.searchParams.get("userId")).toBe("EMP-007");
+    expect(upstream.searchParams.get("coreId")).toBe("CORE/1");
+  });
+
   it("injects session userId into list query", async () => {
     let upstreamUrl = "";
     const response = await handleJobPlanRuntimeProxyRoute(
@@ -109,5 +143,22 @@ for (const [path, body, permission, expected] of [
     }), path, auth({...session,user:{...session.user,permissions:[permission]}}), async () => { calls++;return Response.json({success:true}); }, "https://jobplan.test");
     expect(response.status).toBe(expected);
     expect(calls).toBe(expected===200?1:0);
+  });
+}
+
+for (const [roleName, permissions, expected] of [
+  ["mis", ["TASK_CHECKPOINT"], 200], [" MIS ", ["TASK_CHECKPOINT"], 200],
+  ["kp", ["TASK_CHECKPOINT"], 403], ["qa", ["TASK_CHECKPOINT"], 403],
+  ["mis", ["TASK_VIEW"], 403],
+] as const) {
+  it(`protects actual correction for ${roleName}/${permissions} with ${expected}`, async () => {
+    let called = false;
+    const response = await handleJobPlanRuntimeProxyRoute(new Request("http://api.test/api/job-plan-runtime/PLAN/monitor", {
+      method: "POST", headers: {"content-type":"application/json"},
+      body: JSON.stringify({correctActual:true,userId:"FAKE"}),
+    }), "PLAN/monitor", auth({...session,user:{...session.user,roleName,permissions:[...permissions]}}),
+    async () => { called=true;return Response.json({success:true}); }, "https://jobplan.test");
+    expect(response.status).toBe(expected);
+    expect(called).toBe(expected===200);
   });
 }

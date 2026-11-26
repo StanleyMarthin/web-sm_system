@@ -77,6 +77,9 @@ interface JobPlanRow extends RowDataPacket {
   availablePlanHours: number | null;
   remainingHours: number | null;
   progressPercent: number | null;
+  actualId?: string | null;
+  actualSubmittedToLedger?: number | boolean;
+  actualHistoricalUnbilled?: number | boolean;
   actualStartTime: string | null;
   actualFinishTime: string | null;
   actualStatus: string | null;
@@ -258,6 +261,9 @@ function mapJobPlanRow(row: JobPlanRow): JobPlanRecord {
     remainingHours: row.remainingHours === null ? null : Number(row.remainingHours),
     progressPercent:
       row.progressPercent === null ? null : Number(row.progressPercent),
+    actualId: row.actualId ?? null,
+    actualSubmittedToLedger: toBoolean(row.actualSubmittedToLedger),
+    actualHistoricalUnbilled: toBoolean(row.actualHistoricalUnbilled),
     actualStartTime: row.actualStartTime ?? null,
     actualFinishTime: row.actualFinishTime ?? null,
     actualStatus: row.actualStatus ?? null,
@@ -526,6 +532,9 @@ function buildListSelectSql(): string {
       ROUND(GREATEST(COALESCE(jc.remaining_hours, 0) - COALESCE(planCapacity.reservedPlanHours, 0), 0), 2) AS availablePlanHours,
       ROUND(COALESCE(jc.remaining_hours, 0), 2) AS remainingHours,
       ROUND(COALESCE(jc.actual_progress_percent, 0), 2) AS progressPercent,
+      latest_actual.id AS actualId,
+      COALESCE(latest_actual.submitted_to_ledger, 0) AS actualSubmittedToLedger,
+      COALESCE(latest_actual.is_historical_unbilled, 0) AS actualHistoricalUnbilled,
       DATE_FORMAT(latest_actual.start_time, '%H:%i') AS actualStartTime,
       DATE_FORMAT(latest_actual.finish_time, '%H:%i') AS actualFinishTime,
       CASE
@@ -583,7 +592,8 @@ function buildListSelectSql(): string {
       GROUP BY p.core_id
     ) planCapacity ON planCapacity.core_id = jc.id
     LEFT JOIN (
-      SELECT a.id, a.created_at, a.plandaily_id, a.start_time, a.finish_time, a.status, a.progres, a.break_duration_minutes, a.daily_notes
+      SELECT a.id, a.created_at, a.plandaily_id, a.start_time, a.finish_time, a.status, a.progres, a.break_duration_minutes, a.daily_notes,
+        a.submitted_to_ledger, a.is_historical_unbilled
       FROM sm_jobdesc_actual a
       JOIN (
         SELECT plandaily_id, MAX(created_at) AS latestCreatedAt

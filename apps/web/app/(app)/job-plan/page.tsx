@@ -48,6 +48,8 @@ async function JobPlanPageContent({ searchParams }: JobPlanPageProps) {
       canCreate={user.permissions.includes(permissionCodes.createTask)}
       canApprove={user.permissions.includes(permissionCodes.reviewTask)}
       initialCoreId={coreId}
+      initialReplan={resolveSingleSearchParam(resolvedSearchParams.replan) === "1"}
+      initialEmployeeId={resolveSingleSearchParam(resolvedSearchParams.employeeId)}
       initialDate={requestedDate}
       initialMode={requestedModeParam}
       initialWorkMode={requestedWorkModeParam}

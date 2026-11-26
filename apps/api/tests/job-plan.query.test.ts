@@ -2,6 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { sanitizeJobPlanGridQuery } from "@/services/job-plan/query";
 
 describe("sanitizeJobPlanGridQuery", () => {
+  test("retains the exact replan source and rejects overlong identities", () => {
+    expect(sanitizeJobPlanGridQuery(new URLSearchParams({ coreId: " cd-older " })).coreId).toBe("cd-older");
+    expect(sanitizeJobPlanGridQuery(new URLSearchParams()).coreId).toBeUndefined();
+    expect(() => sanitizeJobPlanGridQuery(new URLSearchParams({ coreId: "x".repeat(65) }))).toThrow();
+  });
+
   test("keeps editable weekly range within 2-7 days", () => {
     const query = sanitizeJobPlanGridQuery(
       new URLSearchParams(

@@ -41,7 +41,7 @@ export const prItemRecordSchema = z.object({
   prId: z.string(),
   itemName: z.string(),
   description: z.string().nullable(),
-  originType: prOriginTypeSchema,
+  originType: prOriginTypeSchema.nullable(),
   qty: z.number(),
   uom: z.string(),
   estimatedPrice: z.number().nullable(),
@@ -134,7 +134,7 @@ export const prMutationEnvelopeSchema = z.object({
 export const createPrItemSchema = z.object({
   itemName: z.string().trim().min(1).max(255),
   description: z.string().trim().max(1000).nullable().optional().default(null),
-  originType: prOriginTypeSchema.default("LOKAL"),
+  originType: prOriginTypeSchema.nullable().default(null),
   qty: z.number().positive().max(100_000),
   uom: z.string().trim().min(1).max(20),
   estimatedPrice: z.number().nonnegative().nullable().optional().default(null),

@@ -106,6 +106,8 @@ docs
 
 # SQL dumps are local; application migrations are source code.
 *.sql
+!apps/api/db/migrations/20261117_add_vendor_media.sql
+!/apps/api/db/migrations/20261118_add_employee_control_hours.sql
 !/apps/api/db/migrations/20260812_prevent_duplicate_work_ledger_actual.sql
 !/apps/api/db/migrations/20260904_catalog_final_erd_cutover.sql
 !/apps/api/db/migrations/20261024_add_unit_reference_media_type.sql

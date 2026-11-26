@@ -1,7 +1,7 @@
 import { headers } from "next/headers";
 import dynamic from "next/dynamic";
 import { redirect } from "next/navigation";
-import { permissionCodes } from "@smsystem/permissions";
+import { canCorrectJobActual, permissionCodes } from "@smsystem/permissions";
 import { fetchJobPlanGrid } from "@/shared/api/job-plan/job-plan";
 import { fetchCurrentUser } from "@/shared/auth/server";
 import { ModuleUnavailableState } from "@/shared/ui/module-unavailable-state";
@@ -30,7 +30,7 @@ async function JobActualPageContent({ searchParams }: JobActualPageProps) {
   const requestedDate = resolveSingleSearchParam(resolvedSearchParams.date);
 
   const [{ payload, status }, { user, status: userStatus }] = await Promise.all([
-    fetchJobPlanGrid(cookieHeader, resolvedSearchParams, "normal"),
+    fetchJobPlanGrid(cookieHeader, resolvedSearchParams, "all"),
     fetchCurrentUser(cookieHeader),
   ]);
 
@@ -72,6 +72,9 @@ async function JobActualPageContent({ searchParams }: JobActualPageProps) {
     <JobActualShell
       userId={user.employeeId}
       canInput={user.permissions.includes(permissionCodes.taskCheckpoint)}
+      canEditActual={canCorrectJobActual(user.roleName, user.permissions)}
+      canRecap={user.permissions.includes(permissionCodes.taskCheckpoint) && user.permissions.includes(permissionCodes.listCarProgress)}
+      canCreatePlan={user.permissions.includes(permissionCodes.createTask)}
       canRequestJobdesc={user.permissions.some((code) => code === permissionCodes.createTask || code === permissionCodes.taskExecute || code === permissionCodes.taskSubmit)}
       canMonitor={user.permissions.includes(permissionCodes.taskCheckpoint)}
       canValidate={user.permissions.includes(permissionCodes.qcSubmit) || user.permissions.includes(permissionCodes.qcValidate)}

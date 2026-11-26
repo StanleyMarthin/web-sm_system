@@ -86,7 +86,7 @@ export function getApiBaseUrl(): string {
   );
 }
 
-export function getProxiedImageUrl(url: string | null | undefined): string | undefined {
+function getProxiedStorageUrl(url: string | null | undefined, media: "image" | "media"): string | undefined {
   if (!url) return undefined;
   const trimmed = url.trim();
 
@@ -106,7 +106,15 @@ export function getProxiedImageUrl(url: string | null | undefined): string | und
     return trimmed;
   }
 
-  const proxyUrl = new URL(`${getApiBaseUrl()}/api/proxy/image`);
+  const proxyUrl = new URL(`${getApiBaseUrl()}/api/proxy/${media}`);
   proxyUrl.searchParams.set("url", trimmed);
   return proxyUrl.toString();
+}
+
+export function getProxiedImageUrl(url: string | null | undefined) {
+  return getProxiedStorageUrl(url, "image");
+}
+
+export function getProxiedMediaUrl(url: string | null | undefined) {
+  return getProxiedStorageUrl(url, "media");
 }

@@ -1,3 +1,5 @@
+import type { JobPlanRuntimeReadItem } from "@smsystem/contracts/job-plan-runtime";
+import { fetchJobPlanRuntimeList } from "@/shared/api/job-plan/job-plan-runtime";
 import { dashboardSummaryEnvelopeSchema } from "@smsystem/contracts/dashboard";
 import { getApiBaseUrl } from "@/shared/api/config/config";
 
@@ -42,4 +44,21 @@ export async function fetchDashboardSummary(
     payload: dashboardSummaryEnvelopeSchema.parse(await response.json()),
     status: response.status,
   };
+}
+
+export async function fetchDashboardMonitoringPlans(userId: string, filters: DashboardFilterParams): Promise<JobPlanRuntimeReadItem[]> {
+  const items: JobPlanRuntimeReadItem[] = [];
+  const seen = new Set<string>();
+  const date = !filters.dateFrom && !filters.dateTo && filters.date !== "all" ? filters.date : undefined;
+  for (let page = 1; ; page++) {
+    const result = await fetchJobPlanRuntimeList({userId,view:"execution",date,
+      divisionId:filters.divisionId,unitId:filters.unitId,page,limit:200});
+    if (!result.success) throw new Error(result.message);
+    for (const item of result.result.items) {
+      if (seen.has(item.plan_id)) throw new Error("Daftar tugas berubah. Coba muat ulang.");
+      seen.add(item.plan_id);
+      items.push(item);
+    }
+    if (result.result.items.length < 200) return items;
+  }
 }

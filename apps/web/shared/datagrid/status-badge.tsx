@@ -3,11 +3,12 @@ import { humanizeCodeLabel } from "@/shared/format/humanize";
 
 interface StatusBadgeProps {
   value: SmartDataGridCellValue;
+  label?: string;
 }
 
-export function DataGridStatusBadge({ value }: StatusBadgeProps) {
+export function DataGridStatusBadge({ value, label: customLabel }: StatusBadgeProps) {
   const normalizedValue = String(value ?? "").toUpperCase();
-  const label = humanizeCodeLabel(value);
+  const label = customLabel ?? humanizeCodeLabel(value);
   const isMuted = [
     "PLAN",
     "DRAFT",

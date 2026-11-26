@@ -25,6 +25,7 @@ interface CountdownBoardRowPacket extends RowDataPacket {
   divisionName: string | null;
   panelId: number | null;
   panelName: string | null;
+  componentName: string | null;
   sectionName: string | null;
   taskCategory: string;
   prerequisiteCoreId: string | null;
@@ -67,6 +68,7 @@ interface CountdownDetailRowPacket extends RowDataPacket {
   divisionName: string | null;
   panelId: number | null;
   panelName: string | null;
+  componentName: string | null;
   sectionName: string | null;
   taskCategory: string;
   prerequisiteCoreId: string | null;
@@ -309,29 +311,79 @@ function buildFilterClauses(query: CountdownGridQuery, params: unknown[]): strin
   // Unit dan divisi bisa dikirim beberapa kali (scope KP/KD), jadi digabung sebagai OR.
   const unitIds: string[] = [];
   const divisionIds: string[] = [];
+  const hourColumns: Record<string, string> = {
+    targetHoursRevised: "ROUND(COALESCE(cd.target_hours, cd.target_hours_initial, 0), 2)",
+    totalActualHours: "ROUND(COALESCE(cd.total_actual_hours, 0), 2)",
+    remainingHours: "ROUND(COALESCE(cd.remaining_hours, GREATEST(COALESCE(cd.target_hours, cd.target_hours_initial, 0) - COALESCE(cd.total_actual_hours, 0), 0)), 2)",
+  };
+  const textColumns: Record<string, string> = {
+    unitName: "c.unit_name",
+    componentName: "COALESCE(mp.component_name, '')",
+    panelName: "COALESCE(mp.panel_name, mp.name_part, '')",
+    divisionName: "COALESCE(sd.name, '')",
+    jobTypeName: "COALESCE(mjt.job_name, cd.section_name, '')",
+    picName: "COALESCE(pic.full_name, cd.pic_plan, '')",
+    requiredGrade: "COALESCE(cd.required_grade, '')",
+    startDate: "DATE_FORMAT(cd.start_date, '%Y-%m-%d')",
+    deadlineDate: "DATE_FORMAT(cd.deadline_date, '%Y-%m-%d')",
+    status: "REPLACE(COALESCE(cd.status, ''), '_', ' ')",
+  };
 
   if (query.search) {
     const value = `%${query.search}%`;
-    clauses.push(
-      `(
-        c.unit_name LIKE ?
-        OR COALESCE(c.customer_name, '') LIKE ?
-        OR COALESCE(cd.section_name, '') LIKE ?
-        OR COALESCE(mp.component_name, '') LIKE ?
-        OR COALESCE(mp.panel_name, '') LIKE ?
-        OR COALESCE(mp.name_part, '') LIKE ?
-        OR COALESCE(mjt.job_name, '') LIKE ?
-        OR COALESCE(cd.temuan_awal, '') LIKE ?
-        OR COALESCE(cd.keterangan, '') LIKE ?
-        OR COALESCE(pic.full_name, cd.pic_plan, '') LIKE ?
-        OR COALESCE(cd.task_category, '') LIKE ?
-        OR COALESCE(cd.status, '') LIKE ?
-      )`,
-    );
-    params.push(value, value, value, value, value, value, value, value, value, value, value, value);
+    const hours = Object.values(hourColumns);
+    const fields = [
+      ...(query.filters.some((filter) => filter.field === "unitId") ? [] : ["c.unit_name", "cd.car_id"]),
+      "COALESCE(c.customer_name, '')",
+      "COALESCE(cd.section_name, '')",
+      "COALESCE(mp.component_name, '')",
+      "COALESCE(mp.panel_name, '')",
+      "COALESCE(mp.name_part, '')",
+      "COALESCE(mjt.job_name, '')",
+      "COALESCE(cd.temuan_awal, '')",
+      "COALESCE(cd.keterangan, '')",
+      "COALESCE(pic.full_name, cd.pic_plan, '')",
+      "COALESCE(cd.task_category, '')",
+      "COALESCE(cd.status, '')",
+      "REPLACE(COALESCE(cd.status, ''), '_', ' ')",
+      "COALESCE(sd.name, '')",
+      "COALESCE(cd.required_grade, '')",
+      "COALESCE(cd.pic_plan, '')",
+      "DATE_FORMAT(cd.start_date, '%Y-%m-%d')",
+      "DATE_FORMAT(cd.deadline_date, '%Y-%m-%d')",
+      "CAST(COALESCE(cd.actual_progress_percent, 0) AS CHAR)",
+      ...hours.map((field) => `CAST(${field} AS CHAR)`),
+    ];
+    const predicates = fields.map((field) => `${field} LIKE ?`);
+    params.push(...fields.map(() => value));
+    const duration = /^(\d+):([0-5]\d)$/u.exec(query.search);
+    if (duration) {
+      const minutes = Number(duration[1]) * 60 + Number(duration[2]);
+      if (Number.isSafeInteger(minutes)) {
+        predicates.push(...hours.map((field) => `ROUND(${field} * 60) = ?`));
+        params.push(...hours.map(() => minutes));
+      }
+    }
+    clauses.push(`(${predicates.join(" OR ")})`);
   }
 
   for (const filter of query.filters) {
+    if (filter.operator === "contains" && textColumns[filter.field]) {
+      const value = filter.field === "status" ? filter.value.replaceAll("_", " ") : filter.value;
+      clauses.push(`${textColumns[filter.field]} LIKE ? ESCAPE '!'`);
+      params.push(`%${value.replaceAll("!", "!!").replaceAll("%", "!%").replaceAll("_", "!_")}%`);
+      continue;
+    }
+    if (hourColumns[filter.field]) {
+      const duration = /^(\d+):([0-5]\d)$/u.exec(filter.value);
+      const minutes = duration ? Number(duration[1]) * 60 + Number(duration[2]) : filter.value.includes(":") ? Number.NaN : Math.round(Number(filter.value) * 60);
+      const operator = NUMERIC_FILTER_OPERATORS[filter.operator];
+      if (operator && Number.isSafeInteger(minutes) && minutes >= 0) {
+        clauses.push(`ROUND(${hourColumns[filter.field]} * 60) ${operator} ?`);
+        params.push(minutes);
+      } else clauses.push("1 = 0");
+      continue;
+    }
     if (filter.field === "status") {
       clauses.push("cd.status = ?");
       params.push(filter.value);
@@ -518,16 +570,24 @@ function buildOrderBy(sortBy: CountdownGridQuery["sortBy"], direction: "asc" | "
     updatedAt: "cd.updated_at",
     createdAt: "cd.created_at",
     unitName: "c.unit_name",
+    componentName: "componentName",
+    panelName: "panelName",
+    jobTypeName: "jobTypeName",
+    requiredGrade: "cd.required_grade",
+    picName: "picName",
+    targetHoursRevised: "targetHoursRevised",
+    totalActualHours: "totalActualHours",
+    startDate: "cd.start_date",
     divisionName: "sd.name",
     sectionName: "cd.section_name",
     taskCategory: "cd.task_category",
     status: "cd.status",
     deadlineDate: "cd.deadline_date",
-    remainingHours: "COALESCE(cd.remaining_hours, 0)",
+    remainingHours: "remainingHours",
     actualProgressPercent: "COALESCE(cd.actual_progress_percent, 0)",
   };
 
-  return `${columnMap[sortBy]} ${direction.toUpperCase()}, c.unit_name ASC, cd.updated_at DESC`;
+  return `${columnMap[sortBy]} ${direction.toUpperCase()}, c.unit_name ASC, cd.updated_at DESC, cd.id ASC`;
 }
 
 function countdownFromSql(): string {
@@ -560,6 +620,7 @@ function countdownSelectSql(): string {
       sd.name AS divisionName,
       cd.panel_id AS panelId,
       COALESCE(mp.panel_name, mp.name_part) AS panelName,
+      NULLIF(TRIM(mp.component_name), '') AS componentName,
       cd.section_name AS sectionName,
       cd.task_category AS taskCategory,
       cd.prerequisite_core_id AS prerequisiteCoreId,
@@ -637,6 +698,7 @@ function mapCountdownBoardRow(row: CountdownBoardRowPacket): CountdownBoardRow {
     divisionName: row.divisionName,
     panelId: row.panelId,
     panelName: row.panelName,
+    componentName: row.componentName ?? null,
     sectionName: row.sectionName,
     taskCategory: row.taskCategory,
     prerequisiteCoreId: row.prerequisiteCoreId,

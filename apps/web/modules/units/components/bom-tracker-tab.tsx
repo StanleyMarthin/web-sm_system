@@ -5,6 +5,7 @@ import type { UnitPanelGeneralRecord, UnitPanelRecord } from "@smsystem/contract
 import {
   ArrowUpRight,
   Boxes,
+  Camera,
   ChevronDown,
   Eye,
   EyeOff,
@@ -597,6 +598,7 @@ function NodeCard({
   onDragNodeMove,
   onDragNodeEnd,
   onNavigateToDetail,
+  onNavigateToPhotos,
 }: {
   canvasNode: CanvasNode;
   zoom: number;
@@ -613,6 +615,7 @@ function NodeCard({
   onDragNodeMove: (clientX: number, clientY: number) => void;
   onDragNodeEnd: () => void;
   onNavigateToDetail: (node: UnitBomNode) => void;
+  onNavigateToPhotos: (node: UnitBomNode) => void;
 }) {
   const { node, x, y, width, height } = canvasNode;
   const detailKey = panelDetailKey(node);
@@ -797,6 +800,7 @@ function NodeCard({
           if (suppressClickRef.current) return;
         }}
         onKeyDown={(event) => {
+          if (event.target !== event.currentTarget) return;
           if (event.key !== "Enter" && event.key !== " ") return;
           event.preventDefault();
           onSelect(node);
@@ -870,10 +874,25 @@ function NodeCard({
           ) : null}
         </div>
         {detailKey ? (
+          <div className="mt-2 flex items-center justify-end gap-2">
           <button
             type="button"
             data-node-actions="true"
-            className="mt-2 flex w-full cursor-pointer justify-end opacity-0 transition-opacity group-hover:opacity-100 hover:opacity-80"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              onNavigateToPhotos(node);
+            }}
+            aria-label={`Foto dan video ${node.label}`}
+            title="Lihat foto dan video panel / part"
+            className="inline-flex min-h-9 items-center gap-1.5 px-2 text-sm text-muted-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary"
+          >
+            <Camera className="h-4 w-4" /> Media
+          </button>
+          <button
+            type="button"
+            data-node-actions="true"
+            className="inline-flex h-9 w-9 cursor-pointer items-center justify-center text-muted-foreground hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary"
             onPointerDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
@@ -883,6 +902,7 @@ function NodeCard({
           >
             <ArrowUpRight className="h-3.5 w-3.5 text-muted-foreground" />
           </button>
+          </div>
         ) : null}
       </div>
       <span
@@ -2069,6 +2089,14 @@ export function BomTrackerTab({
     router.push(`/units/${carId}/panels/${detailKey}?${params.toString()}`);
   }
 
+  function navigateToPhotos(node: UnitBomNode) {
+    const detailKey = panelDetailKey(node);
+    if (!detailKey) return;
+    const params = new URLSearchParams({ tab: "photos" });
+    if (isFullscreen) params.set("fullscreen", "true");
+    router.push(`/units/${encodeURIComponent(carId)}/panels/${detailKey}?${params}`);
+  }
+
   function handlePointerDown(event: PointerEvent<HTMLDivElement>) {
     if (event.button !== 0) return;
     if (
@@ -2498,6 +2526,7 @@ export function BomTrackerTab({
                     onDragNodeMove={onNodeDragMove}
                     onDragNodeEnd={onNodeDragEnd}
                     onNavigateToDetail={navigateToDetail}
+                    onNavigateToPhotos={navigateToPhotos}
                   />
                 ))}
               </div>
@@ -2632,6 +2661,10 @@ export function BomTrackerTab({
                       <button type="button" onClick={() => { navigateToDetail(n); setContextMenu(null); }}
                         className="flex w-full items-center gap-2 px-3 py-2 text-left text-[15px] font-mono text-foreground hover:bg-muted hover:text-foreground">
                         <FolderOpen className="h-3.5 w-3.5" /> Buka detail workflow
+                      </button>
+                      <button type="button" onClick={() => { navigateToPhotos(n); setContextMenu(null); }}
+                        className="flex w-full items-center gap-2 px-3 py-2 text-left text-[15px] font-mono text-foreground hover:bg-muted hover:text-foreground">
+                        <Camera className="h-3.5 w-3.5" /> Lihat foto &amp; video
                       </button>
                     </>
                   ) : null}

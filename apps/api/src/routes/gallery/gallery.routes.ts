@@ -15,6 +15,8 @@ import { sanitizeGalleryGridQuery } from "@/services/gallery/query";
 import {
   normalizeAllowedGalleryMediaContentType,
   parseGalleryMediaContentLength,
+  MAX_IMAGE_UPLOAD_BYTES,
+  MAX_VIDEO_UPLOAD_BYTES,
 } from "@/security/upload-ticket";
 
 async function requireGalleryViewSession(request: Request, authService: AuthService) {
@@ -68,6 +70,12 @@ function mapGalleryError(request: Request, error: unknown): Response {
       );
     }
 
+    if (error.message === "GALLERY_UPLOAD_FAILED") {
+      return errorResponse(request, "File belum berhasil diunggah ke penyimpanan. Coba lagi.", 502, "GALLERY_UPLOAD_FAILED");
+    }
+    if (error.message === "INVALID_IMAGE_BYTES") {
+      return errorResponse(request, "Isi file tidak sesuai jenis gambar yang dipilih.", 400, "INVALID_IMAGE_BYTES");
+    }
     if (error.message === "GALLERY_UPLOAD_NOT_CONFIGURED") {
       return errorResponse(
         request,
@@ -254,6 +262,39 @@ export async function handleGalleryUploadTicketRoute(
   } catch (error) {
     return mapGalleryError(request, error);
   }
+}
+
+export async function handleGalleryUploadRoute(request: Request, authService: AuthService, galleryService: GalleryService): Promise<Response> {
+  const sessionResult = await requireGalleryManageSession(request, authService);
+  if ("response" in sessionResult) return sessionResult.response;
+  try {
+    const params = new URL(request.url).searchParams;
+    const actualId = params.get("actualId")?.trim();
+    const filename = params.get("filename")?.trim();
+    const photoType = galleryPhotoTypeSchema.safeParse(params.get("photoType"));
+    if (!actualId || !filename || !photoType.success) return errorResponse(request, "Pekerjaan, jenis foto, dan nama file wajib diisi.", 400, "INVALID_UPLOAD_METADATA");
+    const contentType = normalizeAllowedGalleryMediaContentType(request.headers.get("content-type") ?? "");
+    const limit = contentType === "video/mp4" ? MAX_VIDEO_UPLOAD_BYTES : MAX_IMAGE_UPLOAD_BYTES;
+    const declared = request.headers.get("content-length");
+    if (declared) parseGalleryMediaContentLength(declared, contentType);
+    const reader = request.body?.getReader();
+    if (!reader) throw new Error("INVALID_UPLOAD_SIZE");
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      total += chunk.value.byteLength;
+      if (total > limit) { await reader.cancel(); throw new Error("UPLOAD_TOO_LARGE"); }
+      chunks.push(chunk.value);
+    }
+    parseGalleryMediaContentLength(String(total), contentType);
+    if (declared && Number(declared) !== total) throw new Error("INVALID_UPLOAD_SIZE");
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    return successResponse(request, "File berhasil diunggah.", await galleryService.uploadFile(sessionResult.session, { actualId, filename, photoType: photoType.data, contentType, bytes }));
+  } catch (error) { return mapGalleryError(request, error); }
 }
 
 export async function handleGalleryCreatePhotoRoute(

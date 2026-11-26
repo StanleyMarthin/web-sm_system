@@ -58,6 +58,7 @@ async function PrPageContent({ searchParams }: PrPageProps) {
       summary={payload.summary}
       criticalRows={criticalResponse.payload ?? []}
       canCreate={user.permissions.includes(permissionCodes.prCreate)}
+      canManagePanels={user.permissions.includes(permissionCodes.unitPanelManage)}
     />
   );
 }

@@ -1,4 +1,4 @@
-import { permissionCodes } from "@smsystem/permissions";
+import { canCorrectJobActual, permissionCodes } from "@smsystem/permissions";
 import { getApiEnv } from "@/config/env";
 import { errorResponse, withCors } from "@/http/response";
 import { requireSession } from "@/middleware/auth.middleware";
@@ -93,6 +93,7 @@ export async function handleJobPlanRuntimeProxyRoute(
     const action = String(payload.action ?? "").trim().toLowerCase();
     let permitted = false;
     if (!path) permitted = create || (payload.urgent === true && selfRequest);
+    else if (path.endsWith("/recap")) permitted = has(permissionCodes.taskCheckpoint) && has(permissionCodes.listCarProgress);
     else if (/\/(monitor|validate|manual-execution)$/u.test(path)) permitted = has(permissionCodes.taskCheckpoint);
     else if (path.endsWith("/execution")) {
       const code = {start: permissionCodes.taskExecute, resume: permissionCodes.taskExecute,
@@ -106,6 +107,7 @@ export async function handleJobPlanRuntimeProxyRoute(
       permitted = ["approve", "correct", "reject"].includes(action)
         ? has(permissionCodes.reviewTask) : create || selfRequest;
     }
+    if (payload.correctActual === true && (!path.endsWith("/monitor") || !canCorrectJobActual(user.roleName, user.permissions))) permitted = false;
     if (!permitted) return errorResponse(request, "Permission tidak tersedia untuk tindakan Job Plan ini.", 403, "JOB_PLAN_FORBIDDEN");
   }
 

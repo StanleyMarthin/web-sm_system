@@ -98,12 +98,14 @@ const itemRequestSchema = z.discriminatedUnion("mode", [
     file_name: text(255),
     mime_type: z.enum(["image/jpeg", "image/png", "image/webp", "video/mp4"]),
     file_data: z.string().min(1),
+    caption: z.string().trim().max(255).optional(),
   }),
   z.object({
     mode: z.literal("ADD_MEDIA_URL"),
     item_id: requestIdSchema,
     media_url: z.string().trim().url().max(2048),
     media_type: z.enum(["PHOTO", "VIDEO"]),
+    caption: z.string().trim().max(255).optional(),
   }),
   z.object({ mode: z.literal("DELETE_MEDIA"), media_id: requestIdSchema }),
   z.object({

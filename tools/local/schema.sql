@@ -1304,6 +1304,20 @@ CREATE TABLE IF NOT EXISTS `vnd_wo_vendor` (
   CONSTRAINT `fk_vwv_vendor` FOREIGN KEY (`vendor_id`) REFERENCES `pur_vendors` (`id`) ON DELETE SET NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
+CREATE TABLE IF NOT EXISTS `vnd_wo_vendor_media` (
+  `id` varchar(36) NOT NULL,
+  `wov_id` varchar(36) NOT NULL,
+  `media_url` text NOT NULL,
+  `media_type` enum('PHOTO','VIDEO') NOT NULL DEFAULT 'PHOTO',
+  `caption` varchar(255) DEFAULT NULL,
+  `created_by` varchar(50) NOT NULL,
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (`id`),
+  KEY `idx_vendor_media_wov_created` (`wov_id`,`created_at`),
+  CONSTRAINT `fk_vendor_media_wov` FOREIGN KEY (`wov_id`)
+    REFERENCES `vnd_wo_vendor` (`id`) ON DELETE CASCADE ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
 CREATE DATABASE IF NOT EXISTS `sms_warehouse` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
 USE `sms_warehouse`;
 
@@ -1755,3 +1769,25 @@ CREATE TABLE IF NOT EXISTS sms_local_setup.login_names (
   login_name VARCHAR(50) PRIMARY KEY, employee_id VARCHAR(50) NOT NULL UNIQUE
 );
 SET FOREIGN_KEY_CHECKS=1;
+
+CREATE TABLE IF NOT EXISTS sm_employee_control_hours (
+  id varchar(36) NOT NULL,
+  employee_id varchar(50) NOT NULL,
+  work_date date NOT NULL,
+  normal_minutes smallint unsigned NOT NULL,
+  overtime_minutes smallint unsigned NOT NULL,
+  note text NOT NULL,
+  version int unsigned NOT NULL DEFAULT 1,
+  history json DEFAULT NULL,
+  created_by varchar(50) NOT NULL,
+  updated_by varchar(50) NOT NULL,
+  created_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  deleted_at timestamp NULL DEFAULT NULL,
+  deleted_by varchar(50) DEFAULT NULL,
+  active_slot tinyint GENERATED ALWAYS AS (IF(deleted_at IS NULL, 1, NULL)) STORED,
+  PRIMARY KEY (id),
+  UNIQUE KEY uq_control_employee_day (employee_id, work_date, active_slot),
+  KEY idx_control_week (work_date),
+  CONSTRAINT chk_control_minutes CHECK (normal_minutes + overtime_minutes <= 1440)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
