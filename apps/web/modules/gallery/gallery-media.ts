@@ -8,6 +8,14 @@ export const galleryPhotoLabels = {
   DEFECT: "Temuan",
 };
 
+export function galleryTextClass(value?: string | null) {
+  return `whitespace-pre-wrap break-words ${
+    (value?.trim().length ?? 0) > 100
+      ? "text-[11px] leading-4"
+      : "text-xs leading-5"
+  }`;
+}
+
 export function galleryDefaultCaption(
   jobName: string,
   panelName: string,

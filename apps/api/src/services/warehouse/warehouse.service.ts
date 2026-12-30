@@ -25,6 +25,8 @@ import type {
   WarehouseStockCardRecord,
   WarehouseStockOpnameMutationResult,
   WarehouseStorageLocationRecord,
+  WarehouseMasterRecord,
+  SaveWarehouseMaster,
   WarehouseTransactionQuery,
   WarehouseTransactionRecord,
   WarehouseTransactionsSummary,
@@ -44,6 +46,9 @@ import {
 import { S3GalleryUploadTicketProvider } from "@/services/storage/r2-upload.service";
 import type { WebSession } from "@/services/auth/session.service";
 import { TtlCache } from "@/lib/ttl-cache";
+import { randomUUID } from "node:crypto";
+import { ApprovalCoordinator } from "@/services/approval/approval.service";
+import { DefaultInventoryService } from "@/services/inventory/inventory.service";
 import {
   notifyMobileEmployees,
   resolveEmployeeIdsByPermission,
@@ -120,6 +125,11 @@ const warehousePermissionNotification = async (
   "sm_warehouse",
 );
 
+export interface WarehouseNotifications {
+  direct: typeof warehouseNotification;
+  permission: typeof warehousePermissionNotification;
+}
+
 interface WarehouseListResult<T> {
   data: T[];
   meta: {
@@ -151,6 +161,8 @@ export interface WarehouseUploadTicketProvider {
 }
 
 export interface WarehouseService {
+  listWarehouses(session:WebSession,query:WarehouseTransactionQuery):Promise<WarehouseListResult<WarehouseMasterRecord>>;
+  saveWarehouse(session:WebSession,input:SaveWarehouseMaster):Promise<WarehouseMasterRecord>;
   getDashboard(session: WebSession): Promise<{
     summary: WarehouseDashboardSummary;
     lateUsers: WarehouseDashboardLateUserRecord[];
@@ -210,7 +222,7 @@ export interface WarehouseService {
   listStorageLocations(
     session: WebSession,
     query: WarehouseTransactionQuery,
-  ): Promise<WarehouseListResult<Awaited<ReturnType<WarehouseRepository["listStorageLocations"]>>["rows"][number]>>;
+  ): Promise<WarehouseListResult<Awaited<ReturnType<WarehouseRepository["listStorageLocations"]>>["rows"][number]> & {references?: {warehouses:Array<{value:string;label:string}>}} >;
   listStockOpnames(
     session: WebSession,
     query: WarehouseTransactionQuery,
@@ -313,6 +325,7 @@ export class DefaultWarehouseService implements WarehouseService {
     ),
     private readonly uploadTicketProvider: WarehouseUploadTicketProvider =
       new S3GalleryUploadTicketProvider(getApiEnv()),
+    private readonly notifications: WarehouseNotifications = {direct:warehouseNotification,permission:warehousePermissionNotification},
   ) {}
 
   async getDashboard(session: WebSession) {
@@ -601,6 +614,21 @@ export class DefaultWarehouseService implements WarehouseService {
     };
   }
 
+  async listWarehouses(session:WebSession,query:WarehouseTransactionQuery){
+    if(!session.user.permissions.includes(permissionCodes.warehouseView))throw new Error("FORBIDDEN");
+    if(!this.repository.listWarehouses)throw new Error("WAREHOUSE_MASTER_UNAVAILABLE");
+    const result=await this.repository.listWarehouses({employeeId:session.user.employeeId,scope:session.user.scope,query});
+    return {data:result.rows,meta:buildMeta(query.page,query.limit,result.total),query};
+  }
+
+  async saveWarehouse(session:WebSession,input:SaveWarehouseMaster){
+    if(!session.user.permissions.includes(permissionCodes.warehouseLocationManage))throw new Error("FORBIDDEN");
+    if(!this.repository.saveWarehouse)throw new Error("WAREHOUSE_MASTER_UNAVAILABLE");
+    const result=await this.repository.saveWarehouse(input,session.user.employeeId);
+    warehouseTransactionReferenceCache.clear();
+    return result;
+  }
+
   async listStorageLocations(session: WebSession, query: WarehouseTransactionQuery) {
     const result = await this.repository.listStorageLocations({
       employeeId: session.user.employeeId,
@@ -612,6 +640,7 @@ export class DefaultWarehouseService implements WarehouseService {
       data: result.rows,
       meta: buildMeta(query.page, query.limit, result.total),
       query,
+      references: result.references,
     };
   }
 
@@ -697,12 +726,12 @@ export class DefaultWarehouseService implements WarehouseService {
     if (input.coreId && !jobContext) {
       throw new Error("WAREHOUSE_SCOPE_DENIED");
     }
-    if (!input.coreId) {
+    if (!input.coreId && !(this.repository instanceof MySqlWarehouseRepository)) {
       throw new Error("WAREHOUSE_JOB_REQUIRED");
     }
 
     if (
-      effectiveDivisionId !== null &&
+      jobContext && effectiveDivisionId !== null &&
       jobContext?.divisionId !== null &&
       jobContext?.divisionId !== effectiveDivisionId
     ) {
@@ -775,6 +804,16 @@ export class DefaultWarehouseService implements WarehouseService {
       "-";
     const resolvedRequesterName = requester.fullName;
 
+    if (this.repository instanceof MySqlWarehouseRepository) {
+      if (requester.employeeId !== session.user.employeeId) throw new Error("INVENTORY_REQUEST_MAKER_REQUIRED");
+      if (!resolvedInput.itemMasterId) throw new Error("INVENTORY_CANONICAL_ITEM_REQUIRED");
+      if(!input.operationKey)throw new Error("WAREHOUSE_COMMAND_IDENTITY_REQUIRED");
+      const inventory=new DefaultInventoryService();
+      const result = await inventory.execute({ action:"REQUEST",operationKey:input.operationKey,businessEventKey:input.businessEventKey??`legacy-request:${session.user.employeeId}:${input.operationKey}`,carId:resolvedInput.carId,...(resolvedInput.notes==null?{}:{notes:resolvedInput.notes}),...(resolvedInput.photoUrls===undefined?{}:{photoUrls:resolvedInput.photoUrls}),...(resolvedInput.itemCondition===undefined?{}:{itemCondition:resolvedInput.itemCondition}),items:[{itemId:resolvedInput.itemMasterId,quantity:String(resolvedInput.qty),purpose:resolvedInput.transactionType==="PEMINJAMAN"?"LOAN":resolvedInput.transactionType==="PENYIMPANAN"?"STORE":resolvedInput.itemCategory==="BAHAN"||resolvedInput.itemCategory==="CONSUMABLE"?"MATERIAL":"INSTALL",countdownId:resolvedInput.coreId ?? null,returnDeadlineAt:resolvedInput.deadlineDate?`${resolvedInput.deadlineDate}T23:59:59+07:00`:null}]},session.user);
+      const approvalStartError=await new ApprovalCoordinator(inventory.approvalAdapters()).startAfterCommit({subjectType:"WAREHOUSE_REQUEST",subjectId:result.id},session.user,result.version);
+      return {transactionId:result.id,approvalStatus:"PENDING_KD",itemStatus:"OPEN",transactionType:resolvedInput.transactionType,...(approvalStartError?{approvalStartError}:{})};
+    }
+
     const result = await this.repository.createRequest(
       {
         actorId: session.user.employeeId,
@@ -805,7 +844,7 @@ export class DefaultWarehouseService implements WarehouseService {
       module: "warehouse",
     };
     if (result.approvalStatus === "APPROVED") {
-      await warehousePermissionNotification(
+      await this.notifications.permission(
         permissionCodes.warehouseReady,
         undefined,
         "Permintaan Tools Baru",
@@ -813,7 +852,7 @@ export class DefaultWarehouseService implements WarehouseService {
         notificationData,
       );
     } else {
-      await warehousePermissionNotification(
+      await this.notifications.permission(
         permissionCodes.warehouseApprove,
         divisionId,
         "Permintaan Gudang Baru",
@@ -955,14 +994,14 @@ export class DefaultWarehouseService implements WarehouseService {
       module: "warehouse",
     };
     if (nextStage === "APPROVED") {
-      await warehouseNotification(
+      await this.notifications.direct(
         [detail.employeeId],
         "Permintaan Gudang Disetujui",
         `Permintaan ${detail.itemName} pada request ${input.transactionId} sudah disetujui dan diteruskan ke gudang untuk disiapkan.`,
         notificationData,
       );
       if (detail.transactionType !== "PENYIMPANAN") {
-        await warehousePermissionNotification(
+        await this.notifications.permission(
           permissionCodes.warehouseReady,
           undefined,
           "Permintaan Gudang Disetujui",
@@ -971,7 +1010,7 @@ export class DefaultWarehouseService implements WarehouseService {
         );
       }
     } else {
-      await warehousePermissionNotification(
+      await this.notifications.permission(
         permissionCodes.warehouseApprove,
         nextStage === "PENDING_KD" ? detail.divisionId ?? undefined : undefined,
         "Permintaan Gudang Lanjut Proses",
@@ -1016,7 +1055,7 @@ export class DefaultWarehouseService implements WarehouseService {
       newValue: result,
     });
 
-    await warehouseNotification(
+    await this.notifications.direct(
       [detail.employeeId],
       "Permintaan Gudang Ditolak",
       `Permintaan ${detail.itemName} pada request ${input.transactionId} ditolak.`,
@@ -1057,7 +1096,7 @@ export class DefaultWarehouseService implements WarehouseService {
       newValue: result,
     });
 
-    await warehouseNotification(
+    await this.notifications.direct(
       [detail.employeeId],
       "Barang Siap Diambil",
       `Barang ${detail.itemName} pada request ${input.transactionId} sudah siap diambil di gudang.`,
@@ -1105,7 +1144,7 @@ export class DefaultWarehouseService implements WarehouseService {
       newValue: result,
     });
 
-    await warehouseNotification(
+    await this.notifications.direct(
       [detail.employeeId],
       "Barang Sudah Diambil",
       `Barang ${detail.itemName} pada request ${input.transactionId} sudah tercatat keluar dari gudang.`,
@@ -1151,7 +1190,7 @@ export class DefaultWarehouseService implements WarehouseService {
       newValue: result,
     });
 
-    await warehouseNotification(
+    await this.notifications.direct(
       [detail.employeeId],
       "Barang Dikembalikan",
       `Barang ${detail.itemName} pada request ${input.transactionId} sudah dikonfirmasi kembali ke gudang.`,
@@ -1196,7 +1235,7 @@ export class DefaultWarehouseService implements WarehouseService {
       newValue: result,
     });
 
-    await warehouseNotification(
+    await this.notifications.direct(
       [detail.employeeId],
       "Barang Disimpan",
       `Barang ${detail.itemName} pada request ${input.transactionId} sudah disimpan kembali di gudang.`,

@@ -5,9 +5,19 @@ import {
   galleryDriveEmbedUrl,
   galleryMediaUrl,
   galleryPreviewUrl,
+  galleryTextClass,
   isDriveUrl,
   validateGalleryFile,
 } from "../../../modules/gallery/gallery-media";
+
+test("gallery display stays compact and makes long text smaller without clipping", () => {
+  expect(galleryTextClass("A".repeat(100))).toContain("text-xs");
+  expect(galleryTextClass("A".repeat(101))).toContain("text-[11px]");
+  expect(galleryTextClass(null)).toContain("text-xs");
+  expect(galleryTextClass("  pendek  ")).toContain("text-xs");
+  expect(galleryTextClass("A".repeat(255))).toContain("whitespace-pre-wrap break-words");
+  expect(galleryTextClass("A".repeat(255))).not.toMatch(/truncate|line-clamp/);
+});
 
 test("automatic captions follow mobile jobdesc and panel filenames", () => {
   expect(galleryDefaultCaption("Overhaul", "Mesin", "BEFORE")).toBe("Overhaul Mesin_bef");

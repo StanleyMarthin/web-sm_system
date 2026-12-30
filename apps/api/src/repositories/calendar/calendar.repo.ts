@@ -537,17 +537,28 @@ function buildPlanningMaterialJoinSql(env: ApiEnv): string {
       SELECT
         pr.car_id AS carId,
         MAX(CASE
-          WHEN COALESCE(item.status, pr.status) IN ('OPEN', 'HUNTING') THEN 1
+          WHEN item.id IS NULL OR COALESCE(item.status, pr.status) NOT IN ('ORDERED', 'ARRIVED') THEN 1
           ELSE 0
         END) AS hasHunting,
         MAX(CASE
-          WHEN COALESCE(item.status, pr.status) = 'ORDERED' THEN 1
+          WHEN COALESCE(item.status, pr.status) IN ('ORDERED', 'ARRIVED') THEN 1
           ELSE 0
         END) AS hasOrdered
       FROM ${prHeader} pr
       LEFT JOIN ${prItems} item ON item.pr_id = pr.id
+      LEFT JOIN (
+        SELECT a.pr_item_id, SUM(g.handed_qty) AS handedQty
+        FROM ${qualifyTable(env.PURCHASE_DB_NAME, "pur_pr_po_allocations")} a
+        JOIN ${qualifyTable(env.PURCHASE_DB_NAME, "pur_gr_allocations")} g ON g.pr_po_allocation_id = a.id
+        GROUP BY a.pr_item_id
+      ) fulfillment ON fulfillment.pr_item_id = item.id
       WHERE pr.car_id IS NOT NULL
-        AND COALESCE(pr.status, 'OPEN') NOT IN ('ARRIVED', 'REJECTED', 'CANCELLED', 'APPROVED', 'NOT_FOUND')
+        AND COALESCE(pr.status, 'OPEN') NOT IN ('REJECTED', 'CANCELLED')
+        AND (item.id IS NULL OR (
+          item.completed_at IS NULL
+          AND COALESCE(item.status, 'OPEN') NOT IN ('REJECTED', 'CANCELLED')
+          AND item.qty - item.cancelled_qty > COALESCE(fulfillment.handedQty, 0)
+        ))
       GROUP BY pr.car_id
     ) prAgg ON prAgg.carId = c.id
     LEFT JOIN (
@@ -766,7 +777,7 @@ export class MySqlCalendarRepository implements CalendarRepository {
   ): Promise<UnitCapacitySnapshot | null> {
     const pool = this.poolFactory();
     const queryParams: unknown[] = [params.carId];
-    const whereClauses = ["c.id = ?"];
+    const whereClauses = ["c.id = ?", "c.unit_type = 'PHYSICAL'"];
     const scopeWhere = buildScopeWhereClause(
       params.scope,
       params.employeeId,
@@ -792,7 +803,7 @@ export class MySqlCalendarRepository implements CalendarRepository {
   async listDeliveryRiskRows(params: ScopeParams): Promise<UnitCapacitySnapshot[]> {
     const pool = this.poolFactory();
     const queryParams: unknown[] = [];
-    const whereClauses: string[] = ["COALESCE(c.status, 'In_Progress') <> 'DONE'"];
+    const whereClauses: string[] = ["COALESCE(c.status, 'In_Progress') <> 'DONE'", "c.unit_type = 'PHYSICAL'"];
     const scopeWhere = buildScopeWhereClause(
       params.scope,
       params.employeeId,
@@ -1142,6 +1153,7 @@ export class MySqlCalendarRepository implements CalendarRepository {
           GROUP BY car_id
         ) cdAgg ON cdAgg.car_id = pu.car_id
         WHERE pu.plan_id = ?
+          AND c.unit_type = 'PHYSICAL'
         ORDER BY
           CASE WHEN pu.priority_rank IS NULL THEN 1 ELSE 0 END,
           pu.priority_rank ASC,
@@ -1312,6 +1324,7 @@ export class MySqlCalendarRepository implements CalendarRepository {
     const queryParams: unknown[] = [params.weekStartDate, params.weekEndDate];
     const whereClauses = [
       "COALESCE(c.status, 'In_Progress') <> 'DONE'",
+      "c.unit_type = 'PHYSICAL'",
       `(
         COALESCE(c.revision_contract, c.contract_delivery_date) BETWEEN ? AND ?
         OR COALESCE(cdAgg.remainingHours, 0) > 0
@@ -1376,6 +1389,7 @@ export class MySqlCalendarRepository implements CalendarRepository {
     const queryParams: unknown[] = [params.weekStartDate, params.weekEndDate];
     const whereClauses = [
       "COALESCE(c.status, 'In_Progress') <> 'DONE'",
+      "c.unit_type = 'PHYSICAL'",
       "cd.status <> 'DONE'",
       "cd.division_id IS NOT NULL",
       `(

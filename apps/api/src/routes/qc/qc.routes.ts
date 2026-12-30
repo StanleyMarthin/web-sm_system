@@ -78,6 +78,7 @@ function mapQcError(request: Request, error: unknown): Response {
   }
 
   if (error instanceof Error) {
+    if (error.message === "VIRTUAL_UNIT_DELIVERY_FORBIDDEN") return errorResponse(request, "Unit virtual tidak mempunyai proses delivery kendaraan.", 409, error.message);
     if (error.message === "QC_REWORK_REQUIRED") {
       return errorResponse(request, "PIC perbaikan wajib diisi untuk penolakan QA.", 400, error.message);
     }

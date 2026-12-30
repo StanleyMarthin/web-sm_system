@@ -2,7 +2,6 @@
 
 import Image from "next/image";
 import type { AuthUser } from "@smsystem/contracts/auth";
-import { permissionCodes } from "@smsystem/permissions";
 import {
   CarFront,
   Clock3,
@@ -29,11 +28,14 @@ import {
   User,
 } from "lucide-react";
 import Link from "next/link";
+import { WorkspaceDialog } from "@/shared/ui/workspace-dialog";
 import { useTheme } from "next-themes";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useState, useRef, useEffect, useMemo } from "react";
 import { SERIF_STYLE } from "@/lib/constants";
 import type { NavigationItem, NavigationSubItem } from "@/shared/navigation/modules";
+import { scopeUnitsNavigation } from "@/shared/navigation/modules";
+import { unitScopeFromUrl } from "@/modules/units/unit-navigation";
 import { logoutFromWeb } from "@/shared/auth/client";
 import { NotificationInbox } from "@/shared/notifications/notification-inbox";
 
@@ -97,18 +99,13 @@ function initialsFromName(fullName: string): string {
     .toUpperCase();
 }
 
-function unitDetailSegment(pathname: string): string | null {
-  if (!pathname.startsWith("/units/")) return null;
-  const segment = pathname.split("/")[2];
-  return segment || null;
-}
-
 export function AppShell({ user, navigation, children }: AppShellProps) {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [mobileMenuOpen,setMobileMenuOpen]=useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isProfileMenuOpen, setIsProfileMenuOpen] = useState(false);
   const profileMenuRef = useRef<HTMLDivElement>(null);
@@ -122,55 +119,11 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
   const isDark = mounted && theme === "dark";
 
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
-  const currentUnitSegment = unitDetailSegment(pathname);
-  const canUseUnitCatalog = user.permissions.includes(permissionCodes.unitCatalogView);
-  const sidebarNavigation = useMemo(() => {
-    if (!currentUnitSegment) return navigation;
-
-    return navigation.map((item) => {
-      if (item.id !== "units") return item;
-
-      return {
-        ...item,
-        subItems: [
-          {
-            id: "unit-summary",
-            label: "Summary",
-            href: `/units/${currentUnitSegment}?tab=summary`,
-            permission: permissionCodes.viewUnits,
-          },
-          ...(canUseUnitCatalog
-            ? [
-                {
-                  id: "unit-catalog",
-                  label: "Catalog & Pendataan",
-                  href: `/units/${currentUnitSegment}?tab=catalog`,
-                  permission: permissionCodes.unitCatalogView,
-                },
-              ]
-            : []),
-          {
-            id: "unit-parts-panels",
-            label: "Diagram Parts",
-            href: `/units/${currentUnitSegment}?tab=parts-panels`,
-            permission: permissionCodes.viewUnits,
-          },
-          {
-            id: "unit-master-panel",
-            label: "Tracking Panel & Part",
-            href: `/units/${currentUnitSegment}?tab=master-panel`,
-            permission: permissionCodes.viewUnits,
-          },
-          {
-            id: "unit-countdown",
-            label: "Countdown",
-            href: `/units/${currentUnitSegment}?tab=countdown`,
-            permission: permissionCodes.viewCountdown,
-          },
-        ],
-      };
-    });
-  }, [canUseUnitCatalog, currentUnitSegment, navigation]);
+  const currentUnitId = unitScopeFromUrl(pathname, searchParams);
+  const sidebarNavigation = useMemo(
+    () => scopeUnitsNavigation(navigation, currentUnitId),
+    [currentUnitId, navigation],
+  );
 
   const idlePrefetchRoutes = useMemo(() => {
     const seen = new Set<string>();
@@ -199,10 +152,14 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
   const isHrefActive = useCallback((href: string | undefined, id?: string) => {
     if (!href) return false;
     const target = new URL(href, "http://localhost");
+    if (id === "unit-countdown" && (pathname === "/countdown" || pathname.startsWith("/countdown/"))) return true;
+    if (id === "unit-data") return pathname === "/units" && !searchParams.has("tab");
+    if (id === "units" && pathname.startsWith("/units/")) return true;
     if (!matchesBasePath(pathname, href, id)) return false;
     const targetSection = target.searchParams.get("section");
     if (targetSection) {
-      const currentSection = searchParams.get("section") ?? (pathname === "/warehouse" ? "overview" : null);
+      if(pathname==="/warehouse"&&searchParams.has("engine"))return false;
+      const currentSection = searchParams.get("section") ?? (pathname === "/warehouse"||pathname === "/purchase" ? "overview" : null);
       return currentSection === targetSection;
     }
     const targetTab = target.searchParams.get("tab");
@@ -210,7 +167,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
       const currentTab = searchParams.get("tab") ?? (pathname.startsWith("/units/") ? "summary" : null);
       return currentTab === targetTab;
     }
-    if ([...target.searchParams.keys()].length === 0) return true;
+    if ([...target.searchParams.keys()].length === 0) return pathname!=="/warehouse/requests"||!searchParams.has("engine")||searchParams.get("engine")==="requests";
     for (const key of new Set(target.searchParams.keys())) {
       const targetValues = target.searchParams.getAll(key).sort().join("|");
       const currentValues = searchParams.getAll(key).sort().join("|");
@@ -221,7 +178,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
 
   const isNodeActive = useCallback((item: NavigationItem | NavigationSubItem): boolean => {
     function checkNodeActive(node: NavigationItem | NavigationSubItem): boolean {
-      if (isHrefActive(node.href, node.id)) return true;
+      if (isHrefActive(node.href, node.id) || node.activeHrefs?.some(href => isHrefActive(href, node.id))) return true;
       return (node.subItems ?? []).some((subItem) => checkNodeActive(subItem));
     }
 
@@ -313,7 +270,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
                 href={subItem.href ?? "#"}
                 prefetch={false}
                 className={[
-                  "flex w-full items-center gap-2 px-2 py-1.5 text-left transition-colors",
+                  "flex min-h-11 w-full items-center gap-2 px-2 py-1.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-primary sm:min-h-9",
                   depth === 0 ? "text-[13px]" : "text-[12px]",
                   active
                     ? "border-l-2 border-sidebar-active bg-sidebar-accent font-semibold text-sidebar-foreground dark:border-primary dark:text-primary"
@@ -339,16 +296,24 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
     const Icon = navigationIcons[item.icon];
     const active = isNodeActive(item);
     const hasSubItems = Boolean(item.subItems?.length);
-    const isExpanded = expandedGroups.has(item.id);
+    const isExpanded = item.id === "units"
+      ? pathname === "/units" || pathname.startsWith("/units/") || pathname === "/countdown" || pathname.startsWith("/countdown/")
+      : expandedGroups.has(item.id);
 
     if (hasSubItems) {
       return (
         <div key={item.id} className="flex flex-col">
           <button
             type="button"
-            onClick={() => toggleExpanded(item.id)}
+            aria-expanded={isExpanded}
+            onClick={() => {
+              if (item.id === "units") {
+                router.push(item.href ?? "/units");
+                setMobileMenuOpen(false);
+              } else toggleExpanded(item.id);
+            }}
             className={[
-              "flex w-full items-center gap-2.5 rounded-sm px-2.5 py-2 text-[13px] transition-colors",
+              "flex min-h-11 w-full items-center gap-2.5 rounded-sm px-2.5 py-2 text-[13px] transition-colors focus-visible:outline-2 focus-visible:outline-primary lg:min-h-9",
               active
                 ? "border-l-2 border-sidebar-active bg-sidebar-accent font-semibold text-sidebar-foreground dark:border-primary dark:text-foreground"
                 : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-foreground dark:text-muted-foreground dark:hover:bg-accent dark:hover:text-foreground"
@@ -359,7 +324,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
             <ChevronDown className={["w-3 h-3 shrink-0 transition-transform duration-250 ease-in-out", isExpanded ? "rotate-180" : ""].join(" ")} />
           </button>
 
-          <div className={[
+          <div inert={!isExpanded} aria-hidden={!isExpanded} className={[
             "overflow-hidden transition-[max-height] duration-250 ease-in-out ml-3 pl-2 border-l border-border dark:border-white/[0.06] mt-1",
             isExpanded ? "max-h-[500px]" : "max-h-0"
           ].join(" ")}>
@@ -375,7 +340,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
         href={item.href ?? "#"}
         prefetch={false}
         className={[
-          "flex w-full items-center gap-2.5 rounded-sm px-2.5 py-2 text-[13px] transition-colors",
+          "flex min-h-11 w-full items-center gap-2.5 rounded-sm px-2.5 py-2 text-[13px] transition-colors focus-visible:outline-2 focus-visible:outline-primary lg:min-h-9",
           active
             ? "border-l-2 border-sidebar-active bg-sidebar-primary font-semibold text-sidebar-primary-foreground"
             : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-foreground dark:text-muted-foreground dark:hover:bg-accent dark:hover:text-foreground"
@@ -404,15 +369,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
     }
   }
 
-  return (
-    <div className="flex h-screen overflow-hidden bg-background text-foreground print:block print:h-auto print:bg-white print:text-primary-foreground print:overflow-visible">
-
-      {/* ── Sidebar ── */}
-      <aside className={[
-        "flex shrink-0 flex-col overflow-hidden border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-all duration-200 dark:border-border dark:bg-sidebar print:hidden",
-        isSidebarOpen ? "w-[248px]" : "w-0",
-      ].join(" ")}>
-
+  const sidebarContent=<>
         {/* Brand Header */}
         <div className="flex h-16 shrink-0 items-center gap-2.5 border-b border-sidebar-border px-3 dark:border-border">
           <div className="h-8 w-8 shrink-0 overflow-hidden rounded-sm border border-sidebar-border dark:border-border">
@@ -448,19 +405,34 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
             </div>
           ))}
         </nav>
+  </>;
+  return (
+    <div className="flex h-screen overflow-hidden bg-background text-foreground print:block print:h-auto print:bg-white print:text-primary-foreground print:overflow-visible">
+
+      {/* ── Sidebar ── */}
+      <aside inert={!isSidebarOpen} className={[
+        "hidden shrink-0 flex-col overflow-hidden border-r border-sidebar-border lg:flex bg-sidebar text-sidebar-foreground transition-all duration-200 dark:border-border dark:bg-sidebar print:hidden",
+        isSidebarOpen ? "w-[248px]" : "w-0",
+      ].join(" ")}>
+
+        {sidebarContent}
       </aside>
 
+      {mobileMenuOpen?<WorkspaceDialog title="Menu" onClose={()=>setMobileMenuOpen(false)}><div onClick={event=>{if((event.target as HTMLElement).closest("a"))setMobileMenuOpen(false);}}>{sidebarContent}</div></WorkspaceDialog>:null}
       {/* ── Main ── */}
       <main className="flex-1 min-w-0 flex flex-col h-screen overflow-hidden print:block print:h-auto print:overflow-visible">
 
         {/* Topbar — 56px ERP style */}
-        <header className="z-50 flex h-16 shrink-0 items-center gap-4 border-b border-border bg-card px-4 print:hidden">
+        <header className="z-50 flex h-16 shrink-0 items-center gap-2 border-b border-border bg-card px-3 sm:gap-4 sm:px-4 print:hidden">
 
+          <button type="button" aria-label="Buka menu" aria-expanded={mobileMenuOpen} onClick={()=>setMobileMenuOpen(true)} className="inline-flex min-h-11 shrink-0 items-center gap-2 border border-border px-3 text-sm focus-visible:outline-2 focus-visible:outline-primary lg:hidden"><Menu aria-hidden="true" className="h-4 w-4"/>Menu</button>
           {/* Hamburger */}
           <button
             type="button"
+            aria-label={isSidebarOpen?"Tutup sidebar":"Buka sidebar"}
+            aria-expanded={isSidebarOpen}
             onClick={() => setIsSidebarOpen((v) => !v)}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-sm border border-transparent text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            className="hidden h-11 w-11 shrink-0 items-center justify-center lg:flex rounded-sm border border-transparent text-muted-foreground transition-colors hover:border-border hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
           >
             <Menu className="w-4 h-4" />
           </button>
@@ -468,7 +440,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
           {/* Title & Breadcrumb */}
           <div className="flex-1 flex flex-col justify-center min-w-0">
             {activeParentLabel ? (
-              <div className="flex items-center gap-1.5 text-[13px] font-medium tracking-wide text-muted-foreground">
+              <div className="hidden items-center gap-1.5 text-[13px] font-medium tracking-wide text-muted-foreground sm:flex">
                 <span>{activeParentLabel}</span>
                 {activeChildLabel ? (
                   <>
@@ -478,7 +450,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
                 ) : null}
               </div>
             ) : null}
-            <h1 className="truncate text-[20px] font-bold leading-tight text-foreground">
+            <h1 className="truncate text-sm font-semibold leading-tight text-foreground sm:text-[20px] sm:font-bold">
               {activeChildLabel || activeParentLabel || "Dashboard"}
             </h1>
           </div>
@@ -489,8 +461,10 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
           <div className="flex items-center relative" ref={profileMenuRef}>
             <button
               type="button"
+              aria-label={`Akun ${user.fullName}`}
+              aria-expanded={isProfileMenuOpen}
               onClick={() => setIsProfileMenuOpen((v) => !v)}
-              className="flex items-center gap-3 rounded-lg px-3 py-1.5 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
+              className="flex min-h-11 items-center gap-2 rounded-lg px-1 py-1.5 sm:gap-3 sm:px-3 transition-colors hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
             >
               <div className="text-right hidden sm:block">
                 <p className="truncate text-[14px] font-semibold leading-none text-foreground">
@@ -524,7 +498,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
                 <div className="px-2 py-1 space-y-0.5">
                   <button
                     onClick={() => setTheme(isDark ? "light" : "dark")}
-                    className="flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-left text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex min-h-11 w-full items-center gap-3 rounded-md px-3 py-2.5 text-left text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     {isDark ? (
                       <Sun className="h-4 w-4 text-muted-foreground" />
@@ -537,7 +511,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
                   <Link
                     href="/profile"
                     onClick={() => setIsProfileMenuOpen(false)}
-                    className="flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex min-h-11 w-full items-center gap-3 rounded-md px-3 py-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <User className="w-4 h-4" />
                     Profile Settings
@@ -546,7 +520,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
                   <Link
                     href="/profile#password"
                     onClick={() => setIsProfileMenuOpen(false)}
-                    className="flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex min-h-11 w-full items-center gap-3 rounded-md px-3 py-2.5 text-[13px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <Lock className="w-4 h-4" />
                     Change Password
@@ -572,7 +546,7 @@ export function AppShell({ user, navigation, children }: AppShellProps) {
                       setIsLoggingOut(false);
                       setLogoutError("Logout gagal. Coba lagi.");
                     }}
-                    className="flex w-full items-center gap-3 rounded-md px-3 py-2.5 text-[13px] text-destructive transition-colors hover:bg-destructive/10 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring"
+                    className="flex min-h-11 w-full items-center gap-3 rounded-md px-3 py-2.5 text-[13px] text-destructive transition-colors hover:bg-destructive/10 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40 focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <LogOut className="w-4 h-4" />
                     {isLoggingOut ? "Signing Out..." : "Sign Out"}

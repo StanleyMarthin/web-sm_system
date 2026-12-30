@@ -29,6 +29,15 @@ const sampleEnv: ApiEnv = {
 };
 
 describe("MySqlAuditRepository", () => {
+  test("TC-37: audit removes nested credentials and pasted bearer tokens while preserving business quantities", async () => {
+    let values:unknown[]=[];
+    const repository=new MySqlAuditRepository(()=>({execute:async(_sql:string,params:unknown[])=>{values=params;return[[],[]];}}) as never,sampleEnv);
+    await repository.insert({actorId:"synthetic",actorName:"Synthetic",action:"inventory.post",module:"inventory",newValue:{qty:"0.100001",nested:{accessToken:"private-access",password:"private-password"},notes:"Bearer private-pasted-token"}});
+    const persisted=String(values[8]);
+    expect(persisted.includes("private-")).toBe(false);
+    expect(JSON.parse(persisted).qty).toBe("0.100001");
+    expect(JSON.parse(persisted).nested.accessToken).toBe("[redacted]");
+  });
   test("writes audit entries into the configured audit database", async () => {
     let executedSql = "";
     let executedParams: unknown[] = [];

@@ -20,6 +20,8 @@ build/
 coverage/
 **/coverage/
 .cache/
+__pycache__/
+*.py[cod]
 tmp/
 *.tsbuildinfo
 next-env.d.ts
@@ -130,6 +132,7 @@ patch-vehicles-log.sh
 
 # Historical import tooling and its private data stay local.
 /tools/migrations/
+/tools/acceptance/evidence/
 /apps/api/src/services/migrations/
 
 # Empty schema for the isolated local bootstrap is application setup source.

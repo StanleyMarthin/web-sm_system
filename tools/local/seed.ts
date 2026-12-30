@@ -11,7 +11,7 @@ export async function seedLocalAdmin(pool: Pool): Promise<boolean> {
     const [accounts] = await connection.query<RowDataPacket[]>("SELECT employee_id FROM sms_db.sm_employee");
     if (accounts.length) {
       const [alias] = await connection.query<RowDataPacket[]>("SELECT employee_id FROM sms_local_setup.login_names WHERE login_name='admin'");
-      if (!alias.length) throw new Error("Existing accounts found; bootstrap will not replace them.");
+      if (alias[0]?.employee_id !== SYSTEM_SUPERADMIN_EMPLOYEE_ID) throw new Error("Existing accounts found; bootstrap will not replace them.");
       await connection.rollback();
       return false;
     }

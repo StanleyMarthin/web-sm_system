@@ -101,4 +101,41 @@ describe("gallery repository boundaries", () => {
     const { repo } = repository({ status: "archived" });
     await expect(repo.getActualContext({ ...actor, actualId: "ACT-1" })).rejects.toThrow();
   });
+
+  test("scopes plan metadata lookup and picks latest primary actual per plan", async () => {
+    const statements: { sql: string; params: unknown[] }[] = [];
+    const repo = new MySqlGalleryRepository(() => ({
+      query: async (sql: string, params: unknown[]) => {
+        statements.push({ sql, params });
+        if (sql.includes("FROM `gallery_test`.`sm_jobdesc_plan` p")) {
+          return [[{
+            planId: "PLAN-1", countdownId: "CORE-1", workDate: "2026-12-07", carId: "CAR-1",
+            unitName: "MB 500", customerName: "Client", divisionId: 4, divisionName: "MECHANIC",
+            panelId: 9, panelName: "Fender", partName: "Left", jobTypeId: "JT-1", jobName: "Bongkar",
+            jobDescription: "Desc", employeeId: "EMP-1", employeeName: "Budi", countdownStatus: "PROSES",
+          }]];
+        }
+        return [[
+          { planId: "PLAN-1", actualId: "ACT-LATEST" },
+          { planId: "PLAN-1", actualId: "ACT-OLDER" },
+        ]];
+      },
+      execute: async () => [{ affectedRows: 0 }],
+    }) as never);
+
+    const scoped = await repo.listPlanContextsByPlanIds({
+      employeeId: "EMP-2",
+      scope: { canViewAllUnits: false, canViewAssignedUnits: true, divisionIds: [4], managedDivisionIds: [], unitIds: ["CAR-1"] },
+      planIds: ["PLAN-1", "PLAN-1"],
+    });
+    expect(scoped).toHaveLength(1);
+    expect(scoped[0]).toMatchObject({ planId: "PLAN-1", partName: "Left", jobName: "Bongkar", customerName: "Client" });
+    expect(statements[0]!.sql).toContain("car_project_assignment");
+    expect(statements[0]!.sql).toContain("cd.division_id IN");
+    expect(statements[0]!.sql).toContain("cd.car_id IN");
+
+    const primaries = await repo.findActualIdsByPlanIds(["PLAN-1"]);
+    expect(primaries).toEqual([{ planId: "PLAN-1", actualId: "ACT-LATEST" }]);
+    expect(statements[1]!.sql).toContain("ORDER BY a.created_at DESC, a.id DESC");
+  });
 });

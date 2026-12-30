@@ -91,9 +91,10 @@ export function isCredentialFailure(error: unknown): boolean {
     typeof error === "object" &&
     error !== null &&
     "status" in error &&
-    typeof error.status === "number"
+    error.status === 401 &&
+    "errorCode" in error
   ) {
-    return error.status === 401;
+    return error.errorCode === "INVALID_CREDENTIALS";
   }
 
   return false;

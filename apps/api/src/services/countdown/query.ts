@@ -23,6 +23,7 @@ const COUNTDOWN_GRID_SORT_FIELDS = [
 ] as const;
 
 const COUNTDOWN_GRID_FILTER_FIELDS = [
+  "extensionRequestStatus",
   "unitName",
   "componentName",
   "panelName",

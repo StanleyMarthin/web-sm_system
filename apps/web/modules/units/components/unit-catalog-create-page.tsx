@@ -43,6 +43,7 @@ import {
 import { getApiBaseUrl, getProxiedImageUrl } from "@/shared/api/config/config";
 import { ActionButton, CompactInput, PageHeader, SectionCard } from "@/shared/ui/compact";
 import { useSweetAlert } from "@/shared/ui/sweet-alert";
+import styles from "./catalog-workspace.module.css";
 
 interface UnitCatalogCreatePageProps {
   unitId: string;
@@ -192,28 +193,46 @@ function UnitCatalogCreateGrid({
 
   const columnDefs = useMemo<ColDef<CatalogDraftRow>[]>(() => ([
     {
+      colId: "rowNumber",
+      headerName: "#",
+      valueGetter: (params) => (params.node?.rowIndex ?? 0) + 1,
+      width: 76,
+      minWidth: 76,
+      maxWidth: 76,
+      checkboxSelection: true,
+      headerCheckboxSelection: true,
+      editable: false,
+      sortable: false,
+      resizable: false,
+    },
+    {
       field: "code",
-      headerName: createCatalogGridHeaders.code,
-      minWidth: 120,
+      headerName: "Kode",
+      minWidth: 90,
+      width: 100,
       editable: (params) => !params.data?.promotedPanelId,
     },
     {
       field: "partNumber",
-      headerName: createCatalogGridHeaders.partNumber,
-      minWidth: 160,
+      headerName: "Nomor part",
+      minWidth: 120,
+      width: 140,
       editable: (params) => !params.data?.promotedPanelId,
     },
     {
       field: "itemName",
-      headerName: createCatalogGridHeaders.itemName,
-      minWidth: 240,
+      headerName: "Nama part",
+      minWidth: 180,
       flex: 1,
       editable: (params) => !params.data?.promotedPanelId,
     },
     {
       field: "qtyNormal",
-      headerName: createCatalogGridHeaders.qtyNormal,
-      minWidth: 120,
+      headerName: "Jumlah referensi",
+      minWidth: 110,
+      width: 110,
+      wrapHeaderText: true,
+      autoHeaderHeight: true,
       editable: (params) => !params.data?.promotedPanelId,
       cellClass: (params) => qtyCellClass(params.value),
     },
@@ -239,25 +258,26 @@ function UnitCatalogCreateGrid({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
-        <div className="min-w-[14rem] flex-1">
+      <div className="flex flex-wrap items-center gap-2 px-3 py-3">
+        <div className="min-w-0 flex-1 basis-48">
           <CompactInput
             value={searchValue}
             onChange={(event) => onSearchChange(event.target.value)}
-            placeholder="Cari code, number part, atau name parts"
+            aria-label="Cari item catalog"
+            placeholder="Cari kode, nomor part, atau nama"
           />
         </div>
-        <ActionButton onClick={onAddRow}>+ Baris</ActionButton>
+        <ActionButton onClick={() => { for (let index = 0; index < 10; index++) onAddRow(); }}>+ 10 baris</ActionButton>
         <ActionButton disabled={selectedRowIds.length === 0} onClick={onDeleteSelected}>
           <Trash2 className="h-3.5 w-3.5" />
-          Hapus
+          Hapus baris
         </ActionButton>
       </div>
-      <div className="border-b border-border px-4 py-2 text-[12px] text-muted-foreground">
-        Urutan paste Excel: CODE, NumberPart, NAME PARTS, QTY NORMAL.
+      <div className="border-b border-border px-3 pb-3 text-sm text-muted-foreground">
+        Ketik langsung atau tempel dari Excel. Tab pindah kolom, Enter pindah baris.
       </div>
       <div
-        className="ag-theme-alpine sms-ag-grid h-full min-h-[30rem] w-full"
+        className="ag-theme-alpine sms-ag-grid min-h-0 w-full flex-1"
         onKeyDownCapture={(event) => {
           const activeElement = document.activeElement;
           if (activeElement instanceof HTMLInputElement || activeElement instanceof HTMLTextAreaElement) return;
@@ -285,6 +305,8 @@ function UnitCatalogCreateGrid({
           columnDefs={columnDefs}
           rowSelection="multiple"
           animateRows={false}
+          rowHeight={44}
+          headerHeight={48}
           suppressMovableColumns
           suppressClipboardPaste
           quickFilterText={searchValue}
@@ -523,33 +545,35 @@ export function UnitCatalogCreatePage({ unitId, unitName }: UnitCatalogCreatePag
   const activeMarkerRow = markerRow ?? firstActiveRow(draft.rows);
 
   return (
-    <div className="space-y-4">
+    <div className={`${styles.page} space-y-5`}>
       {sweetAlert.alertElement}
+      <div className={styles.pageHeader}>
       <PageHeader
-        eyebrow={`Unit / Catalog · ${unitName}`}
         title="Tambah Catalog Baru"
         actions={(
           <>
-            <Link href={`/units/${encodeURIComponent(unitId)}?tab=catalog`}>
-              <ActionButton>
+            <Link className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-border px-4 text-sm focus-visible:outline-2 focus-visible:outline-primary" href={`/units/${encodeURIComponent(unitId)}?tab=catalog`}>
                 <ArrowLeft className="h-3.5 w-3.5" />
                 Kembali
-              </ActionButton>
             </Link>
-            <ActionButton variant="primary" disabled={saving || loading} onClick={() => { void saveCatalog(); }}>
+            <ActionButton variant="primary" className={styles.primaryAction} disabled={saving || loading} onClick={() => { void saveCatalog(); }}>
               <Save className="h-3.5 w-3.5" />
               {saving ? "Menyimpan" : "Simpan Catalog"}
             </ActionButton>
           </>
         )}
       />
+      <p className="mt-2 text-sm text-muted-foreground">{unitName}</p>
+      </div>
 
-      <SectionCard label="Panel Tujuan">
+      <SectionCard label="1 · Panel tujuan" className={styles.section}>
         <div className="grid gap-3 md:grid-cols-[minmax(12rem,0.7fr)_minmax(18rem,1fr)]">
-          <label className="text-[11px] text-muted-foreground">
+          <label className="text-sm text-foreground">
             Komponen
             <select
+              aria-label="Komponen"
               value={componentCode}
+              disabled={loading || saving}
               onChange={(event) => {
                 setComponentCode(event.target.value);
                 setPanelName("");
@@ -563,14 +587,15 @@ export function UnitCatalogCreatePage({ unitId, unitName }: UnitCatalogCreatePag
               ))}
             </select>
           </label>
-          <label className="text-[11px] text-muted-foreground">
+          <label className="text-sm text-foreground">
             Nama Panel
             <input
               list="unit-catalog-panel-options"
               value={panelName}
+              disabled={loading || saving}
               onChange={(event) => setPanelName(event.target.value)}
               className="mt-1 h-9 w-full border border-border bg-card px-3 text-[13px] text-foreground outline-none focus:border-primary/55"
-              placeholder="Ketik panel baru atau pilih panel existing"
+              placeholder="Ketik panel baru atau pilih yang sudah ada"
             />
             <datalist id="unit-catalog-panel-options">
               {panelChoices.map((name) => <option key={name} value={name} />)}
@@ -579,9 +604,9 @@ export function UnitCatalogCreatePage({ unitId, unitName }: UnitCatalogCreatePag
         </div>
       </SectionCard>
 
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.35fr)_minmax(22rem,0.75fr)]">
-        <SectionCard label="Daftar Item" count={activeRows.length} className="min-h-[38rem]">
-          <div className="h-[34rem] border border-border">
+      <div className={styles.formColumns}>
+        <SectionCard label="2 · Daftar item" count={activeRows.length} className={styles.section}>
+          <div className={`${styles.grid} h-[clamp(22rem,58dvh,38rem)]`}>
             <UnitCatalogCreateGrid
               rows={draft.rows}
               searchValue={gridSearch}
@@ -595,10 +620,10 @@ export function UnitCatalogCreatePage({ unitId, unitName }: UnitCatalogCreatePag
           </div>
         </SectionCard>
 
-        <SectionCard label="Gambar Referensi" count={draft.panelImages.length} className="min-h-[38rem]">
+        <SectionCard label="3 · Gambar referensi" count={draft.panelImages.length} className={styles.section}>
           <div className="space-y-3">
-            <div
-              className={`relative flex min-h-[22rem] items-center justify-center overflow-hidden border border-border bg-muted/30 ${markerRowId ? "cursor-crosshair" : ""}`}
+            {currentMedia ? <div
+              className={`relative flex min-h-48 items-center justify-center overflow-hidden rounded-lg border border-border bg-muted/30 ${markerRowId ? "cursor-crosshair" : ""}`}
               onClick={(event) => {
                 if (!markerRowId || !currentMedia) return;
                 const position = getCatalogImageHoverPosition(
@@ -641,7 +666,7 @@ export function UnitCatalogCreatePage({ unitId, unitName }: UnitCatalogCreatePag
                   Belum ada gambar. drop file, pilih file, atau tempel URL.
                 </div>
               )}
-            </div>
+            </div> : null}
 
             {currentMedia ? (
               <div className="space-y-2">
@@ -683,7 +708,7 @@ export function UnitCatalogCreatePage({ unitId, unitName }: UnitCatalogCreatePag
               tabIndex={0}
               onClick={() => fileInputRef.current?.click()}
               onKeyDown={(event) => {
-                if (event.key === "Enter" || event.key === " ") fileInputRef.current?.click();
+                if (event.key === "Enter" || event.key === " ") { event.preventDefault(); fileInputRef.current?.click(); }
               }}
               onDragOver={(event) => {
                 event.preventDefault();
@@ -695,13 +720,14 @@ export function UnitCatalogCreatePage({ unitId, unitName }: UnitCatalogCreatePag
                 setIsDraggingImage(false);
                 stageImages(Array.from(event.dataTransfer.files));
               }}
-              className={`flex min-h-28 cursor-pointer flex-col items-center justify-center gap-1 border border-dashed px-4 py-4 text-center transition ${
+              className={`flex cursor-pointer flex-col items-center justify-center gap-3 rounded-lg border border-dashed px-4 py-6 text-center transition ${currentMedia ? "min-h-32" : "min-h-64"} ${
                 isDraggingImage ? "border-primary bg-primary/5" : "border-border bg-muted/20"
               }`}
             >
               <ImagePlus className="h-5 w-5 text-muted-foreground" />
-              <p className="text-sm font-medium text-foreground">Drop atau paste gambar</p>
-              <p className="text-xs text-muted-foreground">JPG, PNG, WEBP maksimal {formatBytes(catalogImageMaxBytes)}</p>
+              <p className="text-sm font-semibold text-foreground">Tarik atau tempel gambar di sini</p>
+              <p className="text-sm text-muted-foreground">JPG, PNG, WEBP maksimal {formatBytes(catalogImageMaxBytes)}</p>
+              <span className="inline-flex min-h-11 items-center rounded-lg border border-border px-4 text-sm">Pilih file</span>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -715,8 +741,10 @@ export function UnitCatalogCreatePage({ unitId, unitName }: UnitCatalogCreatePag
               />
             </div>
 
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <CompactInput
+                className="min-w-0 flex-1 basis-40"
+                aria-label="URL gambar referensi"
                 value={imageUrlInput}
                 onChange={(event) => setImageUrlInput(event.target.value)}
                 placeholder="Tempel URL gambar"

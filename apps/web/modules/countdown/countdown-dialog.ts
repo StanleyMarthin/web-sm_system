@@ -1,12 +1,15 @@
+import { galleryPreviewUrl } from "@/modules/gallery/gallery-media";
+
 export type CountdownEntryMode = "manual" | "upload";
 
 export function resolveCountdownPhotoUrl(value: string): string | null {
-  if (/^\/(?!\/)/u.test(value)) return value;
+  const source = value.trim();
+  if (/[\\\u0000-\u001f]/u.test(source)) return null;
+  if (/^\/(?!\/)/u.test(source)) return source;
   try {
-    const url = new URL(value);
-    const driveFileId = url.hostname === "drive.google.com" ? url.pathname.match(/^\/file\/d\/([^/]+)/u)?.[1] : null;
-    if (driveFileId) return `https://drive.google.com/thumbnail?id=${encodeURIComponent(driveFileId)}&sz=w2000`;
-    return url.protocol === "http:" || url.protocol === "https:" ? value : null;
+    const url = new URL(source);
+    if (url.username || url.password || !["http:", "https:"].includes(url.protocol)) return null;
+    return galleryPreviewUrl(source);
   } catch {
     return null;
   }
@@ -41,11 +44,12 @@ export function resolveCountdownEntryMode(
   return editorMode === "edit" ? "manual" : selectedMode;
 }
 
-export function buildCountdownExportParams(unitId: string, divisionId: string, status: string) {
+export function buildCountdownExportParams(unitId: string, divisionId: string, status: string, taskCategory = "") {
   if (!unitId) return null;
   return {
     unitId,
     ...(divisionId ? { divisionId } : {}),
     ...(status ? { status } : {}),
+    ...(taskCategory ? { taskCategory } : {}),
   };
 }

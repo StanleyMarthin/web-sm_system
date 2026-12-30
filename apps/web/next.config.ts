@@ -42,6 +42,7 @@ const nextConfig: NextConfig = {
   output: "standalone",
   experimental: {
     useTypeScriptCli: false,
+    serverComponentsHmrCache: false,
   },
   turbopack: {
     root: path.resolve(configDirectory, "../.."),

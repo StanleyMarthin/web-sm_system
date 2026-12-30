@@ -3,7 +3,7 @@
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { useTransition, useState } from "react";
+import { useTransition, useState, useEffect } from "react";
 import { Eye, EyeOff, Loader2, Lock, X } from "lucide-react";
 import { getApiBaseUrl } from "@/shared/api/config/config";
 
@@ -19,17 +19,23 @@ const passwordSchema = z.object({
 type PasswordFormValues = z.infer<typeof passwordSchema>;
 
 interface ProfilePasswordFormProps {
+  apiBase?: string;
+  csrfToken?: string;
+  standalone?: boolean;
+  onCancel?: () => void;
   onSuccess: (message: string) => void;
   onError: (message: string) => void;
 }
 
-export function ProfilePasswordForm({ onSuccess, onError }: ProfilePasswordFormProps) {
-  const [isEditing, setIsEditing] = useState(false);
+export function ProfilePasswordForm({ onSuccess, onError, apiBase = getApiBaseUrl(), csrfToken, standalone=false, onCancel }: ProfilePasswordFormProps) {
+  const [isEditing, setIsEditing] = useState(standalone);
+  useEffect(() => {
+    if (window.location.hash === "#password") setIsEditing(true);
+  }, []);
   const [showCurrent, setShowCurrent] = useState(false);
   const [showNew, setShowNew] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [isPending, startTransition] = useTransition();
-  const apiBase = getApiBaseUrl();
 
   const {
     register,
@@ -54,7 +60,7 @@ export function ProfilePasswordForm({ onSuccess, onError }: ProfilePasswordFormP
       try {
         const res = await fetch(`${apiBase}/api/profile/password`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...(csrfToken ? { "x-profile-csrf": csrfToken } : {}) },
           credentials: "include",
           body: JSON.stringify({ 
             currentPassword: data.currentPassword, 
@@ -63,7 +69,7 @@ export function ProfilePasswordForm({ onSuccess, onError }: ProfilePasswordFormP
         });
         const result = await res.json();
         
-        if (!result.success) throw new Error(result.message || "Gagal ganti password");
+        if (!res.ok || !result.success) throw new Error(result.message || "Gagal ganti password");
         
         setIsEditing(false);
         reset();
@@ -74,56 +80,59 @@ export function ProfilePasswordForm({ onSuccess, onError }: ProfilePasswordFormP
     });
   };
 
-  if (!isEditing) {
+  if (!isEditing && !standalone) {
     return (
-      <div id="password" className="scroll-mt-24 bg-card border border-white/[0.06] rounded-xl p-6">
+      <div id="password" className="scroll-mt-24 bg-card border border-border rounded-xl p-6">
         <div className="flex items-center justify-between mb-5">
           <div>
             <h3 className="text-base font-medium text-foreground">Keamanan Akun</h3>
-            <p className="text-xs text-foreground/35 mt-0.5">Ubah password akun Anda</p>
+            <p className="text-xs text-muted-foreground mt-0.5">Ubah password akun Anda</p>
           </div>
           <button
             type="button"
             onClick={() => setIsEditing(true)}
-            className="flex items-center gap-1.5 text-xs text-app-accent-ink/80 hover:text-app-accent-ink transition-colors"
+            className="flex min-h-11 items-center gap-1.5 text-sm text-app-accent-ink/80 hover:text-app-accent-ink transition-colors"
           >
             <Lock className="w-3 h-3" />
             Ganti Password
           </button>
         </div>
-        <div className="flex items-center gap-3 px-4 py-3 bg-black/30 border border-white/[0.04] rounded-lg">
+        <div className="flex items-center gap-3 px-4 py-3 bg-background border border-border rounded-lg">
           <Lock className="w-4 h-4 text-foreground/20 shrink-0" />
-          <span className="text-xs text-foreground/30">Password tersimpan aman dan terenkripsi</span>
+          <span className="text-xs text-muted-foreground">Password tersimpan sebagai hash yang aman</span>
         </div>
       </div>
     );
   }
 
   return (
-    <div id="password" className="scroll-mt-24 bg-card border border-white/[0.06] rounded-xl p-6">
+    <div id="password" className={`scroll-mt-24 bg-card border border-border rounded-xl ${standalone ? "p-4" : "p-6"}`}>
       <div className="mb-5">
-        <h3 className="text-base font-medium text-foreground">Keamanan Akun</h3>
-        <p className="text-xs text-foreground/35 mt-0.5">Ubah password akun Anda</p>
+        {!standalone && <h3 className="text-base font-medium text-foreground">Keamanan Akun</h3>}
+        <p className="text-xs text-muted-foreground mt-0.5">Password baru minimal 6 karakter.</p>
       </div>
 
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
         {/* Current Password */}
         <div>
-          <label className="block text-xs font-medium text-foreground/40 mb-1.5 uppercase tracking-wider">
+          <label htmlFor="profile-currentPassword" className="block text-xs font-medium text-muted-foreground mb-1.5 uppercase tracking-wider">
             Password Saat Ini
           </label>
           <div className="relative">
             <input
               type={showCurrent ? "text" : "password"}
+              autoComplete="current-password"
+              id="profile-currentPassword"
               {...register("currentPassword")}
-              className="w-full px-4 py-2.5 pr-10 bg-black/60 border border-white/10 rounded-lg text-foreground text-sm outline-none focus:border-primary/50 transition-colors"
+              className="w-full px-4 py-2.5 pr-10 bg-background border border-border rounded-lg text-foreground text-sm outline-none focus:border-primary/50 transition-colors"
               placeholder="••••••••"
               autoFocus
             />
             <button
               type="button"
+              aria-label={showCurrent ? "Sembunyikan password saat ini" : "Tampilkan password saat ini"}
               onClick={() => setShowCurrent((v) => !v)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-foreground/30 hover:text-foreground/60 transition-colors"
+              className="absolute right-0 top-1/2 flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center text-muted-foreground hover:text-muted-foreground transition-colors"
             >
               {showCurrent ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
@@ -133,20 +142,23 @@ export function ProfilePasswordForm({ onSuccess, onError }: ProfilePasswordFormP
 
         {/* New Password */}
         <div>
-          <label className="block text-xs font-medium text-foreground/40 mb-1.5 uppercase tracking-wider">
+          <label htmlFor="profile-newPassword" className="block text-xs font-medium text-muted-foreground mb-1.5 uppercase tracking-wider">
             Password Baru
           </label>
           <div className="relative">
             <input
               type={showNew ? "text" : "password"}
+              autoComplete="new-password"
+              id="profile-newPassword"
               {...register("newPassword")}
-              className="w-full px-4 py-2.5 pr-10 bg-black/60 border border-white/10 rounded-lg text-foreground text-sm outline-none focus:border-primary/50 transition-colors"
+              className="w-full px-4 py-2.5 pr-10 bg-background border border-border rounded-lg text-foreground text-sm outline-none focus:border-primary/50 transition-colors"
               placeholder="Min. 6 karakter"
             />
             <button
               type="button"
+              aria-label={showNew ? "Sembunyikan password baru" : "Tampilkan password baru"}
               onClick={() => setShowNew((v) => !v)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-foreground/30 hover:text-foreground/60 transition-colors"
+              className="absolute right-0 top-1/2 flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center text-muted-foreground hover:text-muted-foreground transition-colors"
             >
               {showNew ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
@@ -156,25 +168,28 @@ export function ProfilePasswordForm({ onSuccess, onError }: ProfilePasswordFormP
 
         {/* Confirm Password */}
         <div>
-          <label className="block text-xs font-medium text-foreground/40 mb-1.5 uppercase tracking-wider">
+          <label htmlFor="profile-confirmPassword" className="block text-xs font-medium text-muted-foreground mb-1.5 uppercase tracking-wider">
             Konfirmasi Password
           </label>
           <div className="relative">
             <input
               type={showConfirm ? "text" : "password"}
+              autoComplete="new-password"
+              id="profile-confirmPassword"
               {...register("confirmPassword")}
               className={[
-                "w-full px-4 py-2.5 pr-10 bg-black/60 border rounded-lg text-foreground text-sm outline-none transition-colors",
+                "w-full px-4 py-2.5 pr-10 bg-muted border rounded-lg text-foreground text-sm outline-none transition-colors",
                 errors.confirmPassword
                   ? "border-destructive/50 focus:border-destructive"
-                  : "border-white/10 focus:border-primary/50",
+                  : "border-border focus:border-primary/50",
               ].join(" ")}
               placeholder="Ulangi password baru"
             />
             <button
               type="button"
+              aria-label={showConfirm ? "Sembunyikan konfirmasi password" : "Tampilkan konfirmasi password"}
               onClick={() => setShowConfirm((v) => !v)}
-              className="absolute right-3 top-1/2 -translate-y-1/2 text-foreground/30 hover:text-foreground/60 transition-colors"
+              className="absolute right-0 top-1/2 flex min-h-11 min-w-11 -translate-y-1/2 items-center justify-center text-muted-foreground hover:text-muted-foreground transition-colors"
             >
               {showConfirm ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
             </button>
@@ -204,7 +219,7 @@ export function ProfilePasswordForm({ onSuccess, onError }: ProfilePasswordFormP
                 />
               ))}
             </div>
-            <p className="text-[10px] text-foreground/30">
+            <p className="text-[10px] text-muted-foreground">
               {newPasswordValue.length < 6
                 ? "Terlalu pendek"
                 : newPasswordValue.length < 9
@@ -220,11 +235,12 @@ export function ProfilePasswordForm({ onSuccess, onError }: ProfilePasswordFormP
           <button
             type="button"
             onClick={() => {
+              if(onCancel){onCancel();return;}
               setIsEditing(false);
               reset();
             }}
             disabled={isPending}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-foreground/40 hover:text-foreground/70 rounded-lg border border-white/[0.06] hover:border-white/10 transition-colors"
+            className="flex min-h-11 items-center gap-1.5 px-3 py-1.5 text-xs text-muted-foreground hover:text-muted-foreground rounded-lg border border-border hover:border-border transition-colors"
           >
             <X className="w-3 h-3" />
             Batal
@@ -232,10 +248,10 @@ export function ProfilePasswordForm({ onSuccess, onError }: ProfilePasswordFormP
           <button
             type="submit"
             disabled={isPending || !isValid}
-            className="flex items-center gap-1.5 px-4 py-1.5 text-xs bg-primary text-primary-foreground font-medium rounded-lg hover:bg-primary transition-colors disabled:opacity-60"
+            className="flex min-h-11 items-center gap-1.5 px-4 py-1.5 text-sm bg-primary text-primary-foreground font-medium rounded-lg hover:bg-primary transition-colors disabled:opacity-60"
           >
             {isPending ? <Loader2 className="w-3 h-3 animate-spin" /> : <Lock className="w-3 h-3" />}
-            Update Password
+            Simpan password
           </button>
         </div>
       </form>

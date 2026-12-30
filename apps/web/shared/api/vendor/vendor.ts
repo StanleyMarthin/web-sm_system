@@ -9,6 +9,7 @@ import {
   vendorDetailEnvelopeSchema,
   vendorGridEnvelopeSchema,
   vendorMutationEnvelopeSchema,
+  vendorContextReferencesSchema,
 } from "@smsystem/contracts/vendor";
 import { getApiBaseUrl } from "@/shared/api/config/config";
 
@@ -131,6 +132,18 @@ export async function fetchVendorDetail(cookieHeader: string, wovId: string) {
   }
 }
 
+export async function fetchVendorContextReferences(carId: string) {
+  try {
+    const params = new URLSearchParams({ carId });
+    const response = await fetch(`${getApiBaseUrl()}/sm/wov/references?${params}`, { credentials: "include", cache: "no-store" });
+    if (!response.ok) return { payload: null, status: response.status };
+    const body = await response.json();
+    return { payload: vendorContextReferencesSchema.parse(body.data), status: response.status };
+  } catch {
+    return { payload: null, status: 503 };
+  }
+}
+
 export async function createVendor(input: CreateVendorRequest) {
   const response = await fetch(`${getApiBaseUrl()}/api/vendor`, {
     method: "POST",
@@ -193,6 +206,7 @@ async function mutateVendor(path: string, body: Record<string, unknown>) {
     return {
       ...(await parseFailure(response)),
       success: false as const,
+      status:response.status,
     };
   }
 

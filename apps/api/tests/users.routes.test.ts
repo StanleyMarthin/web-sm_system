@@ -272,7 +272,7 @@ describe("users routes", () => {
 
     const updateBody = await updateResponse.json();
     expect(updateResponse.status).toBe(200);
-    expect(updateBody.data.user.fullName).toBe("Updated User");
+    expect(updateBody.data.user.fullName).toBe("UPDATED USER");
   });
 
   test("resets password, deactivates a user, and exports csv", async () => {

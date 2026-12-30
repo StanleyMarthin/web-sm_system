@@ -9,12 +9,14 @@ Side Effects: HTTP fetch/update catalog dan upload file reference.
 "use client";
 
 import type { CatalogOverview, CatalogWorkspace } from "@smsystem/contracts/unit-catalog";
-import { AlertCircle, ArrowUpDown, CheckCircle2, Eye, ImagePlus, MapPin, Maximize2, Pencil, Printer, RotateCcw, Save, Search, Settings2, Trash2, X, ZoomIn, ZoomOut } from "lucide-react";
+import { AlertCircle, ArrowUpDown, ImagePlus, MapPin, Maximize2, Pencil, Printer, RotateCcw, Save, Search, Settings2, Trash2, X, ZoomIn, ZoomOut } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CatalogPanelManager } from "@/modules/units/components/catalog-panel-manager";
 import { UnitCatalogEditor } from "@/modules/units/components/unit-catalog-editor";
+import { PartDialog } from "./part-dialog";
+import { UnitCatalogSurveys } from "./unit-catalog-surveys";
 import {
   appendEmptyCatalogDraftRow,
   catalogPositionFromPoint,
@@ -44,16 +46,18 @@ import {
 import { getApiBaseUrl, getProxiedImageUrl } from "@/shared/api/config/config";
 import { useSweetAlert } from "@/shared/ui/sweet-alert";
 import { ActionButton, CompactInput, CompactTextarea, FieldLabel, PageHeader, SectionCard } from "@/shared/ui/compact";
+import styles from "./catalog-workspace.module.css";
 
 interface UnitCatalogTabProps {
   unitId: string;
   unitName: string;
   canManageCatalog: boolean;
+  canCreateCatalog?: boolean;
 }
 
 type SurveyForm = {
   actualName: string;
-  availabilityStatus: "AVAILABLE" | "NOT_AVAILABLE" | "UNKNOWN";
+  availabilityStatus: "AVAILABLE" | "NOT_AVAILABLE" | "UNKNOWN" | "INSTALLED" | "REMOVED" | "STORED";
   conditionStatus: "GOOD" | "RESTORE" | "NOT_USABLE";
   isRestoration: boolean;
   notes: string;
@@ -76,7 +80,7 @@ function formatBytes(value: number) {
 }
 
 function surveyStatusText(row: CatalogWorkspaceDraft["rows"][number]) {
-  if (row.surveyStatus === "MASTER_PANEL_CREATED") return "Sudah jadi Master Panel";
+  if (row.surveyStatus === "MASTER_PANEL_CREATED") return "Proses restore";
   if (row.surveyStatus === "SUDAH_DIDATA" || row.isRestoration) return "Pendataan selesai";
   return "Belum didata";
 }
@@ -84,6 +88,9 @@ function surveyStatusText(row: CatalogWorkspaceDraft["rows"][number]) {
 function availabilityText(value: CatalogWorkspaceDraft["rows"][number]["availabilityStatus"]) {
   if (value === "AVAILABLE") return "Ada";
   if (value === "NOT_AVAILABLE") return "Tidak Ada";
+  if (value === "INSTALLED") return "Terpasang";
+  if (value === "REMOVED") return "Dilepas";
+  if (value === "STORED") return "Tersimpan";
   if (value === "UNKNOWN") return "Tidak Ditemukan";
   return "-";
 }
@@ -134,8 +141,9 @@ function MediaThumb({
   );
 }
 
-export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatalogTabProps) {
+export function UnitCatalogTab({ unitId, unitName, canManageCatalog, canCreateCatalog = false }: UnitCatalogTabProps) {
   const router = useRouter();
+  const [mode, setMode] = useState<"catalog" | "survey">("catalog");
   const sweetAlert = useSweetAlert();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [overview, setOverview] = useState<CatalogOverview | null>(null);
@@ -145,6 +153,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
   const [selectedPanelId, setSelectedPanelId] = useState<number | null>(null);
   const [selectedRowIds, setSelectedRowIds] = useState<string[]>([]);
   const [selectedMediaIndex, setSelectedMediaIndex] = useState(0);
+  const [referenceOpen, setReferenceOpen] = useState(false);
   const [componentFilter, setComponentFilter] = useState("");
   const [panelSearch, setPanelSearch] = useState("");
   const [gridSearch, setGridSearch] = useState("");
@@ -276,6 +285,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
     setBaseline(nextDraft);
     setDraft(nextDraft);
     setSelectedPanelId(panelId);
+    setReferenceOpen(false);
     setSelectedRowIds([]);
     setSelectedMediaIndex(0);
     setEditMode(false);
@@ -485,6 +495,11 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
     });
   }
 
+  function closeItemDetail() {
+    setDrawerRowId(null);
+    setMarkerRowId(null);
+  }
+
   function openSurvey(row: CatalogWorkspaceDraft["rows"][number]) {
     if (row.promotedPanelId) {
       openItemDrawer(row);
@@ -495,7 +510,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
       return;
     }
     if (dirty) {
-      sweetAlert.notifyError("Simpan Data dulu", "Selesaikan perubahan catalog sebelum survey item.");
+      sweetAlert.notifyError("Simpan perubahan dulu", "Selesaikan perubahan catalog sebelum survey item.");
       return;
     }
     openItemDrawer(row);
@@ -506,9 +521,10 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
       sweetAlert.notifyError("Gambar panel belum ada", "Tambahkan gambar referensi panel sebelum menandai lokasi item.");
       return;
     }
+    setReferenceOpen(true);
     if (row.promotedPanelId) {
       setMarkerRowId(row.rowId);
-      setDrawerRowId(row.rowId);
+      setDrawerRowId(null);
       if (!parseCatalogPositionMarker(row.position)) {
         sweetAlert.notifyError("Lokasi belum ditandai", "Item ini belum memiliki marker lokasi.");
       }
@@ -516,8 +532,8 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
     }
     if (!editMode) setEditMode(true);
     setMarkerRowId(row.rowId);
-    setDrawerRowId(row.rowId);
-    sweetAlert.notifySuccess("Mode tandai", "Klik posisi item pada gambar panel, lalu Simpan Data.");
+    setDrawerRowId(null);
+    sweetAlert.notifySuccess("Mode tandai", "Klik posisi item pada gambar panel, lalu Simpan perubahan.");
   }
 
   function printPanelCatalog() {
@@ -535,7 +551,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
       return;
     }
     if (dirty) {
-      sweetAlert.notifyError("Simpan Data dulu", "Selesaikan perubahan catalog sebelum survey item.");
+      sweetAlert.notifyError("Simpan perubahan dulu", "Selesaikan perubahan catalog sebelum survey item.");
       return;
     }
     setSurveySaving(true);
@@ -594,6 +610,11 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [imageZoomOpen]);
 
+  const modeTabs = <div role="group" aria-label="Mode Catalog dan Pendataan" className="flex gap-1 border-b border-border">
+    {([['catalog', 'Catalog'], ['survey', 'Pendataan']] as const).map(([value, label]) => <button key={value} type="button" aria-pressed={mode === value} disabled={editMode || managePanelMode || saving || surveySaving || markerRowId !== null} onClick={() => setMode(value)} className={`min-h-11 border-b-2 px-4 text-sm disabled:opacity-50 ${mode === value ? "border-primary font-semibold text-foreground" : "border-transparent text-muted-foreground hover:bg-muted"}`}>{label}</button>)}
+  </div>;
+  if (mode === "survey") return <div className="min-w-0 space-y-4">{modeTabs}<UnitCatalogSurveys unitId={unitId} /></div>;
+
   return (
     <>
     {selectedPanelId && workspace ? (
@@ -605,7 +626,8 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
         rows={draft.rows}
       />
     ) : null}
-    <div className="space-y-4 print:hidden">
+    <div className={`${styles.page} space-y-5 print:hidden`}>
+      {modeTabs}
       {sweetAlert.alertElement}
 
       {imageZoomOpen && currentMediaSrc ? (
@@ -664,23 +686,19 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
         </div>
       ) : null}
 
+      <div className={styles.pageHeader}>
       <PageHeader
-        eyebrow={`Unit / Catalog · ${unitName}`}
-        title={managePanelMode ? "Kelola Master Panel Catalog" : selectedPanelId && workspace ? selectedPanelTitle : "Catalog Unit"}
+        title={managePanelMode ? "Kelola Master Panel Catalog" : editMode ? "Edit Catalog" : selectedPanelId && workspace ? selectedPanelTitle : "Catalog Unit"}
         actions={selectedPanelId ? (
           editMode ? (
             <>
-              <ActionButton onClick={printPanelCatalog}>
-                <Printer className="h-3.5 w-3.5" />
-                Cetak/PDF
-              </ActionButton>
-              <ActionButton onClick={handleCancelEdit}>
+              <ActionButton disabled={saving} onClick={handleCancelEdit}>
                 <X className="h-3.5 w-3.5" />
                 Batal
               </ActionButton>
-              <ActionButton variant="primary" onClick={() => { void handleSave(); }} disabled={saving}>
+              <ActionButton variant="primary" className={styles.primaryAction} onClick={() => { void handleSave(); }} disabled={saving}>
                 <Save className="h-3.5 w-3.5" />
-                {saving ? "Menyimpan" : "Simpan Data"}
+                {saving ? "Menyimpan" : "Simpan perubahan"}
               </ActionButton>
             </>
           ) : (
@@ -691,28 +709,38 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
               </ActionButton>
               <ActionButton onClick={closePanel}>Kembali</ActionButton>
               {canManageCatalog ? (
-                <ActionButton variant="primary" onClick={() => setEditMode(true)}>
+                <ActionButton variant="primary" className={styles.primaryAction} onClick={() => setEditMode(true)}>
                   <Pencil className="h-3.5 w-3.5" />
                   Edit Catalog
                 </ActionButton>
               ) : null}
             </>
           )
-        ) : managePanelMode || !canManageCatalog ? undefined : (
+        ) : managePanelMode || !(canCreateCatalog || canManageCatalog) ? undefined : (
           <>
-            <Link href={`/units/${encodeURIComponent(unitId)}/catalog/new`}>
-              <ActionButton variant="primary">
+            {canCreateCatalog ? <Link className={`inline-flex min-h-11 items-center gap-2 rounded-lg border px-4 text-sm ${styles.primaryAction}`} href={`/units/${encodeURIComponent(unitId)}/catalog/new`}>
                 <ImagePlus className="h-3.5 w-3.5" />
                 Tambah Catalog
-              </ActionButton>
-            </Link>
-            <ActionButton onClick={() => setManagePanelMode(true)}>
+            </Link> : null}
+            {canManageCatalog ? <ActionButton onClick={() => setManagePanelMode(true)}>
               <Settings2 className="h-3.5 w-3.5" />
               Kelola Panel
-            </ActionButton>
+            </ActionButton> : null}
           </>
         )}
       />
+      <p className="mt-2 text-sm text-muted-foreground">{unitName}</p>
+      </div>
+
+      {editMode && workspace ? <SectionCard label="1 · Panel tujuan" className={styles.section}>
+        <dl className="grid gap-3 sm:grid-cols-[minmax(12rem,0.7fr)_minmax(0,1fr)]">
+          <div><dt className="mb-1.5 text-sm text-muted-foreground">Komponen</dt><dd className="min-h-11 rounded-lg border border-border bg-background px-3 py-3">{workspace.panel.componentName}</dd></div>
+          <div><dt className="mb-1.5 text-sm text-muted-foreground">Nama panel</dt><dd className="min-h-11 break-words rounded-lg border border-border bg-background px-3 py-3">{selectedPanelTitle}</dd></div>
+        </dl>
+      </SectionCard> : null}
+
+      {!selectedPanelId && !managePanelMode ? <p className="text-sm text-muted-foreground">Catalog berisi referensi dari Divisi MIS. Untuk pendataan part tanpa referensi, tambahkan langsung melalui Part unit.</p> : null}
+      {selectedPanelId && workspace && !managePanelMode && !editMode && draft.panelImages.length > 0 ? <ActionButton sentenceCase aria-expanded={referenceOpen} aria-controls="catalog-reference-panel" onClick={() => { setReferenceOpen(open => !open); setMarkerRowId(null); }}>{referenceOpen ? "Tutup referensi" : "Lihat referensi"} ({draft.panelImages.length} gambar)</ActionButton> : null}
 
       {managePanelMode ? (
         <CatalogPanelManager
@@ -722,18 +750,36 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
           onSaved={() => { void loadOverview(); }}
         />
       ) : selectedPanelId && workspace ? (
-        <div className="grid gap-4 xl:grid-cols-[minmax(0,1.85fr)_minmax(23rem,0.85fr)]">
-          <SectionCard label="Gambar Referensi Panel" count={draft.panelImages.length} className="min-h-[42rem]">
+        <div className={styles.formColumns}>
+          <SectionCard
+            label={editMode ? "2 · Daftar item" : "Daftar item"}
+            count={countCatalogItems(draft.rows)}
+            className={`${styles.section} ${!referenceOpen && !editMode ? "col-span-full" : ""}`}
+          >
+            <fieldset disabled={saving} className="min-w-0 border-0 p-0">
+              <div className={styles.grid} style={{ height: editMode ? "clamp(22rem, 58dvh, 38rem)" : `clamp(12rem, ${draft.rows.length * 64 + 110}px, 65dvh)` }}>
+                <UnitCatalogEditor
+                  rows={draft.rows}
+                  editMode={editMode}
+                  searchValue={gridSearch}
+                  selectedRowIds={selectedRowIds}
+                  onSearchChange={setGridSearch}
+                  onRowsChange={(rows) => setDraft((current) => ({ ...current, rows }))}
+                  onSelectedRowIdsChange={setSelectedRowIds}
+                  onAddRow={() => setDraft((current) => ({ ...current, rows: appendEmptyCatalogDraftRow(current.rows) }))}
+                  onDeleteSelected={handleDeleteSelectedRows}
+                  onOpenDetail={openItemDrawer}
+                  onMarkPosition={startMarkPosition}
+                  onSurvey={openSurvey}
+                />
+              </div>
+            </fieldset>
+          </SectionCard>
+          {referenceOpen || editMode ? <div id="catalog-reference-panel" className="order-2 min-w-0"><SectionCard className={styles.section} label={editMode ? "3 · Gambar referensi" : "Gambar referensi"} count={draft.panelImages.length}>
             {currentMedia ? (
               <div className="space-y-3">
-                {workspace ? (
-                  <div>
-                    <p className="text-sm text-muted-foreground">{selectedComponentLabel}</p>
-                    <h3 className="text-2xl font-semibold text-foreground">{selectedPanelTitle}</h3>
-                  </div>
-                ) : null}
                 <div
-                  className={`relative min-h-[36rem] overflow-hidden border border-border bg-muted ${canWriteMarker ? "cursor-crosshair" : ""}`}
+                  className={`relative h-[clamp(14rem,35vh,24rem)] overflow-hidden border border-border bg-muted ${canWriteMarker ? "cursor-crosshair" : ""}`}
                   onMouseMove={(event) => {
                     if (markerRowId) return;
                     const position = getCatalogImageHoverPosition(
@@ -760,7 +806,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                           : row
                       )),
                     }));
-                    sweetAlert.notifySuccess("Lokasi item ditandai", "Klik Simpan Data untuk menyimpan lokasi.");
+                    sweetAlert.notifySuccess("Lokasi item ditandai", "Klik Simpan perubahan untuk menyimpan lokasi.");
                   }}
                 >
                   {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -768,7 +814,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                     src={currentMediaSrc}
                     alt={selectedPanelTitle}
                     draggable={false}
-                    className="h-full min-h-[36rem] w-full object-contain transition-transform duration-150"
+                    className="h-full w-full object-contain transition-transform duration-150"
                     style={{
                       transform: imageHoverPosition && !markerRowId ? "scale(1.35)" : "scale(1)",
                       transformOrigin: imageHoverPosition
@@ -784,7 +830,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                         setImageZoom(1);
                         setImageZoomOpen(true);
                       }}
-                      className="absolute right-2 top-2 flex items-center gap-1 border border-border bg-background/90 px-2 py-1 text-xs font-medium text-foreground shadow-sm hover:border-primary"
+                      className="absolute right-2 top-2 flex min-h-11 items-center gap-1 border border-border bg-background/90 px-3 text-sm font-medium text-foreground shadow-sm hover:border-primary"
                     >
                       <Maximize2 className="h-3.5 w-3.5" />
                       Zoom
@@ -801,7 +847,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                   ) : null}
                   {markerRowId ? (
                     <div className="absolute left-3 top-3 border border-primary/35 bg-background/90 px-3 py-2 text-xs font-medium text-foreground shadow-sm">
-                      {canWriteMarker ? "📌 Tandai: " : "Lokasi item: "}{itemLabel(markerRow)}
+                      {canWriteMarker ? "Tandai: " : "Lokasi item: "}{itemLabel(markerRow)}
                     </div>
                   ) : null}
                 </div>
@@ -818,9 +864,9 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                 />
               </div>
             ) : (
-              <div className="flex h-40 items-center justify-center border border-dashed border-border text-sm text-muted-foreground">
+              !editMode ? <div className="flex min-h-40 items-center justify-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">
                 Belum ada gambar referensi.
-              </div>
+              </div> : null
             )}
 
             {draft.panelImages.length > 0 ? (
@@ -844,7 +890,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                   tabIndex={0}
                   onClick={() => fileInputRef.current?.click()}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter" || event.key === " ") fileInputRef.current?.click();
+                    if (event.key === "Enter" || event.key === " ") { event.preventDefault(); fileInputRef.current?.click(); }
                   }}
                   onDragOver={(event) => {
                     event.preventDefault();
@@ -856,14 +902,14 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                     setIsDraggingImage(false);
                     stageImages(Array.from(event.dataTransfer.files));
                   }}
-                  className={`flex min-h-32 cursor-pointer flex-col items-center justify-center gap-1 border border-dashed px-4 py-5 text-center transition ${
+                  className={`flex cursor-pointer flex-col items-center justify-center gap-3 rounded-lg border border-dashed px-4 py-6 text-center transition ${currentMedia ? "min-h-32" : "min-h-64"} ${
                     isDraggingImage ? "border-primary bg-primary/5" : "border-border bg-muted/20"
                   }`}
                 >
                   <ImagePlus className="h-5 w-5 text-muted-foreground" />
-                  <p className="text-sm font-medium text-foreground">Drop gambar disini</p>
-                  <p className="text-xs text-muted-foreground">atau paste Ctrl+V</p>
-                  <p className="text-xs text-muted-foreground">atau pilih file</p>
+                  <p className="text-sm font-semibold text-foreground">Tarik atau tempel gambar di sini</p>
+                  <p className="text-sm text-muted-foreground">JPG, PNG, WEBP maksimal {formatBytes(catalogImageMaxBytes)}</p>
+                  <span className="inline-flex min-h-11 items-center rounded-lg border border-border px-4 text-sm">Pilih file</span>
                   <input
                     ref={fileInputRef}
                     type="file"
@@ -876,8 +922,10 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                     }}
                   />
                 </div>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <CompactInput
+                    className="min-w-0 flex-1 basis-40"
+                    aria-label="URL gambar referensi"
                     value={imageUrlInput}
                     onChange={(event) => setImageUrlInput(event.target.value)}
                     placeholder="Tempel URL gambar"
@@ -893,38 +941,17 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                 </div>
               </div>
             ) : null}
-          </SectionCard>
+          </SectionCard></div> : null}
 
-          <SectionCard
-            label="Daftar Item"
-            count={draft.rows.length}
-            className="min-h-[42rem]"
-          >
-            <div className="h-[34rem] border border-border">
-              <UnitCatalogEditor
-                rows={draft.rows}
-                editMode={editMode}
-                searchValue={gridSearch}
-                selectedRowIds={selectedRowIds}
-                onSearchChange={setGridSearch}
-                onRowsChange={(rows) => setDraft((current) => ({ ...current, rows }))}
-                onSelectedRowIdsChange={setSelectedRowIds}
-                onAddRow={() => setDraft((current) => ({ ...current, rows: appendEmptyCatalogDraftRow(current.rows) }))}
-                onDeleteSelected={handleDeleteSelectedRows}
-                onOpenDetail={openItemDrawer}
-                onMarkPosition={startMarkPosition}
-                onSurvey={openSurvey}
-              />
-            </div>
-          </SectionCard>
         </div>
       ) : (
-        <SectionCard label="Panel Catalog" count={overview?.panels.length ?? 0}>
+        <SectionCard label="Panel Catalog" count={overview?.panels.length ?? 0} className={styles.section}>
           <div className="flex flex-wrap gap-2">
             <select
               value={componentFilter}
               onChange={(event) => setComponentFilter(event.target.value)}
-              className="h-9 min-w-[14rem] border border-border bg-card px-3 text-sm"
+              aria-label="Komponen catalog"
+              className="min-h-11 w-full min-w-0 border border-border bg-card px-3 text-sm sm:w-auto sm:min-w-48"
             >
               <option value="">Semua komponen</option>
               {overview?.components.map((component) => (
@@ -933,7 +960,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                 </option>
               ))}
             </select>
-            <div className="min-w-[18rem] flex-1">
+            <div className="min-w-0 flex-1 basis-56">
               <CompactInput
                 value={panelSearch}
                 onChange={(event) => setPanelSearch(event.target.value)}
@@ -954,7 +981,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                   className="flex w-full items-center justify-between border border-border px-3 py-2 text-left hover:border-primary/40 hover:bg-primary/5"
                 >
                   <div className="min-w-0">
-                    <p className="truncate font-medium text-foreground">{item.itemName ?? item.partNumber ?? item.code ?? item.panelName}</p>
+                    <p className="whitespace-normal break-words font-medium text-foreground">{item.itemName ?? item.partNumber ?? item.code ?? item.panelName}</p>
                     <p className="text-xs text-muted-foreground">{item.componentName} · {item.panelName}</p>
                   </div>
                   <Search className="h-4 w-4 text-muted-foreground" />
@@ -967,12 +994,12 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
               Belum ada panel catalog.
             </div>
           ) : filteredGroups.length > 0 ? (
-            <div className="grid gap-4 xl:grid-cols-2">
+            <div className="space-y-2">
               {filteredGroups.map((group) => (
-                <div key={group.component.id} className="border border-border">
-                  <div className="border-b border-border bg-muted/40 px-3 py-2 font-mono text-[11px] uppercase tracking-[0.08em] text-muted-foreground">
-                    {group.component.componentName}
-                  </div>
+                <details key={group.component.id} open={Boolean(componentFilter || panelSearch.trim())} className="border border-border">
+                  <summary className="min-h-11 cursor-pointer bg-muted/40 px-3 py-3 text-sm font-semibold focus-visible:outline-2 focus-visible:outline-primary">
+                    {group.component.componentName} · {group.panels.length} bagian
+                  </summary>
                   <div className="divide-y divide-border">
                     {group.panels.map((panel) => (
                       <button
@@ -982,7 +1009,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                         className="flex w-full items-center justify-between px-3 py-3 text-left hover:bg-primary/5"
                       >
                         <div className="min-w-0">
-                          <p className="truncate font-medium text-foreground">{panel.panelName}</p>
+                          <p className="whitespace-normal break-words font-medium text-foreground">{panel.panelName}</p>
                           <p className="text-xs text-muted-foreground">
                             {formatItemCount(panel.itemCount)} item · {formatItemCount(panel.restorationCount)} sudah didata
                           </p>
@@ -993,7 +1020,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                       </button>
                     ))}
                   </div>
-                </div>
+                </details>
               ))}
             </div>
           ) : (
@@ -1010,91 +1037,70 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
       ) : null}
 
       {drawerRow ? (
-        <div className="fixed inset-y-0 right-0 z-40 flex w-full max-w-md flex-col border-l border-border bg-card shadow-2xl">
-          <div className="flex items-center justify-between border-b border-border px-4 py-3">
-            <div className="min-w-0">
-              <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-muted-foreground">Data Item</p>
-              <p className="truncate text-sm font-semibold text-foreground">{itemLabel(drawerRow)}</p>
+        <PartDialog title="Detail item Catalog" placement="right" pending={surveySaving} returnFocusId="catalog-item-search" onClose={closeItemDetail}
+          footer={<div className={`${styles.drawer} flex flex-wrap gap-2`}>
+            <ActionButton className="flex-1 justify-center" disabled={surveySaving} onClick={() => startMarkPosition(drawerRow)}>
+              <MapPin className="h-4 w-4" aria-hidden="true" />
+              {drawerRow.promotedPanelId ? "Lihat lokasi" : "Tandai lokasi"}
+            </ActionButton>
+            {drawerRow.promotedPanelId ? (
+              <ActionButton className={`${styles.primaryAction} flex-1 justify-center`} onClick={() => router.push(`/units/${encodeURIComponent(unitId)}/panels/panel-${drawerRow.promotedPanelId}`)}>
+                Detail part
+              </ActionButton>
+            ) : (
+              <ActionButton className={`${styles.primaryAction} flex-1 justify-center`} onClick={() => { void saveSurvey(); }} disabled={!drawerRow.persistedId || surveySaving}>
+                {surveySaving ? "Menyimpan" : "Simpan pendataan"}
+              </ActionButton>
+            )}
+          </div>}
+        >
+          <div className={`${styles.drawer} space-y-6`}>
+            <div className="space-y-3">
+              <h3 className="break-words text-xl font-semibold leading-snug">{itemLabel(drawerRow)}</h3>
+              <span className={`${styles.status} ${drawerRow.promotedPanelId ? styles.statusRestore : ""}`}>{surveyStatusText(drawerRow)}</span>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setDrawerRowId(null);
-                setMarkerRowId(null);
-              }}
-              className="border border-border p-2 text-muted-foreground hover:bg-muted hover:text-foreground"
-              aria-label="Tutup detail item"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
-            <div className="grid gap-3 text-sm">
-              {drawerRow.aliasName?.trim() ? (
-                <div>
-                  <p className="text-xs text-muted-foreground">Alias Name</p>
-                  <p className="font-medium text-foreground">{drawerRow.aliasName}</p>
-                </div>
-              ) : null}
-              <div>
-                <p className="text-xs text-muted-foreground">Original Name</p>
-                <p className="font-medium text-foreground">{drawerRow.itemName || "-"}</p>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <p className="text-xs text-muted-foreground">Part Number</p>
-                  <p className="font-medium text-foreground">{drawerRow.partNumber || "-"}</p>
-                </div>
-                <div>
-                  <p className="text-xs text-muted-foreground">Code</p>
-                  <p className="font-medium text-foreground">{drawerRow.code || "-"}</p>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <p className="text-xs text-muted-foreground">Qty</p>
-                  <p className="font-medium text-foreground">{drawerRow.qtyNormal || "-"}</p>
-                </div>
-                <div>
-                  <p className="text-xs text-muted-foreground">Status</p>
-                  <p className="font-medium text-foreground">{surveyStatusText(drawerRow)}</p>
-                </div>
-              </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <p className="text-xs text-muted-foreground">Availability</p>
-                  <p className="font-medium text-foreground">{availabilityText(drawerRow.availabilityStatus)}</p>
-                </div>
-                <div>
-                  <p className="text-xs text-muted-foreground">Condition</p>
-                  <p className="font-medium text-foreground">{conditionText(drawerRow.conditionStatus)}</p>
-                </div>
-              </div>
-            </div>
+            {drawerRow.promotedPanelId ? <p className="rounded-lg bg-background p-4 text-sm leading-relaxed">Hasil pendataan, foto, dan pekerjaan dilanjutkan dari detail part.</p> : null}
+            <section aria-label="Informasi item" className="space-y-4">
+              <h3 className="text-base font-semibold">Informasi item</h3>
+              <dl className={styles.itemInformation}>
+                {drawerRow.aliasName && drawerRow.aliasName !== drawerRow.itemName ? <div><dt>Nama referensi</dt><dd>{drawerRow.itemName || "Belum diisi"}</dd></div> : null}
+                <div><dt>Nomor part</dt><dd>{drawerRow.partNumber || "Belum diisi"}</dd></div>
+                <div><dt>Kode</dt><dd>{drawerRow.code || "Belum diisi"}</dd></div>
+                <div><dt>Jumlah</dt><dd>{drawerRow.qtyNormal || "Belum diisi"}</dd></div>
+                {drawerRow.promotedPanelId ? <>
+                  <div><dt>Ketersediaan</dt><dd>{drawerRow.availabilityStatus ? availabilityText(drawerRow.availabilityStatus) : "Belum diisi"}</dd></div>
+                  <div><dt>Kondisi</dt><dd>{drawerRow.conditionStatus ? conditionText(drawerRow.conditionStatus) : "Belum diisi"}</dd></div>
+                </> : null}
+              </dl>
+            </section>
 
             {!drawerRow.promotedPanelId ? (
-            <div className="border-t border-border pt-4">
+            <fieldset disabled={surveySaving} className="min-w-0 space-y-3 border-0 p-0">
               <FieldLabel>Pendataan</FieldLabel>
               <div className="space-y-3">
                 <CompactInput
                   value={surveyForm.actualName}
                   onChange={(event) => setSurveyForm((current) => ({ ...current, actualName: event.target.value }))}
-                  placeholder="Alias name"
+                  aria-label="Nama pendataan"
+                  placeholder="Nama sesuai hasil pendataan"
                 />
                 <div>
-                  <p className="mb-1.5 text-xs text-muted-foreground">Availability</p>
+                  <p className="mb-1.5 text-sm text-muted-foreground">Ketersediaan</p>
                   <div className="grid grid-cols-3 gap-1.5">
                     {[
                       ["AVAILABLE", "Ada"],
                       ["NOT_AVAILABLE", "Tidak Ada"],
-                      ["UNKNOWN", "Tidak Ditemukan"],
+                      ["INSTALLED", "Terpasang"],
+                      ["REMOVED", "Dilepas"],
+                      ["STORED", "Tersimpan"],
                     ].map(([value, label]) => (
                       <button
                         key={value}
                         type="button"
                         onClick={() => setSurveyForm((current) => ({ ...current, availabilityStatus: value as SurveyForm["availabilityStatus"] }))}
-                        className={`border px-2 py-2 text-xs ${surveyForm.availabilityStatus === value ? "border-primary bg-primary/10 text-app-accent-ink" : "border-border text-muted-foreground hover:bg-muted"}`}
+                        aria-pressed={surveyForm.availabilityStatus === value}
+                        disabled={surveySaving}
+                        className={`min-h-11 border px-2 py-2 text-sm focus-visible:outline-2 focus-visible:outline-primary ${surveyForm.availabilityStatus === value ? "border-primary bg-primary/10 text-app-accent-ink" : "border-border text-muted-foreground hover:bg-muted"}`}
                       >
                         {label}
                       </button>
@@ -1102,7 +1108,7 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                   </div>
                 </div>
                 <div>
-                  <p className="mb-1.5 text-xs text-muted-foreground">Condition</p>
+                  <p className="mb-1.5 text-sm text-muted-foreground">Kondisi</p>
                   <div className="grid grid-cols-3 gap-1.5">
                     {[
                       ["GOOD", "Layak"],
@@ -1113,7 +1119,9 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                         key={value}
                         type="button"
                         onClick={() => setSurveyForm((current) => ({ ...current, conditionStatus: value as SurveyForm["conditionStatus"] }))}
-                        className={`border px-2 py-2 text-xs ${surveyForm.conditionStatus === value ? "border-primary bg-primary/10 text-app-accent-ink" : "border-border text-muted-foreground hover:bg-muted"}`}
+                        aria-pressed={surveyForm.conditionStatus === value}
+                        disabled={surveySaving}
+                        className={`min-h-11 border px-2 py-2 text-sm focus-visible:outline-2 focus-visible:outline-primary ${surveyForm.conditionStatus === value ? "border-primary bg-primary/10 text-app-accent-ink" : "border-border text-muted-foreground hover:bg-muted"}`}
                       >
                         {label}
                       </button>
@@ -1129,55 +1137,27 @@ export function UnitCatalogTab({ unitId, unitName, canManageCatalog }: UnitCatal
                   Masuk Progress Restorasi
                 </label>
                 <CompactTextarea
+                  aria-label="Catatan pendataan"
                   value={surveyForm.notes}
                   onChange={(event) => setSurveyForm((current) => ({ ...current, notes: event.target.value }))}
                   placeholder="Catatan pendataan"
                   rows={3}
                 />
               </div>
-            </div>
+            </fieldset>
             ) : null}
           </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border px-4 py-3">
-            <div className="flex items-center gap-1.5">
-              <ActionButton onClick={() => startMarkPosition(drawerRow)}>
-                <span aria-hidden="true" className="text-[13px] leading-none">📌</span>
-                {drawerRow.promotedPanelId ? "Lihat Lokasi" : "Tandai"}
-              </ActionButton>
-              {drawerRow.promotedPanelId ? (
-                <ActionButton onClick={() => router.push(`/units/${encodeURIComponent(unitId)}?tab=master-panel`)}>
-                  <Eye className="h-3.5 w-3.5" />
-                  Master Panel
-                </ActionButton>
-              ) : null}
-            </div>
-            <div className="flex items-center gap-1.5">
-              <ActionButton onClick={() => {
-                setDrawerRowId(null);
-                setMarkerRowId(null);
-              }}>
-                Kembali
-              </ActionButton>
-              {!drawerRow.promotedPanelId ? (
-                <ActionButton variant="primary" onClick={() => { void saveSurvey(); }} disabled={!drawerRow.persistedId || surveySaving}>
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  {surveySaving ? "Menyimpan" : "Simpan Data"}
-                </ActionButton>
-              ) : null}
-            </div>
-          </div>
-        </div>
+        </PartDialog>
       ) : null}
 
       {selectedPanelId && workspace ? (
-        <div className="flex items-center justify-between border border-border bg-card px-4 py-3 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-1 py-2 text-sm">
           <div className="flex items-center gap-2 text-muted-foreground">
             <ArrowUpDown className="h-4 w-4" />
             {dirty ? "Ada perubahan yang belum disimpan." : "Data panel sudah sinkron dengan server."}
           </div>
           <div className="font-mono text-xs text-muted-foreground">
-            {formatItemCount(serializeSafeCount(draft.rows))} row aktif
+            {formatItemCount(countCatalogItems(draft.rows))} item · {selectedRowIds.length} dipilih
           </div>
         </div>
       ) : null}
@@ -1294,10 +1274,6 @@ function CatalogPanelPrintView({
   );
 }
 
-function serializeSafeCount(rows: CatalogWorkspaceDraft["rows"]) {
-  try {
-    return serializeCatalogDraftRows(rows).length;
-  } catch {
-    return rows.length;
-  }
+function countCatalogItems(rows: CatalogWorkspaceDraft["rows"]) {
+  return rows.filter(row => row.promotedPanelId || row.aliasName.trim() || row.itemName.trim() || row.partNumber.trim() || row.code.trim() || row.qtyNormal.trim()).length;
 }

@@ -7,11 +7,11 @@ import type {
   ManualExecutionJobPlanRuntimeRequest,
   MutateJobPlanRuntimeApprovalRequest,
 } from "@smsystem/contracts/job-plan-runtime";
-import { jobPlanCountdownOptionSchema, jobPlanEmployeeOptionSchema, jobPlanJobTypeOptionSchema, jobPlanPanelOptionSchema, type JobPlanDraftRecord, type JobPlanRecord } from "@smsystem/contracts/job-plan";
+import { jobPlanCountdownOptionSchema, jobPlanEmployeeOptionSchema, jobPlanJobTypeOptionSchema, jobPlanPanelOptionSchema, type CreateJobPlanAdditionalCountdownRequest, type JobPlanDraftRecord, type JobPlanRecord, type JobPlanMode } from "@smsystem/contracts/job-plan";
 import { breakMinutesForJobPlanDate, breakStartMinutesForJobPlanDate, buildJobPlanScheduleSegments } from "@smsystem/contracts/job-plan-schedule";
 import type { z } from "zod";
 import { humanizeCodeLabel } from "@/shared/format/humanize";
-import { parseSmsDate, parseSmsDurationMinutes, parseSmsTime } from "@/shared/datagrid/parsers";
+import { parseSmsDate, parseSmsDurationMinutes, parseSmsTime, type SmsParseResult } from "@/shared/datagrid/parsers";
 
 export type JobPlanCountdownOption = z.infer<typeof jobPlanCountdownOptionSchema>;
 export type JobPlanEmployeeOption = z.infer<typeof jobPlanEmployeeOptionSchema>;
@@ -62,6 +62,7 @@ export interface JobPlanRuntimePlannerDraft {
   carId: string;
   panelId: number | null;
   panelName?: string | null;
+  panelCustomNote?: string | null;
   jobTypeId: string;
   jobTypeName: string;
   employeeId: string;
@@ -77,6 +78,7 @@ export interface JobPlanRuntimePlannerDraft {
   isRework: boolean;
   isPriority: boolean;
   urgent?: boolean;
+  replacesPlanId?: string | null;
   sharedDraftId?: string;
   sharedLinkedPlanId?: string;
   sharedLinkedPlanVersion?: number;
@@ -105,6 +107,7 @@ export interface JobPlanRuntimeDisplayRow {
   workMode: "normal" | "overtime";
   planId: string | null;
   coreId: string;
+  taskCategory?: string | null;
   divisionId: number | null;
   carId: string;
   panelId: number | null;
@@ -114,9 +117,11 @@ export interface JobPlanRuntimeDisplayRow {
   qaNames: string[];
   unitName: string;
   panelName: string;
+  panelCustomNote?: string | null;
   jobDescription: string;
   initialFinding: string;
   instructionText: string;
+  masterJobName?: string;
   employeeId: string;
   employeeName: string;
   divisionName: string;
@@ -155,6 +160,7 @@ export interface JobPlanRuntimeDisplayRow {
   isPriority: boolean;
   isRework?: boolean;
   urgent?: boolean;
+  replacesPlanId?: string | null;
   sharedDraftId?: string;
   sharedLinkedPlanId?: string;
   sharedLinkedPlanVersion?: number;
@@ -163,6 +169,22 @@ export interface JobPlanRuntimeDisplayRow {
   editPlanId?: string;
   editVersion?: number;
   isLiveProjected?: boolean;
+}
+
+export type JobPlanRequestKind = "planned" | "additional" | "replacement" | "transfer";
+type JobPlanRequestSource = { note?: string | null; urgent?: boolean; replacesPlanId?: string | null; taskCategory?: string | null; sourceType?: string };
+
+export function jobPlanRequestKind(row: JobPlanRequestSource): JobPlanRequestKind {
+  const label = row.note?.trimStart().match(/^\[(Tambahan|Penggantian|Pergantian|Peralihan)\]/iu)?.[1]?.toLocaleUpperCase("id-ID");
+  if (row.replacesPlanId) return label === "PERALIHAN" ? "transfer" : "replacement";
+  if (label === "PERALIHAN") return "transfer";
+  if (label === "PENGGANTIAN" || label === "PERGANTIAN") return "replacement";
+  if (label === "TAMBAHAN" || row.urgent || row.taskCategory?.trim().toUpperCase() === "ADDITIONAL" || row.sourceType === "additional") return "additional";
+  return "planned";
+}
+
+export function matchesJobPlanListFilters(row: JobPlanRequestSource & { workMode: string }, workMode: JobPlanMode, kind: JobPlanRequestKind | "all") {
+  return (workMode === "all" || row.workMode === workMode) && (kind === "all" || jobPlanRequestKind(row) === kind);
 }
 
 export function canPerformJobPlanAction(row: Pick<JobPlanRuntimeDisplayRow, "availableActions">, action: string): boolean {
@@ -231,11 +253,11 @@ export function buildJobPlanDraftRecord(
   },
 ): JobPlanDraftRecord {
   const countdown = references.countdowns.find((item) => item.value === draft.coreId)
-    ?? references.countdowns.find((item) =>
+    ?? (!draft.isNonTechnicalJob ? references.countdowns.find((item) =>
       item.divisionId === draft.divisionId
       && item.carId === draft.carId
       && item.panelId === draft.panelId,
-    );
+    ) : undefined);
   const employee = references.employees.find((item) => item.value === draft.employeeId);
   const panel = references.panels.find((item) => item.value === String(draft.panelId ?? "") && (!item.carId || item.carId === draft.carId));
   const jobType = references.jobTypes.find((item) => item.value === draft.jobTypeId);
@@ -248,10 +270,10 @@ export function buildJobPlanDraftRecord(
   );
   const durationMinutes = parseSmsDurationMinutes(draft.durationText, "Durasi").value ?? 0;
   const targetMinutes = parseSmsDurationMinutes(draft.targetTotalText?.trim() || draft.durationText, "Target awal").value ?? durationMinutes;
-  const startMinutes = parseTimeToMinutes(draft.startTime).value ?? 0;
 
   return {
     draftItemId: draft.clientId,
+    ...(draft.replacesPlanId ? { replacesPlanId: draft.replacesPlanId } : {}),
     sourceType: "COUNTDOWN",
     coreId: draft.coreId,
     carId: draft.carId,
@@ -267,7 +289,7 @@ export function buildJobPlanDraftRecord(
     taskDate: draft.taskDate,
     targetHours: durationMinutes / 60,
     startTime: draft.startTime,
-    finishTime: minutesToTime(startMinutes + durationMinutes),
+    finishTime: jobPlanDraftFinishTime(draft),
     jobDescription: draft.jobDescription.trim(),
     note: draft.note.trim() || null,
     isOvertime: draft.isOvertime,
@@ -276,6 +298,7 @@ export function buildJobPlanDraftRecord(
     deadlineDate: draft.deadlineDate?.trim() || calculateJobPlanDeadlineDate(draft.taskDate, targetMinutes),
     isRework: draft.isRework,
     isNonTechnicalJob: draft.isNonTechnicalJob ?? false,
+    panelCustomNote: draft.panelCustomNote?.trim() || null,
     picPlan: draft.employeeId,
     requiredGrade: null,
   };
@@ -283,9 +306,9 @@ export function buildJobPlanDraftRecord(
 
 const approvalLabels: Record<JobPlanRuntimeApprovalState, string> = {
   DRAFT: "Draft",
-  DIVISION_REVIEW: "Review QA",
-  UNIT_REVIEW: "Review KP",
-  MANAGEMENT_REVIEW: "Review PM",
+  DIVISION_REVIEW: "Review tahap 1",
+  UNIT_REVIEW: "Review tahap 2",
+  MANAGEMENT_REVIEW: "Review tahap 3",
   APPROVED: "Disetujui",
   REJECTED: "Ditolak",
   CANCELLED: "Dibatalkan",
@@ -433,6 +456,14 @@ export function parseClockMinutes(value: string) {
   return (hour * 60) + minute;
 }
 
+export function compareJobPlanRows(
+  left: Pick<JobPlanRuntimeDisplayRow, "employeeName" | "startTime">,
+  right: Pick<JobPlanRuntimeDisplayRow, "employeeName" | "startTime">,
+) {
+  return left.employeeName.localeCompare(right.employeeName, "id", { sensitivity: "base", numeric: true })
+    || (parseClockMinutes(left.startTime) ?? 24 * 60) - (parseClockMinutes(right.startTime) ?? 24 * 60);
+}
+
 export function jobPlanElapsedMinutesFrom(startedAt: string | null | undefined, now = new Date()) {
   if (!startedAt) return 0;
   const started = new Date(startedAt);
@@ -464,7 +495,37 @@ export function jobPlanBreakMinutesForWindow(taskDate: string, startTime: string
 
   const breakStart = breakStartMinutesForJobPlanDate(taskDate);
   const breakMinutes = breakMinutesForJobPlanDate(taskDate);
-  return start < breakStart + breakMinutes && start + windowMinutes > breakStart ? breakMinutes : 0;
+  return Math.max(0, Math.min(start + windowMinutes, breakStart + breakMinutes) - Math.max(start, breakStart));
+}
+
+export function jobPlanDraftFinishTime(draft: Pick<JobPlanRuntimePlannerDraft, "taskDate" | "startTime" | "durationText" | "isOvertime">) {
+  const duration = parseSmsDurationMinutes(draft.durationText, "Durasi").value ?? 0;
+  return buildJobPlanScheduleSegments({
+    taskDate: draft.taskDate, requestedMode: draft.isOvertime ? "overtime" : "normal",
+    targetHours: duration / 60, startTime: draft.startTime,
+  }).at(-1)?.finishTime ?? minutesToTime((parseTimeToMinutes(draft.startTime).value ?? 0) + duration);
+}
+
+export function changeJobPlanDraftTime(
+  draft: Pick<JobPlanRuntimePlannerDraft, "taskDate" | "startTime" | "durationText" | "isOvertime">,
+  field: "startTime" | "finishTime",
+  input: string,
+): SmsParseResult<Pick<JobPlanRuntimePlannerDraft, "startTime" | "durationText">> {
+  const time = parseSmsTime(input, field === "startTime" ? "Jam mulai" : "Jam selesai");
+  if (time.error || !time.value) return { value: null, error: time.error ?? "Jam wajib diisi." };
+  if (field === "startTime") return { value: { startTime: time.value, durationText: draft.durationText } };
+
+  const start = parseSmsTime(draft.startTime, "Jam mulai");
+  if (start.error || !start.value) return { value: null, error: start.error ?? "Isi jam mulai terlebih dahulu." };
+  const window = jobPlanWindowMinutes(start.value, time.value);
+  if (window === null) return { value: null, error: "Jam selesai harus setelah jam mulai." };
+  const minutes = window - (draft.isOvertime ? 0 : jobPlanBreakMinutesForWindow(draft.taskDate, start.value, time.value));
+  if (minutes <= 0) return { value: null, error: "Rentang jam hanya berisi istirahat. Pilih jam kerja." };
+  const value = { startTime: start.value, durationText: minutesToDuration(minutes) };
+  if (jobPlanDraftFinishTime({ ...draft, ...value }) !== time.value) {
+    return { value: null, error: "Jam selesai berada pada waktu istirahat. Pilih sebelum atau sesudahnya." };
+  }
+  return { value };
 }
 
 export function resolveAdditionalJobTargetMinutes(targetText: string | null | undefined, dailyMinutes: number) {
@@ -519,13 +580,13 @@ export function createJobPlanRuntimeDraft(context: JobPlanCountdownOption | null
       ? minutesToDuration(Math.round(context.availablePlanHours * 60))
       : "01:00",
     targetTotalText: "",
-    jobDescription: context?.jobName ?? context?.label ?? "",
+    jobDescription: context ? [context.panelName, context.jobName ?? context.label, context.workDescription].filter(value => value?.trim()).join(" · ") : "",
     initialFinding: "",
     note: "",
     isOvertime: false,
     isRework: false,
     isPriority: false,
-    isNonTechnicalJob: false,
+    isNonTechnicalJob: context?.isTechnical === false,
     error: null,
   };
 }
@@ -551,6 +612,8 @@ export function toJobPlanRuntimeDisplayRows(
       planId: item.plan_id,
       workMode: item.is_overtime ? "overtime" : "normal",
       coreId: item.core_id,
+      taskCategory: countdown?.taskCategory,
+      replacesPlanId: item.replaces_plan_id,
       divisionId: countdown?.divisionId ?? (typeof item.division_id === "number" ? item.division_id : null),
       carId: countdown?.carId ?? item.car_id ?? "",
       panelId: countdown?.panelId ?? null,
@@ -562,7 +625,8 @@ export function toJobPlanRuntimeDisplayRows(
       panelName,
       jobDescription: item.jobdescription ?? countdown?.jobName ?? countdown?.label ?? "-",
       initialFinding: "",
-      instructionText: item.note ?? "",
+      instructionText: item.jobdescription ?? "",
+      masterJobName: countdown?.jobName ?? undefined,
       employeeId: item.employee_id ?? "",
       employeeName,
       divisionName,
@@ -572,9 +636,7 @@ export function toJobPlanRuntimeDisplayRows(
       durationText: minutesToDuration(item.planned_work_minutes),
       targetTotalText: minutesToDuration(Math.round((countdown?.targetTotalHours ?? item.planned_work_minutes / 60) * 60)),
       remainingText: minutesToDuration(Math.round((countdown?.remainingHours ?? 0) * 60)),
-      approval: item.urgent && item.approval_state === "DIVISION_REVIEW" ? "Review KD"
-        : item.urgent && item.approval_state === "UNIT_REVIEW" ? "Review KP / QA / PM"
-        : formatJobPlanRuntimeApproval(item.approval_state),
+      approval: item.approval_stage_label ?? formatJobPlanRuntimeApproval(item.approval_state),
       approvalState: item.approval_state,
       execution: formatJobPlanRuntimeExecution(item.execution_state, item.execution_status),
       executionState: item.execution_state,
@@ -603,6 +665,7 @@ export function toJobPlanRuntimeDisplayRows(
       isPriority: item.is_priority,
       isRework: item.is_rework,
       urgent: item.urgent,
+      isNonTechnicalJob: item.is_technical === false,
       error: null,
     };
   });
@@ -626,13 +689,16 @@ export function toJobPlanDraftDisplayRows(
       isNew: false,
       planId: draft.planId,
       sharedDraftId: draft.planId,
+      replacesPlanId: draft.draftReplacesPlanId,
       sharedLinkedPlanId: draft.draftLinkedPlanId ?? undefined,
       sharedLinkedPlanVersion: draft.draftLinkedPlanVersion ?? undefined,
       workMode: draft.isOvertime ? "overtime" : "normal",
       coreId: draft.coreId,
+      taskCategory: countdown?.taskCategory ?? (draft.draftSourceType?.toUpperCase() === "ADDITIONAL" ? "ADDITIONAL" : null),
       divisionId: countdown?.divisionId ?? draft.divisionId ?? null,
       carId: countdown?.carId ?? draft.draftCarId ?? "",
       panelId: countdown?.panelId ?? draft.draftPanelId ?? null,
+      panelCustomNote: draft.draftPanelCustomNote,
       kpId: countdown?.kpId ?? null,
       kpName: countdown?.kpName ?? null,
       qaIds: countdown?.qaIds ?? [],
@@ -641,7 +707,7 @@ export function toJobPlanDraftDisplayRows(
       panelName: countdown?.panelName ?? draft.panelName ?? "-",
       jobDescription: draft.jobDescription || countdown?.jobName || countdown?.label || "-",
       initialFinding: "",
-      instructionText: draft.instructionText || draft.note || "",
+      instructionText: draft.instructionText || draft.jobDescription || "",
       employeeId: draft.assignedUserId,
       employeeName: jobPlanEmployeeName(employee?.label ?? draft.assignedUserName, draft.assignedUserId),
       divisionName: countdown?.divisionName ?? draft.divisionName,
@@ -649,7 +715,7 @@ export function toJobPlanDraftDisplayRows(
       startTime: draft.startTime ?? "-",
       finishTime: draft.finishTime ?? "-",
       durationText: minutesToDuration(targetMinutes),
-      targetTotalText: minutesToDuration(Math.round((draft.targetTotalHours ?? draft.targetHours) * 60)),
+      targetTotalText: minutesToDuration(Math.round((countdown?.targetTotalHours ?? draft.targetTotalHours ?? draft.targetHours) * 60)),
       remainingText: minutesToDuration(Math.round(remainingHours * 60)),
       approval: formatJobPlanRuntimeApproval("DRAFT"),
       approvalState: "DRAFT",
@@ -686,6 +752,7 @@ export function createEditDraftFromRow(row: JobPlanRuntimeDisplayRow): JobPlanRu
     divisionId: row.divisionId,
     carId: row.carId,
     panelId: row.panelId,
+    panelCustomNote: row.panelCustomNote,
     jobTypeId: "",
     jobTypeName: "",
     employeeId: row.employeeId,
@@ -704,6 +771,7 @@ export function createEditDraftFromRow(row: JobPlanRuntimeDisplayRow): JobPlanRu
     editPlanId: row.planId ?? "",
     editVersion: row.version ?? 0,
     sharedDraftId: row.sharedDraftId,
+    replacesPlanId: row.replacesPlanId,
     sharedLinkedPlanId: row.sharedLinkedPlanId,
     sharedLinkedPlanVersion: row.sharedLinkedPlanVersion,
     workMode: row.workMode,
@@ -722,16 +790,123 @@ export function mergeJobPlanDraftDisplayRows(runtimeRows: JobPlanRuntimeDisplayR
   ];
 }
 
+export function applyJobPlanDraftCascade(
+  draft: JobPlanRuntimePlannerDraft,
+  field: string,
+  panelLabel = "",
+): JobPlanRuntimePlannerDraft {
+  if (field === "workMode") {
+    const isOvertime = draft.workMode !== "normal";
+    return {
+      ...draft,
+      startTime: isOvertime ? "17:00" : "08:00",
+      isOvertime,
+    };
+  }
+  if (draft.isNonTechnicalJob) {
+    return {
+      ...draft,
+      ...(field === "carId" || field === "divisionId" ? { panelId: null, panelName: "" } : {}),
+      ...(field === "panelId" ? { panelName: draft.panelId ? panelLabel : "" } : {}),
+      jobTypeId: "",
+    };
+  }
+  if (field === "divisionId") {
+    return {
+      ...draft,
+      carId: "",
+      panelId: null,
+      panelName: "",
+      coreId: "",
+      sourceType: "countdown",
+      jobTypeId: "",
+      jobTypeName: "",
+      employeeId: "",
+      jobDescription: "",
+      initialFinding: "",
+    };
+  }
+  if (field === "carId") {
+    return {
+      ...draft,
+      panelId: null,
+      panelName: "",
+      coreId: "",
+      sourceType: "countdown",
+      jobTypeId: "",
+      jobTypeName: "",
+      jobDescription: "",
+      initialFinding: "",
+    };
+  }
+  if (field === "panelId") {
+    return {
+      ...draft,
+      panelName: draft.panelId ? panelLabel : "",
+      coreId: "",
+      sourceType: "countdown",
+      jobTypeId: "",
+      jobTypeName: "",
+      jobDescription: "",
+      initialFinding: "",
+    };
+  }
+  if (field === "coreId" && !draft.coreId) {
+    return {
+      ...draft,
+      sourceType: "countdown",
+      jobTypeId: "",
+      jobTypeName: "",
+      jobDescription: "",
+      initialFinding: "",
+    };
+  }
+  return draft;
+}
+
+export function reconcileJobPlanSelectedRows<T extends { clientId: string }>(
+  selectedRows: T[],
+  visibleRows: T[],
+): T[] {
+  if (selectedRows.length === 0) return selectedRows;
+  const visibleById = new Map(visibleRows.map((row) => [row.clientId, row]));
+  const next = selectedRows
+    .map((row) => visibleById.get(row.clientId))
+    .filter((row): row is T => Boolean(row));
+  if (
+    next.length === selectedRows.length
+    && next.every((row, index) => row === selectedRows[index])
+  ) {
+    return selectedRows;
+  }
+  return next;
+}
+
+export function partitionJobPlanDeleteTargets<T extends { isNew?: boolean; editPlanId?: string }>(
+  rows: T[],
+  isCancellablePersisted: (row: T) => boolean,
+): { localRows: T[]; persistedRows: T[] } {
+  const localRows: T[] = [];
+  const persistedRows: T[] = [];
+  for (const row of rows) {
+    if (row.isNew || row.editPlanId) localRows.push(row);
+    else if (isCancellablePersisted(row)) persistedRows.push(row);
+  }
+  return { localRows, persistedRows };
+}
+
 export function validateJobPlanRuntimeDraft(row: JobPlanRuntimePlannerDraft) {
-  if (row.urgent && !row.note.trim()) return "Alasan pengajuan wajib diisi.";
+  if (row.urgent && (!row.isNonTechnicalJob || row.replacesPlanId) && !row.note.trim()) return "Alasan pengajuan wajib diisi.";
   if (row.sourceType === "additional") {
     if (!row.divisionId) return "Team wajib dipilih.";
-    if (!row.carId) return "Unit wajib dipilih.";
-    if (!row.panelId) return "Panel wajib dipilih.";
+    if (!row.isNonTechnicalJob && !row.carId) return "Unit wajib dipilih.";
+    if (!row.isNonTechnicalJob && !row.panelId) return "Panel wajib dipilih.";
     if (!row.jobTypeId && !row.jobTypeName.trim()) return "Jobdesc tambahan wajib diisi.";
   } else if (!row.coreId) {
     return "Countdown wajib dipilih.";
   }
+  if (row.isNonTechnicalJob && (row.panelCustomNote?.trim().length ?? 0) > 150) return "Keterangan panel maksimal 150 karakter.";
+  if (row.isNonTechnicalJob && row.jobDescription.trim().length > 255) return "Aktivitas maksimal 255 karakter.";
   if (!row.employeeId) return "PIC wajib dipilih.";
   const date = parseSmsDate(row.taskDate, "Tanggal");
   if (date.error || !date.value) return date.error ?? "Tanggal wajib diisi.";
@@ -741,6 +916,29 @@ export function validateJobPlanRuntimeDraft(row: JobPlanRuntimePlannerDraft) {
   if (duration.error || duration.value == null) return duration.error ?? "Durasi wajib diisi.";
   if (!row.jobDescription.trim()) return "Jobdesc wajib diisi.";
   return null;
+}
+
+export function isBlankJobPlanRuntimeDraft(
+  row: JobPlanRuntimePlannerDraft,
+  defaults: { employeeId?: string; note?: string } = {},
+) {
+  const employeeId = row.employeeId.trim();
+  const note = row.note.trim();
+  return !row.coreId.trim()
+    && row.divisionId == null
+    && !row.carId.trim()
+    && row.panelId == null
+    && !row.panelCustomNote?.trim()
+    && !row.jobTypeId.trim()
+    && !row.jobTypeName.trim()
+    && (!employeeId || employeeId === defaults.employeeId)
+    && !row.jobDescription.trim()
+    && !row.initialFinding.trim()
+    && (!note || note === defaults.note)
+    && !row.targetTotalText?.trim()
+    && !row.deadlineDate?.trim()
+    && !row.replacesPlanId
+    && !row.sharedDraftId;
 }
 
 export function buildCreateJobPlanRuntimePayload(
@@ -759,6 +957,7 @@ export function buildCreateJobPlanRuntimePayload(
   return {
     userId,
     coreId: row.coreId,
+    ...(row.replacesPlanId ? { replacesPlanId: row.replacesPlanId } : {}),
     employeeId: row.employeeId,
     taskDate: date,
     plannedStartMinute: start,
@@ -769,6 +968,32 @@ export function buildCreateJobPlanRuntimePayload(
     isOvertime: row.isOvertime,
     isRework: row.isRework,
     isPriority: row.isPriority,
+    urgent: row.urgent ?? false,
+    ...(row.isNonTechnicalJob ? { isNonTechnicalJob: true } : {}),
+  };
+}
+
+export function buildAdditionalJobCountdownPayload(row: JobPlanRuntimePlannerDraft): CreateJobPlanAdditionalCountdownRequest {
+  const error = validateJobPlanRuntimeDraft(row);
+  if (error) throw new Error(error);
+  const target = parseSmsDurationMinutes(row.targetTotalText?.trim() || row.durationText, "Target awal");
+  if (target.error || target.value == null) throw new Error(target.error ?? "Target awal tidak valid.");
+  return {
+    carId: row.carId.trim() || null,
+    divisionId: Number(row.divisionId),
+    panelId: row.panelId,
+    panelCustomNote: row.panelCustomNote?.trim() || null,
+    jobTypeId: row.isNonTechnicalJob ? null : row.jobTypeId || null,
+    jobTypeName: row.isNonTechnicalJob ? null : row.jobTypeName.trim() || null,
+    taskDate: row.taskDate,
+    deadlineDate: row.deadlineDate?.trim() || calculateJobPlanDeadlineDate(row.taskDate, target.value),
+    targetHours: target.value / 60,
+    jobDescription: row.jobDescription.trim(),
+    initialFinding: row.initialFinding.trim() || null,
+    note: row.note.trim() || null,
+    picPlan: row.employeeId,
+    requiredGrade: null,
+    isNonTechnicalJob: row.isNonTechnicalJob ?? false,
     urgent: row.urgent ?? false,
   };
 }

@@ -31,6 +31,7 @@ import {
   galleryDefaultCaption,
   galleryPreviewUrl,
   galleryPhotoLabels,
+  galleryTextClass,
   isDriveUrl,
   isVideoUrl,
   validateGalleryFile,
@@ -125,10 +126,11 @@ export function GalleryPhotoDrawer({
       setBusy(false);
     }
   }
+  const resolvedActualId = detail?.data.actual.actualId ?? actualId;
   async function upload(file: File, photoType: GalleryPhotoType) {
     validateGalleryFile(file);
     const ticket = await uploadGalleryFile({
-      actualId: actualId!,
+      actualId: resolvedActualId!,
       photoType,
       file,
     });
@@ -143,7 +145,7 @@ export function GalleryPhotoDrawer({
         ? await upload(data.file, data.photoType)
         : data.url!;
       const result = await createGalleryPhoto({
-        actualId: actualId!,
+        actualId: resolvedActualId!,
         photoType: data.photoType,
         photoUrl,
         caption: data.caption?.trim() || null,
@@ -251,7 +253,7 @@ export function GalleryPhotoDrawer({
               </Dialog.Title>
               <Dialog.Description
                 id="gallery-actual-description"
-                className="mt-1 break-words text-sm text-muted-foreground"
+                className={`mt-1 text-muted-foreground ${galleryTextClass(actual ? [actual.panelName, actual.partName, actual.jobName].join(" · ") : null)}`}
               >
                 {actual
                   ? [actual.panelName, actual.partName, actual.jobName]
@@ -299,14 +301,14 @@ export function GalleryPhotoDrawer({
               </p>
             )}
             {actual?.jobDescription && (
-              <p className="break-words text-sm">{actual.jobDescription}</p>
+              <p className="whitespace-pre-wrap break-words text-sm">{actual.jobDescription}</p>
             )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="mr-2 text-sm font-semibold">
                   Media ({photos.length})
                 </h3>
-                {actual && canManagePhotos && (
+                {actual && canManagePhotos && actual.canUploadPhotos && (
                   <GalleryUploadForm
                     key={actual.actualId}
                     isUploading={busy}
@@ -349,10 +351,15 @@ export function GalleryPhotoDrawer({
                 Foto sudah masuk rekapan. Tetap dapat dilihat dan diunduh.
               </p>
             )}
+            {actual?.recordSource === "RUNTIME" && (
+              <p className="text-sm text-muted-foreground">
+                Foto pekerjaan ini dapat dilihat dan diunduh.
+              </p>
+            )}
             {!loading && actual && !photos.length && (
               <p className="border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
                 Belum ada foto pada aktual ini.
-                {canManagePhotos && !actual.submittedToLedger
+                {canManagePhotos && actual.canUploadPhotos && !actual.submittedToLedger
                   ? " Klik Tambah media untuk mengunggah foto."
                   : ""}
               </p>
@@ -446,7 +453,7 @@ export function GalleryPhotoDrawer({
                           }
                         />
                       ) : (
-                        <p className="min-h-5 break-words text-sm">
+                        <p className={`min-h-5 ${galleryTextClass(photo.caption)}`}>
                           {photo.caption || "Tanpa keterangan"}
                         </p>
                       )}
@@ -569,7 +576,7 @@ export function GalleryPhotoDrawer({
                 className="fixed inset-3 z-[70] flex flex-col border border-border bg-card p-3 text-foreground sm:inset-8"
               >
                 <div className="mb-3 flex items-center justify-between gap-2">
-                  <Dialog.Title className="text-sm font-semibold">
+                  <Dialog.Title className={`min-w-0 flex-1 font-semibold ${galleryTextClass(preview?.caption)}`}>
                     {preview?.caption || "Lihat media"}
                   </Dialog.Title>
                   <Dialog.Close

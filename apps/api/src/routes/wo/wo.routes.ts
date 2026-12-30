@@ -1,6 +1,7 @@
 import { permissionCodes } from "@smsystem/permissions";
 import {
   woApproveRequestSchema,
+  woCommandIdentitySchema,
   woCreateRequestSchema,
   woRejectRequestSchema,
 } from "@smsystem/contracts/wo";
@@ -209,6 +210,17 @@ function mapWoError(request: Request, error: unknown): Response {
         "WO_MASTER_PANEL_NOT_FOUND",
       );
     }
+
+    if (error.message === "WO_MASTER_PANEL_CREATE_DISABLED") {
+      return errorResponse(request, "Buat Master Panel melalui Pendataan terlebih dahulu, lalu pilih panel tersebut pada WO.", 400, error.message);
+    }
+
+    if (["WO_REVISION_REQUIRED", "WO_BUDGET_AMBIGUOUS", "WO_PARENT_REQUIRED"].includes(error.message)) {
+      return errorResponse(request, "WO memerlukan pemeriksaan versi, unit, atau budget sebelum dilanjutkan.", 409, error.message);
+    }
+
+    if (error.message.endsWith("_FORBIDDEN")) return errorResponse(request, "Akses approval ditolak.", 403, error.message);
+    if (/^(APPROVAL_|WO_TYPED_|WO_COMMAND_|OPERATION_)/u.test(error.message)) return errorResponse(request, "Identitas operasi atau runtime approval perlu diperiksa.", 409, error.message);
 
     if (error.message === "INVALID_UPLOAD_CONTENT_TYPE") {
       return errorResponse(
@@ -458,7 +470,7 @@ export async function handleWoCreateRoute(
   try {
     const result = await woService.create(
       sessionResult.session,
-      parsedBody.data,
+      woCreateRequestSchema.parse({ ...parsedBody.data, operationKey: parsedBody.data.operationKey ?? request.headers.get("Idempotency-Key") ?? undefined }),
     );
     return successResponse(
       request,
@@ -493,7 +505,7 @@ export async function handleWoUpdateRoute(
     const result = await woService.update(
       sessionResult.session,
       woId,
-      parsedBody.data,
+      woCreateRequestSchema.parse({ ...parsedBody.data, operationKey: parsedBody.data.operationKey ?? request.headers.get("Idempotency-Key") ?? undefined }),
     );
     return successResponse(request, "WO berhasil diperbarui.", { ...result });
   } catch (error) {
@@ -608,7 +620,9 @@ export async function handleWoDoneRoute(
     const visibilitySession = applyRequestsVisibilityScope(
       sessionResult.session,
     );
-    const result = await woService.markDone(visibilitySession, woId);
+    const bodyResult = await parseJsonBody(request, woCommandIdentitySchema);
+    if ("response" in bodyResult) return bodyResult.response;
+    const result = await woService.markDone(visibilitySession, woId, bodyResult.data);
     return successResponse(request, "WO ditandai selesai.", { ...result });
   } catch (error) {
     return mapWoError(request, error);

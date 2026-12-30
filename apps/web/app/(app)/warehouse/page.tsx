@@ -23,6 +23,7 @@ import {
 import { fetchCurrentUser } from "@/shared/auth/server";
 import { ModuleUnavailableState } from "@/shared/ui/module-unavailable-state";
 import { PageDataSkeleton } from "@/shared/ui/page-data-skeleton";
+import { InventoryWorkspaceContent } from "@/modules/warehouse/components/inventory-workspace-content";
 
 const WarehouseShell = dynamic(
   () =>
@@ -265,6 +266,8 @@ async function WarehousePageContent({ searchParams }: WarehousePageProps) {
     );
   }
 
+  if (resolvedSearchParams.engine) return <InventoryWorkspaceContent cookie={cookieHeader} permissions={user.permissions} section={resolvedSearchParams.engine} params={resolvedSearchParams} />;
+
   const canRequest = user.permissions.includes(permissionCodes.warehouseRequest);
   const canApprove = user.permissions.includes(permissionCodes.warehouseApprove);
   const canReady = user.permissions.includes(permissionCodes.warehouseReady);
@@ -406,7 +409,7 @@ async function WarehousePageContent({ searchParams }: WarehousePageProps) {
       await Promise.all([
         fetchWarehouseTransactions(cookieHeader, {
           ...resolvedSearchParams,
-          view: "active",
+          view: resolvedSearchParams.view ?? "active",
         }),
         user.permissions.includes(permissionCodes.warehouseApprove)
           ? fetchWarehousePendingApproval(cookieHeader)
@@ -699,6 +702,7 @@ async function WarehousePageContent({ searchParams }: WarehousePageProps) {
         rows: payload.data,
         meta: payload.meta,
         state: payload.query,
+        references: payload.references,
       }}
     />
   );

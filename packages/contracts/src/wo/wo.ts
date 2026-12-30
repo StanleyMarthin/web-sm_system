@@ -21,7 +21,14 @@ export const woReferenceOptionSchema = z.object({
   label: z.string(),
 });
 
+export const woCommandIdentitySchema = z.object({
+  operationKey: z.string().trim().min(1).max(100).optional(),
+  businessEventKey: z.string().trim().min(1).max(160).optional(),
+  expectedDocumentVersion: z.number().int().positive().optional(),
+});
+
 export const woRecordSchema = z.object({
+  documentVersion: z.number().int().positive().optional(),
   woId: z.string(),
   woNumber: z.string(),
   carId: z.string().nullable(),
@@ -128,7 +135,7 @@ export const woCreateItemSchema = z.object({
   mediaType: z.enum(["image", "video"]).nullable().optional(),
 });
 
-export const woCreateRequestSchema = z.object({
+export const woCreateRequestSchema = woCommandIdentitySchema.extend({
   carId: z.string().trim().min(1).max(64),
   toDivisionId: z.number().int().positive(),
   requestDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u),
@@ -176,3 +183,5 @@ export type WoGridQuery = z.infer<typeof woGridQuerySchema>;
 export type WoCreateRequest = z.infer<typeof woCreateRequestSchema>;
 export type WoApproveRequest = z.infer<typeof woApproveRequestSchema>;
 export type WoRejectRequest = z.infer<typeof woRejectRequestSchema>;
+
+export type WoCommandIdentity = z.infer<typeof woCommandIdentitySchema>;

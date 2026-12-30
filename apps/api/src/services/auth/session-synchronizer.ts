@@ -53,10 +53,9 @@ export class DefaultSessionSynchronizer implements SessionSynchronizer {
   }
 
   private async syncWebSession(employeeId: string): Promise<void> {
-    const session = await this.sessionStore.getActiveSessionByEmployeeId(employeeId);
-    if (!session) {
-      return;
-    }
+    const sessions = await Promise.all((["web", "mobile"] as const).map(
+      (platform) => this.sessionStore.getActiveSessionByEmployeeId(employeeId, platform)));
+    if (!sessions.some(Boolean)) return;
 
     const user = await this.authContextRepository.findByEmployeeId(employeeId);
     if (!user) {
@@ -64,6 +63,8 @@ export class DefaultSessionSynchronizer implements SessionSynchronizer {
       return;
     }
 
-    await this.sessionStore.updateSessionUser?.(session.sessionKey, user);
+    for (const session of sessions) {
+      if (session) await this.sessionStore.updateSessionUser?.(session.sessionKey, user);
+    }
   }
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { UnitPanelRecord } from "@smsystem/contracts/unit-panel";
-import { buildUnitPanelCreateInput, type PanelCreateValues } from "../../../../modules/units/components/master-panel-create-form";
+import { buildUnitPanelCreateInput, panelParentChain, type PanelCreateValues } from "../../../../modules/units/components/master-panel-create-form";
 
 const values: PanelCreateValues = {
   parentId: null, category: "BODY", name: "FRONT BUMPER", partNumber: "", qty: "1",
@@ -9,6 +9,12 @@ const values: PanelCreateValues = {
 const parent = { id: 11, category: "BODY", section: "FRONT BUMPER", name: "Bumper assembly" } as UnitPanelRecord;
 
 describe("new operational panel and child part", () => {
+  it("keeps an explicit section when adding a new part within a section", () => {
+    const input = buildUnitPanelCreateInput({ ...values, section: "DASHBOARD", name: "Glove box" }, null);
+    expect(input.category).toBe("BODY");
+    expect(input.section).toBe("DASHBOARD");
+    expect(input.name).toBe("Glove box");
+  });
   it("creates a root panel with one name and no invented parent", () => {
     const input = buildUnitPanelCreateInput(values, null);
     expect(input.parentId).toBeNull();
@@ -41,5 +47,17 @@ describe("new operational panel and child part", () => {
       expect(() => buildUnitPanelCreateInput({ ...values, qty }, null)).toThrow();
     }
     expect(() => buildUnitPanelCreateInput({ ...values, name: " " }, null)).toThrow();
+  });
+
+  it("resolves Door → Doortrim → RH by stable parent ID even with duplicate names", () => {
+    const door = { ...parent, id: 1, parentId: null, name: "DOOR", section: "PINTU" };
+    const trim = { ...door, id: 2, parentId: 1, name: "DOORTRIM" };
+    const right = { ...trim, id: 3, parentId: 2, name: "RH" };
+    const duplicate = { ...trim, id: 4, parentId: null };
+    const records = [duplicate, right, trim, door];
+    expect(panelParentChain(records, 3).map(record => record.id)).toEqual([1, 2, 3]);
+    expect(buildUnitPanelCreateInput({ ...values, parentId: 2, name: "BAUT DOORTRIM" }, trim)).toMatchObject({ parentId: 2, section: "PINTU", name: "BAUT DOORTRIM" });
+    expect(panelParentChain([{ ...door, parentId: 2 }, trim], 1)).toEqual([]);
+    expect(panelParentChain(records, 99)).toEqual([]);
   });
 });

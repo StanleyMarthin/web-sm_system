@@ -38,11 +38,11 @@ const unitCatalogSurveyPermissions = [
 const unitCatalogReadPermissions = [
   permissionCodes.unitCatalogView,
   ...unitCatalogSurveyPermissions,
-  permissionCodes.unitCatalogCreateJobdesc,
+  permissionCodes.unitCatalogCreate,
+  permissionCodes.countdownCreate,
 ] as const;
 const unitCatalogJobdescPermissions = [
-  permissionCodes.unitCatalogCreateJobdesc,
-  permissionCodes.unitCatalogManage,
+  permissionCodes.countdownCreate,
 ] as const;
 
 interface UploadTicketEnvelope {
@@ -128,6 +128,8 @@ function mapCatalogError(request: Request, error: unknown): Response {
     );
   }
   if (error instanceof Error) {
+    if(error.message==="FORBIDDEN")return errorResponse(request,"Anda belum memiliki izin untuk mencatat part tambahan.",403,"FORBIDDEN");
+    if(error.message==="OPERATION_CONFLICT")return errorResponse(request,"Identitas pengiriman sudah dipakai untuk data berbeda. Periksa isian lalu coba kembali.",409,"OPERATION_CONFLICT");
     if (error.message === "UNIT_ON_HOLD") return errorResponse(request, "Unit sedang HOLD. Jobdesc baru tidak dapat dibuat.", 409, "UNIT_ON_HOLD");
     if (error.message === "UNIT_NOT_FOUND") return errorResponse(request, "Unit tidak ditemukan.", 404, "UNIT_NOT_FOUND");
     if (error.message === "CATALOG_PANEL_NOT_FOUND") return errorResponse(request, "Panel catalog tidak ditemukan.", 404, "CATALOG_PANEL_NOT_FOUND");
@@ -152,11 +154,19 @@ function mapCatalogError(request: Request, error: unknown): Response {
   return errorResponse(request, "Terjadi kesalahan internal pada modul catalog.", 500, "UNIT_CATALOG_FAILED");
 }
 
+export async function handleUnitCatalogSurveysRoute(request: Request, unitId: string, authService: AuthService, service: UnitCatalogService) {
+  const sessionResult = await requireUnitCatalogSession(request, authService);
+  if ("response" in sessionResult) return sessionResult.response;
+  try {
+    return successResponse(request, "Pendataan unit dimuat.", { items: await service.listSurveys(sessionResult.session, unitId) });
+  } catch (error) { return mapCatalogError(request, error); }
+}
+
 export async function handleUnitCatalogRoute(request: Request, unitId: string, authService: AuthService, service: UnitCatalogService) {
   const sessionResult = await requireUnitCatalogSession(
     request,
     authService,
-    request.method === "GET" ? unitCatalogReadPermissions : unitCatalogAdminPermissions,
+    request.method === "GET" ? unitCatalogReadPermissions : [permissionCodes.unitCatalogCreate],
   );
   if ("response" in sessionResult) return sessionResult.response;
 
@@ -272,10 +282,17 @@ export async function handleUnitCatalogPanelWorkspaceRoute(request: Request, uni
 }
 
 export async function handleUnitCatalogPanelItemsBatchRoute(request: Request, unitId: string, panelId: number, authService: AuthService, service: UnitCatalogService) {
-  const sessionResult = await requireUnitCatalogSession(request, authService, unitCatalogAdminPermissions);
+  const sessionResult = await requireUnitCatalogSession(request, authService, [permissionCodes.unitCatalogManage, permissionCodes.unitCatalogCreate]);
   if ("response" in sessionResult) return sessionResult.response;
   const body = await parseJsonBody(request, saveCatalogWorkspaceRequestSchema);
   if (!body.success) return withCors(request, body.response);
+  if (!sessionResult.session.user.permissions.includes(permissionCodes.unitCatalogManage)) {
+    const data = body.data as { items: Array<{ id?: number | null }>; deletedItemIds?: number[]; panelImages?: Array<{id?: number | null}>; deletedPanelImageIds?: number[] };
+    if (data.items.some((item) => item.id != null) || data.deletedItemIds?.length || data.panelImages?.some((image) => image.id != null) || data.deletedPanelImageIds?.length) {
+      return errorResponse(request, "Izin membuat katalog hanya berlaku untuk item baru.", 403, "CATALOG_MANAGE_REQUIRED");
+    }
+  }
+
 
   try {
     return successResponse(request, "Workspace catalog berhasil disimpan.", {
@@ -287,10 +304,17 @@ export async function handleUnitCatalogPanelItemsBatchRoute(request: Request, un
 }
 
 export async function handleUnitCatalogPanelItemsAliasRoute(request: Request, unitId: string, panelId: number, authService: AuthService, service: UnitCatalogService) {
-  const sessionResult = await requireUnitCatalogSession(request, authService, unitCatalogAdminPermissions);
+  const sessionResult = await requireUnitCatalogSession(request, authService, [permissionCodes.unitCatalogManage, permissionCodes.unitCatalogCreate]);
   if ("response" in sessionResult) return sessionResult.response;
   const body = await parseJsonBody(request, saveCatalogWorkspaceRequestSchema.pick({ items: true, deletedItemIds: true }));
   if (!body.success) return withCors(request, body.response);
+  if (!sessionResult.session.user.permissions.includes(permissionCodes.unitCatalogManage)) {
+    const data = body.data as { items: Array<{ id?: number | null }>; deletedItemIds?: number[]; panelImages?: Array<{id?: number | null}>; deletedPanelImageIds?: number[] };
+    if (data.items.some((item) => item.id != null) || data.deletedItemIds?.length || data.panelImages?.some((image) => image.id != null) || data.deletedPanelImageIds?.length) {
+      return errorResponse(request, "Izin membuat katalog hanya berlaku untuk item baru.", 403, "CATALOG_MANAGE_REQUIRED");
+    }
+  }
+
 
   try {
     const workspace = await service.getPanelWorkspace(sessionResult.session, unitId, panelId);
@@ -329,7 +353,7 @@ export async function handleUnitCatalogPanelMediaAliasRoute(request: Request, un
 }
 
 export async function handleUnitCatalogAdditionalRoute(request: Request, unitId: string, authService: AuthService, service: UnitCatalogService) {
-  const sessionResult = await requireUnitCatalogSession(request, authService, unitCatalogAdminPermissions);
+  const sessionResult = await requireUnitCatalogSession(request, authService, [permissionCodes.unitCatalogCreate]);
   if ("response" in sessionResult) return sessionResult.response;
   const body = await parseJsonBody(request, createAdditionalCatalogItemRequestSchema);
   if (!body.success) return withCors(request, body.response);
@@ -357,7 +381,7 @@ export async function handleUnitCatalogAdditionalPromoteRoute(request: Request, 
 }
 
 export async function handleUnitCatalogUploadTicketRoute(request: Request, unitId: string, authService: AuthService) {
-  const sessionResult = await requireUnitCatalogSession(request, authService, unitCatalogSurveyPermissions);
+  const sessionResult = await requireUnitCatalogSession(request, authService, [...unitCatalogSurveyPermissions, permissionCodes.unitCatalogCreate]);
   if ("response" in sessionResult) return sessionResult.response;
 
   try {
@@ -383,7 +407,7 @@ export async function handleUnitCatalogUploadTicketRoute(request: Request, unitI
 }
 
 export async function handleUnitCatalogPanelImageUploadRoute(request: Request, unitId: string, authService: AuthService) {
-  const sessionResult = await requireUnitCatalogSession(request, authService, unitCatalogAdminPermissions);
+  const sessionResult = await requireUnitCatalogSession(request, authService, [permissionCodes.unitCatalogManage, permissionCodes.unitCatalogCreate]);
   if ("response" in sessionResult) return sessionResult.response;
 
   try {

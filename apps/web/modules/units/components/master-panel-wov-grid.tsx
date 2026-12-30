@@ -3,8 +3,9 @@
 import type { CreateVendorRequest } from "@smsystem/contracts/vendor";
 import type { UnitPanelActivity, UnitPanelDetail } from "@smsystem/contracts/unit-panel";
 import type { CellValueChangedEvent, ColDef, ICellRendererParams } from "ag-grid-community";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { createVendor } from "@/shared/api/vendor/vendor";
+import { createCommandIntent, type CommandIntent } from "@/shared/api/command-intent";
 import { SmsAgGrid, SmsGridDraftActions } from "@/shared/datagrid/sms-ag-grid";
 import { SmartSelectCellEditor, type SmartSelectOption } from "./master-panel-smart-select-editor";
 
@@ -101,7 +102,6 @@ function toExistingRows(detail: UnitPanelDetail): WovGridRow[] {
 
 function validateDraft(row: WovGridRow): string | null {
   if (!row.parentKey) return "Parent Countdown atau PR wajib dipilih.";
-  if (!row.vendorName.trim()) return "Vendor wajib diisi.";
   if (!row.itemName.trim()) return "Item wajib diisi.";
   if (row.quantity !== null && (!Number.isFinite(row.quantity) || row.quantity <= 0)) return "Qty harus lebih dari 0.";
   if (row.estimatedCost !== null && (!Number.isFinite(row.estimatedCost) || row.estimatedCost < 0)) return "Estimasi biaya tidak valid.";
@@ -115,7 +115,7 @@ function buildPayload(detail: UnitPanelDetail, row: WovGridRow): CreateVendorReq
     coreId: parentType === "COUNTDOWN" ? parentId : null,
     prId: parentType === "PR" ? parentId : null,
     vendorId: null,
-    vendorName: row.vendorName.trim(),
+    vendorName: row.vendorName.trim() || null,
     picVendor: null,
     itemName: null,
     quantity: null,
@@ -145,6 +145,7 @@ export function MasterPanelWovGrid({ detail, canCreateVendor, onCreated }: Maste
   const [draftRows, setDraftRows] = useState<WovGridRow[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const commandIntents = useRef(new Map<string, CommandIntent>());
   const rows = useMemo(() => [...toExistingRows(detail), ...draftRows], [detail, draftRows]);
 
   const columnDefs = useMemo<ColDef<WovGridRow>[]>(() => [
@@ -160,7 +161,7 @@ export function MasterPanelWovGrid({ detail, canCreateVendor, onCreated }: Maste
       valueFormatter: ({ value }) => parentChoices.find((option) => option.value === String(value ?? ""))?.label ?? (parentChoices.length === 0 ? "Tidak ada pilihan" : ""),
       minWidth: 220,
     },
-    { headerName: "Vendor", field: "vendorName", editable: ({ data }) => Boolean(data?.isNew), minWidth: 170, flex: 1 },
+    { headerName: "Rekomendasi vendor (opsional)", field: "vendorName", editable: ({ data }) => Boolean(data?.isNew), minWidth: 170, flex: 1 },
     { headerName: "Item", field: "itemName", editable: ({ data }) => Boolean(data?.isNew), minWidth: 190, flex: 1.2 },
     { headerName: "Qty", field: "quantity", editable: ({ data }) => Boolean(data?.isNew), minWidth: 80, width: 85, valueParser: ({ newValue }) => Number(newValue) },
     { headerName: "UOM", field: "uom", editable: ({ data }) => Boolean(data?.isNew), minWidth: 85, width: 90 },
@@ -191,13 +192,25 @@ export function MasterPanelWovGrid({ detail, canCreateVendor, onCreated }: Maste
     setIsSaving(true);
     setError(null);
     for (const row of validated) {
-      const result = await createVendor(buildPayload(detail, row));
+      const payload = buildPayload(detail, row);
+      const intent = commandIntents.current.get(row.clientId) ?? createCommandIntent();
+      commandIntents.current.set(row.clientId, intent);
+      const operationKey = intent.key(payload);
+      let result;
+      try { result = await createVendor({ ...payload, operationKey, businessEventKey: operationKey }); }
+      catch {
+        setError("Layanan WOV belum dapat dihubungi. Coba simpan kembali untuk melanjutkan draft yang sama.");
+        setIsSaving(false);
+        return;
+      }
       if (!result.success) {
         setDraftRows((current) => current.map((draft) => draft.clientId === row.clientId ? { ...draft, error: result.message } : draft));
         setError(result.message);
         setIsSaving(false);
         return;
       }
+      commandIntents.current.delete(row.clientId);
+      setDraftRows(current => current.filter(draft => draft.clientId !== row.clientId));
     }
     setDraftRows([]);
     await onCreated();

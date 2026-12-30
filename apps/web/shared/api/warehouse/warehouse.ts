@@ -16,11 +16,14 @@ import type {
   WarehouseRejectRequest,
   WarehouseReturnRequest,
   WarehouseStoreRequest,
+  WarehouseItemLifecycle,
+  SaveWarehouseMaster,
 } from "@smsystem/contracts/warehouse";
 import {
   warehouseDashboardEnvelopeSchema,
   warehouseItemsEnvelopeSchema,
   warehouseItemMutationEnvelopeSchema,
+  warehouseItemLifecycleEnvelopeSchema,
   warehouseMaterialUsageEnvelopeSchema,
   warehouseMutationEnvelopeSchema,
   warehousePendingApprovalEnvelopeSchema,
@@ -35,6 +38,8 @@ import {
   warehouseStockOpnameMutationEnvelopeSchema,
   warehouseStorageLocationMutationEnvelopeSchema,
   warehouseStorageLocationsEnvelopeSchema,
+  warehouseMastersEnvelopeSchema,
+  warehouseMasterMutationEnvelopeSchema,
   warehouseTransactionsEnvelopeSchema,
   warehouseUploadTicketResponseSchema,
 } from "@smsystem/contracts/warehouse";
@@ -435,6 +440,19 @@ export function updateWarehouseItem(input: UpdateWarehouseItem) {
   );
 }
 
+export function updateWarehouseItemLifecycle(input:WarehouseItemLifecycle){
+  return mutateWarehouseTyped("/api/warehouse/items","PUT",input,warehouseItemLifecycleEnvelopeSchema);
+}
+
+export async function searchWarehouseCanonicalItems(search:string,signal?:AbortSignal){
+  const query=new URLSearchParams({search,limit:"50",page:"1"});
+  query.append("filter","verificationStatus:eq:VERIFIED");query.append("filter","isActive:eq:1");
+  const response=await fetch(`${getApiBaseUrl()}/api/warehouse/items?${query}`,{credentials:"include",signal});
+  if(!response.ok)return{...(await parseFailure(response)),success:false as const};
+  const payload=warehouseItemsEnvelopeSchema.parse(await response.json());
+  return{success:true as const,items:payload.data.filter(item=>item.isActive&&item.verificationStatus==="VERIFIED"&&!item.canonicalItemId),hasNext:payload.meta.hasNext};
+}
+
 export async function deleteWarehouseItem(itemId: string) {
   const response = await fetch(
     `${getApiBaseUrl()}/api/warehouse/items/${encodeURIComponent(itemId)}`,
@@ -701,6 +719,20 @@ export function updateWarehouseStorageLocation(input: UpdateWarehouseStorageLoca
     input,
     warehouseStorageLocationMutationEnvelopeSchema,
   );
+}
+
+export async function fetchWarehouseMastersClient(params:URLSearchParams,signal?:AbortSignal){
+  const response=await fetch(`${getApiBaseUrl()}/api/warehouse/warehouses?${params}`,{credentials:"include",cache:"no-store",signal});
+  if(!response.ok)return {status:response.status,payload:null,message:(await parseFailure(response)).message};
+  return {status:response.status,payload:warehouseMastersEnvelopeSchema.parse(await response.json()),message:""};
+}
+
+export async function saveWarehouseMaster(input:SaveWarehouseMaster){
+  const response=await fetch(`${getApiBaseUrl()}/api/warehouse/warehouses`,{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify(input)});
+  if(!response.ok)return {...await parseFailure(response),success:false as const,uncertain:response.status>=500};
+  const payload=warehouseMasterMutationEnvelopeSchema.parse(await response.json());
+  clearWarehouseClientCache("storage-locations:");
+  return {success:true as const,result:payload.data};
 }
 
 export async function deleteWarehouseStorageLocation(storageLocationId: number) {

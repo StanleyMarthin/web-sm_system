@@ -21,14 +21,14 @@ function isDevelopmentServerFallbackCandidate(configuredApiBaseUrl: string): boo
   }
 }
 
-function getConfiguredApiBaseUrl(): string {
+function getConfiguredApiBaseUrl(serverRequest = true): string {
   const configuredApiBaseUrl = (
     process.env.NEXT_PUBLIC_API_BASE_URL?.trim() ||
     process.env.NEXT_PUBLIC_API_URL?.trim() ||
     DEFAULT_API_BASE_URL
   );
 
-  if (typeof window === "undefined" && isDevelopmentServerFallbackCandidate(configuredApiBaseUrl)) {
+  if (serverRequest && typeof window === "undefined" && (process.env.API_HOST?.trim() || isDevelopmentServerFallbackCandidate(configuredApiBaseUrl))) {
     const apiHost = process.env.API_HOST?.trim() || "127.0.0.1";
     const apiPort = process.env.API_PORT?.trim() || "3203";
     return `http://${apiHost}:${apiPort}`;
@@ -106,7 +106,8 @@ function getProxiedStorageUrl(url: string | null | undefined, media: "image" | "
     return trimmed;
   }
 
-  const proxyUrl = new URL(`${getApiBaseUrl()}/api/proxy/${media}`);
+  const baseUrl=typeof window==="undefined"?getConfiguredApiBaseUrl(false):getApiBaseUrl();
+  const proxyUrl = new URL(`${baseUrl}/api/proxy/${media}`);
   proxyUrl.searchParams.set("url", trimmed);
   return proxyUrl.toString();
 }

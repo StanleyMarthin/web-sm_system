@@ -50,7 +50,7 @@ export function NotificationInbox() {
           setOpen((value) => !value);
           if (status === "idle") void load();
         }}
-        className="flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex h-11 w-11 items-center sm:h-9 sm:w-9 justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
       >
         <Bell className="h-4 w-4" />
       </button>

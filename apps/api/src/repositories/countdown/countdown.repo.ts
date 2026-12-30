@@ -3,18 +3,24 @@ import { assertUnitAcceptsNewWork } from "@/db/unit-work-guard";
 import type { GridFilter } from "@smsystem/contracts/grid";
 import type {
   CountdownBoardRow,
+  CountdownBatchCreateRequest,
   CountdownCreateRequest,
   CountdownDetail,
   CountdownImportResult,
   CountdownRevisionDecision,
+  CountdownRevisionHistoryEntry,
   CountdownRevisionRequest,
   CountdownTemplateRow,
+  CountdownTargetReduction,
+  CountdownTargetReductionResult,
 } from "@smsystem/contracts/countdown";
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { randomUUID } from "node:crypto";
 import { getMySqlPool } from "@/db/mysql";
 import type { CountdownGridQuery } from "@/services/countdown/query";
 import { _build_workday_alias } from "@/services/shared/workday-alias";
+import { runBusinessTransaction, type TransactionEnv } from "@/services/transactions/business-transaction";
+import { getApiEnv } from "@/config/env";
 
 interface CountdownBoardRowPacket extends RowDataPacket {
   countdownId: string;
@@ -24,9 +30,11 @@ interface CountdownBoardRowPacket extends RowDataPacket {
   divisionId: number | null;
   divisionName: string | null;
   panelId: number | null;
+  findingId?: string | null;
   panelName: string | null;
   componentName: string | null;
   sectionName: string | null;
+  workDescription: string | null;
   taskCategory: string;
   prerequisiteCoreId: string | null;
   refWoId: string | null;
@@ -42,9 +50,11 @@ interface CountdownBoardRowPacket extends RowDataPacket {
   jobTypeName: string | null;
   targetHoursInitial: number;
   timeExtensionHours: number;
+  timeReductionHours: number;
   targetHoursRevised: number;
   totalActualHours: number;
   remainingHours: number;
+  overrunHours: number;
   actualProgressPercent: number;
   status: string;
   extensionRequestStatus: "REQUESTED" | "MO_REVIEW" | "APPROVED" | "REJECTED" | null;
@@ -67,9 +77,11 @@ interface CountdownDetailRowPacket extends RowDataPacket {
   divisionId: number | null;
   divisionName: string | null;
   panelId: number | null;
+  findingId?: string | null;
   panelName: string | null;
   componentName: string | null;
   sectionName: string | null;
+  workDescription: string | null;
   taskCategory: string;
   prerequisiteCoreId: string | null;
   refWoId: string | null;
@@ -85,9 +97,11 @@ interface CountdownDetailRowPacket extends RowDataPacket {
   jobTypeName: string | null;
   targetHoursInitial: number;
   timeExtensionHours: number;
+  timeReductionHours: number;
   targetHoursRevised: number;
   totalActualHours: number;
   remainingHours: number;
+  overrunHours: number;
   actualProgressPercent: number;
   status: string;
   extensionRequestStatus: "REQUESTED" | "MO_REVIEW" | "APPROVED" | "REJECTED" | null;
@@ -109,10 +123,14 @@ interface CountdownEntryRowPacket extends RowDataPacket {
   employeeId: string | null;
   employeeName: string;
   employeeRole: string | null;
+  employeeGrade: string | null;
+  instruction: string | null;
+  planNotes: string | null;
   workDate: string;
   startTime: string;
   finishTime: string;
   billedHours: number | null;
+  rawDurationHours?: number | null;
   progressPercent: number;
   taskStatus: string;
   dailyNotes: string | null;
@@ -126,6 +144,13 @@ interface CountdownEntryPhotoRowPacket extends RowDataPacket {
   caption: string | null;
   uploader: string | null;
   time: string;
+}
+
+interface CountdownRevisionHistoryRowPacket extends RowDataPacket,
+  Omit<CountdownRevisionHistoryEntry, "oldTargetHours" | "newTargetHours" | "deltaHours"> {
+  oldTargetHours: number | string | null;
+  newTargetHours: number | string | null;
+  deltaHours: number | string | null;
 }
 
 interface CountdownMetaRowPacket extends RowDataPacket {
@@ -306,6 +331,35 @@ const NUMERIC_FILTER_OPERATORS: Partial<Record<GridFilter["operator"], string>> 
   lte: "<=",
 };
 
+const COUNTDOWN_REVISION_STATUS_SQL = `CASE
+  WHEN cr.approval_status = 'REQUESTED' AND cr.reference_type = 'MO_REVIEW' THEN 'MO_REVIEW'
+  ELSE cr.approval_status
+END`;
+
+const LATEST_COUNTDOWN_REVISION_STATUS_SQL = `(
+  SELECT ${COUNTDOWN_REVISION_STATUS_SQL}
+  FROM sm_jobdesc_countdown_revisions cr
+  WHERE cr.countdown_id = cd.id
+  ORDER BY cr.created_at DESC, cr.id DESC
+  LIMIT 1
+)`;
+
+const COUNTDOWN_VALUE_COLUMNS: Record<string, string> = {
+  unitName: "c.unit_name", componentName: "mp.component_name", panelName: "COALESCE(mp.panel_name, mp.name_part)",
+  divisionName: "sd.name", jobTypeName: "COALESCE(mjt.job_name, cd.work_description)", picName: "COALESCE(pic.full_name, cd.pic_plan)",
+  sectionName: "mp.panel_name", requiredGrade: "cd.required_grade", taskCategory: "cd.task_category",
+  status: "COALESCE(cd.status, 'PLAN')", startDate: "DATE_FORMAT(cd.start_date, '%Y-%m-%d')", deadlineDate: "DATE_FORMAT(cd.deadline_date, '%Y-%m-%d')",
+  targetHoursRevised: "ROUND(COALESCE(cd.target_hours, cd.target_hours_initial, 0), 2)", totalActualHours: "ROUND(COALESCE(cd.total_actual_hours, 0), 2)",
+  remainingHours: "ROUND(GREATEST(COALESCE(cd.remaining_hours, COALESCE(cd.target_hours, cd.target_hours_initial, 0) - COALESCE(cd.total_actual_hours, 0)), 0), 2)",
+  actualProgressPercent: "ROUND(COALESCE(cd.actual_progress_percent, 0), 2)",
+};
+const COUNTDOWN_NUMBER_VALUE_FIELDS = new Set(["targetHoursRevised", "totalActualHours", "remainingHours", "actualProgressPercent"]);
+function countdownValueExpression(field: string): string {
+  const column = COUNTDOWN_VALUE_COLUMNS[field];
+  if (typeof column !== "string") throw new Error("INVALID_FILTER_FIELD");
+  return COUNTDOWN_NUMBER_VALUE_FIELDS.has(field) ? column : `UPPER(COALESCE(CAST(${column} AS CHAR), ''))`;
+}
+
 function buildFilterClauses(query: CountdownGridQuery, params: unknown[]): string[] {
   const clauses: string[] = [];
   // Unit dan divisi bisa dikirim beberapa kali (scope KP/KD), jadi digabung sebagai OR.
@@ -314,14 +368,14 @@ function buildFilterClauses(query: CountdownGridQuery, params: unknown[]): strin
   const hourColumns: Record<string, string> = {
     targetHoursRevised: "ROUND(COALESCE(cd.target_hours, cd.target_hours_initial, 0), 2)",
     totalActualHours: "ROUND(COALESCE(cd.total_actual_hours, 0), 2)",
-    remainingHours: "ROUND(COALESCE(cd.remaining_hours, GREATEST(COALESCE(cd.target_hours, cd.target_hours_initial, 0) - COALESCE(cd.total_actual_hours, 0), 0)), 2)",
+    remainingHours: "ROUND(GREATEST(COALESCE(cd.remaining_hours, COALESCE(cd.target_hours, cd.target_hours_initial, 0) - COALESCE(cd.total_actual_hours, 0)), 0), 2)",
   };
   const textColumns: Record<string, string> = {
     unitName: "c.unit_name",
     componentName: "COALESCE(mp.component_name, '')",
     panelName: "COALESCE(mp.panel_name, mp.name_part, '')",
     divisionName: "COALESCE(sd.name, '')",
-    jobTypeName: "COALESCE(mjt.job_name, cd.section_name, '')",
+    jobTypeName: "COALESCE(mjt.job_name, cd.work_description, '')",
     picName: "COALESCE(pic.full_name, cd.pic_plan, '')",
     requiredGrade: "COALESCE(cd.required_grade, '')",
     startDate: "DATE_FORMAT(cd.start_date, '%Y-%m-%d')",
@@ -335,7 +389,7 @@ function buildFilterClauses(query: CountdownGridQuery, params: unknown[]): strin
     const fields = [
       ...(query.filters.some((filter) => filter.field === "unitId") ? [] : ["c.unit_name", "cd.car_id"]),
       "COALESCE(c.customer_name, '')",
-      "COALESCE(cd.section_name, '')",
+      "COALESCE(cd.work_description, '')",
       "COALESCE(mp.component_name, '')",
       "COALESCE(mp.panel_name, '')",
       "COALESCE(mp.name_part, '')",
@@ -368,6 +422,26 @@ function buildFilterClauses(query: CountdownGridQuery, params: unknown[]): strin
   }
 
   for (const filter of query.filters) {
+    if (filter.operator === "in" || filter.operator === "notIn") {
+      const values = JSON.parse(filter.value) as string[];
+      const expression = countdownValueExpression(filter.field);
+      if (values.length === 0) { clauses.push(filter.operator === "in" ? "1 = 0" : "1 = 1"); continue; }
+      const selected = COUNTDOWN_NUMBER_VALUE_FIELDS.has(filter.field) ? values.map(Number) : values.map(value => value.toLocaleUpperCase("id-ID"));
+      if (selected.some(value => typeof value === "number" && !Number.isFinite(value))) { clauses.push("1 = 0"); continue; }
+      clauses.push(`${expression} ${filter.operator === "in" ? "IN" : "NOT IN"} (${values.map(() => "?").join(", ")})`);
+      params.push(...selected);
+      continue;
+    }
+    if (filter.field === "extensionRequestStatus") {
+      const operator = filter.operator === "contains" ? "LIKE" : NUMERIC_FILTER_OPERATORS[filter.operator];
+      if (operator) {
+        clauses.push(`${LATEST_COUNTDOWN_REVISION_STATUS_SQL} ${operator} ?${filter.operator === "contains" ? " ESCAPE '!'" : ""}`);
+        params.push(filter.operator === "contains"
+          ? `%${filter.value.replaceAll("!", "!!").replaceAll("%", "!%").replaceAll("_", "!_")}%`
+          : filter.value);
+      }
+      continue;
+    }
     if (filter.operator === "contains" && textColumns[filter.field]) {
       const value = filter.field === "status" ? filter.value.replaceAll("_", " ") : filter.value;
       clauses.push(`${textColumns[filter.field]} LIKE ? ESCAPE '!'`);
@@ -416,7 +490,7 @@ function buildFilterClauses(query: CountdownGridQuery, params: unknown[]): strin
     }
 
     if (filter.field === "sectionName") {
-      clauses.push("cd.section_name LIKE ?");
+      clauses.push("mp.panel_name LIKE ?");
       params.push(`%${filter.value}%`);
       continue;
     }
@@ -579,7 +653,7 @@ function buildOrderBy(sortBy: CountdownGridQuery["sortBy"], direction: "asc" | "
     totalActualHours: "totalActualHours",
     startDate: "cd.start_date",
     divisionName: "sd.name",
-    sectionName: "cd.section_name",
+    sectionName: "mp.panel_name",
     taskCategory: "cd.task_category",
     status: "cd.status",
     deadlineDate: "cd.deadline_date",
@@ -595,7 +669,7 @@ function countdownFromSql(): string {
     FROM sm_jobdesc_countdown cd
     JOIN cars c ON c.id = cd.car_id
     LEFT JOIN sm_divisi sd ON sd.id = cd.division_id
-    LEFT JOIN master_panels mp ON mp.id = cd.panel_id
+    LEFT JOIN master_panels mp ON mp.id = cd.panel_id AND (mp.car_id IS NULL OR mp.car_id = cd.car_id)
     LEFT JOIN master_job_types mjt ON mjt.id = cd.job_type_id
     LEFT JOIN (
       SELECT car_id, MAX(kp_id) AS kp_id, MAX(kd_id) AS kd_id
@@ -619,9 +693,11 @@ function countdownSelectSql(): string {
       cd.division_id AS divisionId,
       sd.name AS divisionName,
       cd.panel_id AS panelId,
-      COALESCE(mp.panel_name, mp.name_part) AS panelName,
+      cd.finding_id AS findingId,
+      COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
       NULLIF(TRIM(mp.component_name), '') AS componentName,
-      cd.section_name AS sectionName,
+      mp.panel_name AS sectionName,
+      cd.work_description AS workDescription,
       cd.task_category AS taskCategory,
       cd.prerequisite_core_id AS prerequisiteCoreId,
       cd.ref_taks_id AS refWoId,
@@ -634,28 +710,38 @@ function countdownSelectSql(): string {
       cd.temuan_awal AS temuanAwal,
       cd.keterangan AS keterangan,
       cd.job_type_id AS jobTypeId,
-      COALESCE(mjt.job_name, cd.section_name) AS jobTypeName,
+      mjt.job_name AS jobTypeName,
       ROUND(COALESCE(cd.target_hours_initial, 0), 2) AS targetHoursInitial,
-      0 AS timeExtensionHours,
-      ROUND(COALESCE(cd.target_hours, cd.target_hours_initial, 0), 2) AS targetHoursRevised,
-      ROUND(COALESCE(cd.total_actual_hours, 0), 2) AS totalActualHours,
-      ROUND(COALESCE(cd.remaining_hours, GREATEST(COALESCE(cd.target_hours, cd.target_hours_initial, 0) - COALESCE(cd.total_actual_hours, 0), 0)), 2) AS remainingHours,
-      ROUND(COALESCE(cd.actual_progress_percent, 0), 2) AS actualProgressPercent,
-      COALESCE(cd.status, 'PLAN') AS status,
-      (
-        SELECT cr.approval_status
+      ROUND(COALESCE((
+        SELECT SUM(cr.delta_hours)
         FROM sm_jobdesc_countdown_revisions cr
         WHERE cr.countdown_id = cd.id
-        ORDER BY cr.created_at DESC, cr.id DESC
-        LIMIT 1
-      ) AS extensionRequestStatus,
+          AND cr.approval_status = 'APPROVED'
+          AND cr.revision_type = 'EXTENSION'
+          AND cr.delta_hours > 0
+      ), 0), 2) AS timeExtensionHours,
       ROUND(COALESCE((
+        SELECT SUM(ABS(cr.delta_hours))
+        FROM sm_jobdesc_countdown_revisions cr
+        WHERE cr.countdown_id = cd.id
+          AND cr.approval_status = 'APPROVED'
+          AND cr.revision_type = 'REDUCTION'
+          AND cr.delta_hours < 0
+      ), 0), 2) AS timeReductionHours,
+      ROUND(COALESCE(cd.target_hours, cd.target_hours_initial, 0), 2) AS targetHoursRevised,
+      ROUND(COALESCE(cd.total_actual_hours, 0), 2) AS totalActualHours,
+      ROUND(GREATEST(COALESCE(cd.remaining_hours, COALESCE(cd.target_hours, cd.target_hours_initial, 0) - COALESCE(cd.total_actual_hours, 0)), 0), 2) AS remainingHours,
+      ROUND(GREATEST(COALESCE(cd.total_actual_hours, 0) - COALESCE(cd.target_hours, cd.target_hours_initial, 0), 0), 2) AS overrunHours,
+      ROUND(COALESCE(cd.actual_progress_percent, 0), 2) AS actualProgressPercent,
+      COALESCE(cd.status, 'PLAN') AS status,
+      ${LATEST_COUNTDOWN_REVISION_STATUS_SQL} AS extensionRequestStatus,
+      ROUND(GREATEST(COALESCE((
         SELECT cr.delta_hours
         FROM sm_jobdesc_countdown_revisions cr
         WHERE cr.countdown_id = cd.id
         ORDER BY cr.created_at DESC, cr.id DESC
         LIMIT 1
-      ), 0), 2) AS requestedExtensionHours,
+      ), 0), 0), 2) AS requestedExtensionHours,
       DATE_FORMAT((
         SELECT cr.new_deadline_date
         FROM sm_jobdesc_countdown_revisions cr
@@ -697,9 +783,11 @@ function mapCountdownBoardRow(row: CountdownBoardRowPacket): CountdownBoardRow {
     divisionId: row.divisionId,
     divisionName: row.divisionName,
     panelId: row.panelId,
+    findingId: row.findingId ?? null,
     panelName: row.panelName,
     componentName: row.componentName ?? null,
     sectionName: row.sectionName,
+    workDescription: row.workDescription ?? null,
     taskCategory: row.taskCategory,
     prerequisiteCoreId: row.prerequisiteCoreId,
     refWoId: row.refWoId,
@@ -715,14 +803,16 @@ function mapCountdownBoardRow(row: CountdownBoardRowPacket): CountdownBoardRow {
     jobTypeName: row.jobTypeName,
     targetHoursInitial: Number(row.targetHoursInitial ?? 0),
     timeExtensionHours: Number(row.timeExtensionHours ?? 0),
+    timeReductionHours: Number(row.timeReductionHours ?? 0),
     targetHoursRevised: Number(row.targetHoursRevised ?? 0),
     totalActualHours: Number(row.totalActualHours ?? 0),
-    remainingHours: Number(row.remainingHours ?? 0),
-    workdayAlias: _build_workday_alias(Number(row.remainingHours ?? 0)),
+    remainingHours: Math.max(Number(row.remainingHours ?? 0), 0),
+    overrunHours: Number(row.overrunHours ?? 0),
+    workdayAlias: _build_workday_alias(Math.max(Number(row.remainingHours ?? 0), 0)),
     actualProgressPercent: Number(row.actualProgressPercent ?? 0),
     status: row.status,
     extensionRequestStatus: row.extensionRequestStatus,
-    requestedExtensionHours: Number(row.requestedExtensionHours ?? 0),
+    requestedExtensionHours: Math.max(Number(row.requestedExtensionHours ?? 0), 0),
     requestedDeadline: row.requestedDeadline,
     revisionReason: row.revisionReason,
     countRevision: Number(row.countRevision ?? 0),
@@ -738,6 +828,8 @@ function mapCountdownDetailRow(
   row: CountdownDetailRowPacket,
   details: CountdownEntryRowPacket[],
   photos: CountdownEntryPhotoRowPacket[],
+  revisions: CountdownRevisionHistoryRowPacket[],
+  workSteps: NonNullable<CountdownDetail["workSteps"]> = [],
 ): CountdownDetail {
   const photosByActualId = new Map<string, CountdownEntryPhotoRowPacket[]>();
   for (const photo of photos) {
@@ -745,17 +837,29 @@ function mapCountdownDetailRow(
   }
   return {
     ...mapCountdownBoardRow(row),
+    workSteps,
+    revisionHistory: revisions.map((revision) => ({
+      ...revision,
+      createdAt: revision.createdAt == null ? "" : new Date(Number(revision.createdAt)).toISOString(),
+      oldTargetHours: revision.oldTargetHours == null ? null : Number(revision.oldTargetHours),
+      newTargetHours: revision.newTargetHours == null ? null : Number(revision.newTargetHours),
+      deltaHours: revision.deltaHours == null ? null : Number(revision.deltaHours),
+    })),
     details: details.map((detail) => ({
       detailId: detail.detailId,
       actualId: detail.actualId,
       entryType: detail.entryType,
       employeeId: detail.employeeId,
       employeeName: detail.employeeName,
-      employeeRole: detail.employeeRole,
+      employeeRole: detail.employeeGrade ?? null,
+      employeeGrade: detail.employeeGrade ?? null,
+      instruction: detail.instruction ?? null,
+      planNotes: detail.planNotes ?? null,
       workDate: detail.workDate,
       startTime: detail.startTime,
       finishTime: detail.finishTime,
       billedHours: detail.billedHours === null || detail.billedHours === undefined ? null : Number(detail.billedHours),
+      rawDurationHours: detail.rawDurationHours == null ? null : Number(detail.rawDurationHours),
       progressPercent: Number(detail.progressPercent ?? 0),
       taskStatus: detail.taskStatus,
       dailyNotes: detail.dailyNotes,
@@ -769,6 +873,18 @@ function mapCountdownDetailRow(
       })) ?? [],
     })),
   };
+}
+
+async function saveCountdownWorkSteps(connection: PoolConnection, countdownId: string, steps: CountdownCreateRequest["workSteps"]) {
+  if (steps === undefined) return;
+  if (steps.length > 100 || steps.some(step => !step.instruction.trim() || step.instruction.length > 2000)) {
+    throw new Error("COUNTDOWN_WORK_STEPS_INVALID");
+  }
+  await connection.execute("DELETE FROM sm_countdown_work_steps WHERE countdown_id = ?", [countdownId]);
+  for (const [index, step] of steps.entries()) {
+    await connection.execute("INSERT INTO sm_countdown_work_steps (countdown_id, `position`, instruction) VALUES (?, ?, ?)",
+      [countdownId, index + 1, step.instruction.trim()]);
+  }
 }
 
 function mapImportIssue(rowNumber: number, field: string, message: string, value: unknown) {
@@ -881,8 +997,9 @@ interface NormalizedCountdownMutationInput {
   carId: string;
   divisionId: number;
   panelId: number | null;
+  findingId?: string | null;
   taskCategory: "MAIN" | "ADDITIONAL" | "WO" | "WOV";
-  sectionName: string;
+  workDescription: string | null;
   jobTypeId: string | null;
   targetHoursInitial: number;
   startDate: string | null;
@@ -1017,7 +1134,7 @@ async function normalizeAndValidateCountdownMutation(
   const taskCategory = toStringValue(
     input.taskCategory ?? "ADDITIONAL",
   ).toUpperCase();
-  const sectionName = toStringValue(input.sectionName);
+  const workDescription = input.workDescription === undefined ? null : (input.workDescription?.trim() ?? null);
   const jobTypeId = toNullableString(input.jobTypeId);
   const targetHoursInitial = toNumber(
     input.targetHoursInitial,
@@ -1031,7 +1148,7 @@ async function normalizeAndValidateCountdownMutation(
   const requiredGrade = toNullableString(input.requiredGrade);
   const note = toNullableString(input.note);
   const temuanAwal = toNullableString(input.temuanAwal);
-  // `note` dan `keterangan` memakai kolom yang sama (cd.keterangan); keterangan menang bila keduanya diisi.
+  // Legacy note is an alias for member notes, never the work description.
   const keterangan = toNullableString(input.keterangan) ?? note;
   const status = toStringValue(input.status ?? "PLAN").toUpperCase();
 
@@ -1043,9 +1160,6 @@ async function normalizeAndValidateCountdownMutation(
     throw new Error("COUNTDOWN_DIVISION_REQUIRED");
   }
 
-  if (!sectionName) {
-    throw new Error("COUNTDOWN_SECTION_REQUIRED");
-  }
 
   if (!Number.isFinite(targetHoursInitial) || targetHoursInitial < 0) {
     throw new Error("COUNTDOWN_TARGET_HOURS_INVALID");
@@ -1115,6 +1229,13 @@ async function normalizeAndValidateCountdownMutation(
   }
 
   const workDivisionId = await resolveWorkDivisionId(connection, divisionId);
+  if (input.findingId) {
+    const [findings] = await connection.query<RowDataPacket[]>(
+      "SELECT f.id FROM sm_panel_findings f LEFT JOIN sm_divisi d ON d.id=f.division_id WHERE f.id=? AND f.master_panel_id=? AND (f.division_id IS NULL OR COALESCE(d.parent_id,d.id)=?) LIMIT 1",
+      [input.findingId, panelId, workDivisionId]);
+    if (!findings.length) throw new Error("COUNTDOWN_FINDING_INVALID");
+  }
+
 
   if (prerequisiteCoreId) {
     const prerequisiteExists = await checkExists(
@@ -1142,8 +1263,9 @@ async function normalizeAndValidateCountdownMutation(
     carId,
     divisionId: workDivisionId,
     panelId,
+    findingId: input.findingId ?? null,
     taskCategory: taskCategory as NormalizedCountdownMutationInput["taskCategory"],
-    sectionName,
+    workDescription,
     jobTypeId,
     targetHoursInitial,
     startDate,
@@ -1175,12 +1297,32 @@ export interface CountdownDownloadQuery {
   unitId: string;
   divisionId?: string;
   status?: string;
+  taskCategory?: string;
 }
 
 export class CountdownRepository {
   constructor(
     private readonly poolFactory: () => Pool = getMySqlPool,
+    private readonly transactionEnv?: TransactionEnv,
   ) {}
+
+  async findCountdownFilterValues(params: CountdownBoardParams & { field: string; valueSearch: string }): Promise<{ values: Array<{ value: string; label: string }> }> {
+    const expression = countdownValueExpression(params.field);
+    const whereParams: unknown[] = [];
+    const clauses = [buildScopeWhereClause(params.scope, params.employeeId, whereParams), ...buildFilterClauses(params.query, whereParams)].filter(Boolean);
+    if (params.valueSearch) {
+      const duration = params.field !== "actualProgressPercent" && COUNTDOWN_NUMBER_VALUE_FIELDS.has(params.field) && /^(\d+):([0-5]\d)$/u.exec(params.valueSearch);
+      const search = duration ? String(Number(duration[1]) + Number(duration[2]) / 60) : params.valueSearch;
+      const searchExpression = params.field === "status" ? `REPLACE(${expression}, '_', ' ')` : expression;
+      clauses.push(`CAST(${searchExpression} AS CHAR) LIKE ? ESCAPE '!'`);
+      whereParams.push(`%${search.replaceAll("!", "!!").replaceAll("%", "!%").replaceAll("_", "!_")}%`);
+    }
+    const [rows] = await this.poolFactory().query<Array<RowDataPacket & { value: string | number }>>(`SELECT DISTINCT ${expression} AS value ${countdownFromSql()} ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""} ORDER BY value`, whereParams);
+    return { values: rows.map(row => {
+      const value = COUNTDOWN_NUMBER_VALUE_FIELDS.has(params.field) ? String(Number(row.value)) : String(row.value ?? "");
+      return { value, label: value || "(Kosong)" };
+    }) };
+  }
 
   async findCountdownBoard(params: CountdownBoardParams): Promise<CountdownBoardListPayload> {
     const pool = this.poolFactory();
@@ -1243,6 +1385,9 @@ export class CountdownRepository {
         ...(params.query.status
           ? [{ field: "status" as const, operator: "eq" as const, value: params.query.status }]
           : []),
+        ...(params.query.taskCategory
+          ? [{ field: "taskCategory" as const, operator: "eq" as const, value: params.query.taskCategory }]
+          : []),
       ],
     };
     const clauses = [
@@ -1271,7 +1416,7 @@ export class CountdownRepository {
 
     const scopeClause = buildScopeWhereClause(params.scope, params.employeeId, whereParams);
     if (scopeClause) {
-      whereClauses.unshift(scopeClause);
+      whereClauses.push(scopeClause);
     }
 
     const [rows] = await pool.query<CountdownDetailRowPacket[]>(
@@ -1296,16 +1441,22 @@ export class CountdownRepository {
           detail.entry_type AS entryType,
           detail.employee_id AS employeeId,
           detail.employee_name AS employeeName,
-          detail.employee_role AS employeeRole,
+          NULLIF(TRIM(employee.grade), '') AS employeeRole,
+          NULLIF(TRIM(employee.grade), '') AS employeeGrade,
+          NULLIF(TRIM(plan.jobdescription), '') AS instruction,
+          NULLIF(TRIM(plan.note), '') AS planNotes,
           DATE_FORMAT(detail.work_date, '%Y-%m-%d') AS workDate,
           TIME_FORMAT(detail.start_time, '%H:%i') AS startTime,
           TIME_FORMAT(detail.finish_time, '%H:%i') AS finishTime,
           ROUND(detail.billed_hours, 2) AS billedHours,
+          COALESCE(actual.duration_hours, detail.raw_duration_hours) AS rawDurationHours,
           ROUND(COALESCE(detail.progress_percent, 0), 2) AS progressPercent,
           detail.task_status AS taskStatus,
           NULLIF(TRIM(actual.daily_notes), '') AS dailyNotes
         FROM sm_jobdesc_countdown_detail detail
         LEFT JOIN sm_jobdesc_actual actual ON actual.id = detail.ref_actual_id
+        LEFT JOIN sm_jobdesc_plan plan ON plan.id = actual.plandaily_id
+        LEFT JOIN sm_employee employee ON employee.employee_id = COALESCE(detail.employee_id, plan.assigned_user_id)
         WHERE detail.countdown_id = ?
         ORDER BY detail.work_date DESC, detail.start_time DESC
       `,
@@ -1358,7 +1509,41 @@ export class CountdownRepository {
       [params.countdownId, params.countdownId],
     );
 
-    return mapCountdownDetailRow(summary, detailRows, photoRows);
+    const [revisionRows] = await pool.query<CountdownRevisionHistoryRowPacket[]>(
+      `
+        SELECT
+          CAST(cr.id AS CHAR) AS revisionId,
+          cr.countdown_id AS countdownId,
+          cr.revision_type AS revisionType,
+          cr.reason_code AS reasonCode,
+          cr.old_target_hours AS oldTargetHours,
+          cr.new_target_hours AS newTargetHours,
+          cr.delta_hours AS deltaHours,
+          DATE_FORMAT(cr.old_deadline_date, '%Y-%m-%d') AS oldDeadlineDate,
+          DATE_FORMAT(cr.new_deadline_date, '%Y-%m-%d') AS newDeadlineDate,
+          cr.reason_detail AS reasonDetail,
+          cr.changed_by AS changedBy,
+          employee.full_name AS employeeName,
+          CAST(UNIX_TIMESTAMP(cr.created_at) * 1000 AS CHAR) AS createdAt,
+          cr.reference_type AS referenceType,
+          cr.reference_id AS referenceId,
+          cr.approval_status AS approvalStatus,
+          ${COUNTDOWN_REVISION_STATUS_SQL} AS status
+        FROM sm_jobdesc_countdown_revisions cr
+        LEFT JOIN sm_employee employee ON employee.employee_id = cr.changed_by
+        WHERE cr.countdown_id = ?
+        ORDER BY cr.created_at ASC, cr.id ASC
+      `,
+      [params.countdownId],
+    );
+
+    const [stepRows] = await pool.query<Array<RowDataPacket & { stepId: string; position: number; instruction: string }>>(
+      "SELECT CAST(id AS CHAR) AS stepId, `position`, instruction FROM sm_countdown_work_steps WHERE countdown_id = ? ORDER BY `position`, id",
+      [params.countdownId],
+    );
+    return mapCountdownDetailRow(summary, detailRows, photoRows, revisionRows, stepRows.map(step => ({
+      stepId: String(step.stepId), position: Number(step.position), instruction: step.instruction,
+    })));
   }
 
   async requestCountdownRevision(
@@ -1375,6 +1560,15 @@ export class CountdownRepository {
         throw new Error("COUNTDOWN_REVISION_ALREADY_REQUESTED");
       }
       const oldTarget = currentCountdownTarget(revision);
+      if (params.input.sourceType?.toUpperCase() === "MONITORING") {
+        if (!["PROSES", "OP", "ON_PROGRESS"].includes(revision.status.toUpperCase())) {
+          throw new Error("COUNTDOWN_MONITORING_NOT_IN_PROGRESS");
+        }
+        const [plans] = await connection.query<ValidationPacket[]>(
+          "SELECT id FROM sm_jobdesc_plan WHERE id = ? AND core_id = ? LIMIT 1",
+          [params.input.referenceId, params.countdownId]);
+        if (plans.length === 0) throw new Error("COUNTDOWN_MONITORING_CONTEXT_INVALID");
+      }
       await insertCountdownRevision(connection, {
         countdownId: params.countdownId,
         oldTargetHours: oldTarget,
@@ -1387,8 +1581,8 @@ export class CountdownRepository {
         newRequiredGrade: revision.requiredGrade,
         reasonCode: normalizeCountdownRevisionReason(params.input.reason),
         reasonDetail: params.input.reason,
-        referenceType: "COUNTDOWN_REVISION_REQUEST",
-        referenceId: params.countdownId,
+        referenceType: params.input.sourceType?.toUpperCase() === "MONITORING" ? "MONITORING_REQUEST" : "COUNTDOWN_REVISION_REQUEST",
+        referenceId: params.input.referenceId ?? params.countdownId,
         changedBy: params.employeeId,
         approvalStatus: "REQUESTED",
       });
@@ -1412,7 +1606,7 @@ export class CountdownRepository {
       if (revision.extensionRequestStatus !== "REQUESTED" && !(params.isMo && revision.extensionRequestStatus === "MO_REVIEW")) {
         throw new Error("COUNTDOWN_REVISION_STATUS_INVALID");
       }
-      if (!params.isMo && !params.scope.canViewAllUnits && !await this.isActiveCountdownKp(connection, revision.carId, params.employeeId)) {
+      if (params.isMo && !params.scope.canViewAllUnits) {
         throw new Error("COUNTDOWN_REVISION_FORBIDDEN");
       }
 
@@ -1437,6 +1631,16 @@ export class CountdownRepository {
         }
 
         if (nextStatus === "MO_REVIEW") {
+          await insertCountdownRevision(connection, {
+            countdownId: params.countdownId,
+            oldTargetHours: currentCountdownTarget(revision), newTargetHours: target,
+            oldDeadlineDate: revision.deadlineDate, newDeadlineDate: params.input.approvedDeadline,
+            oldPicPlan: revision.picPlan, newPicPlan: revision.picPlan,
+            oldRequiredGrade: revision.requiredGrade, newRequiredGrade: revision.requiredGrade,
+            reasonCode: normalizeCountdownRevisionReason(revision.revisionReason), reasonDetail: revision.revisionReason,
+            referenceType: "MO_REVIEW", referenceId: params.countdownId,
+            changedBy: params.employeeId, approvalStatus: "REQUESTED",
+          });
         } else {
           if (params.isMo) {
             const [budgetUpdate] = await connection.execute<ResultSetHeader>(
@@ -1506,6 +1710,67 @@ export class CountdownRepository {
     }
   }
 
+  async reduceCountdownTarget(params: ScopeParams & {
+    countdownId: string;
+    input: CountdownTargetReduction;
+    beforeWrite?: () => Promise<number | void>;
+  }): Promise<CountdownTargetReductionResult> {
+    const connection = await this.poolFactory().getConnection();
+    try {
+      await connection.beginTransaction();
+      const current = await this.lockRevision(connection, params);
+      const { input } = params;
+      const referenceType = input.plan ? "JOB_PLAN_TARGET_REDUCTION" : "COUNTDOWN_TARGET_REDUCTION";
+      const target = (input.expectedActualMinutes + input.remainingMinutes) / 60;
+      const [events] = await connection.query<Array<RowDataPacket & {
+        oldTarget: number; newTarget: number; actor: string; reason: string; referenceType: string;
+      }>>(`SELECT old_target_hours AS oldTarget, new_target_hours AS newTarget,
+                 changed_by AS actor, reason_detail AS reason, reference_type AS referenceType
+          FROM sm_jobdesc_countdown_revisions
+          WHERE countdown_id = ? AND reference_id = ?
+            AND reference_type IN ('COUNTDOWN_TARGET_REDUCTION', 'JOB_PLAN_TARGET_REDUCTION')
+          ORDER BY id DESC LIMIT 1`, [params.countdownId, input.commandId]);
+      if (events[0]) {
+        const event = events[0];
+        if (event.actor !== params.employeeId || event.reason !== input.reason || event.referenceType !== referenceType
+          || Math.round(Number(event.oldTarget) * 60) !== input.expectedTargetMinutes
+          || Math.round(Number(event.newTarget) * 60) !== input.expectedActualMinutes + input.remainingMinutes) throw new Error("COUNTDOWN_COMMAND_CONFLICT");
+        const planVersion = await params.beforeWrite?.();
+        await connection.commit();
+        const currentTarget = Number(currentCountdownTarget(current) ?? 0);
+        return { countdownId: params.countdownId, targetHours: currentTarget,
+          remainingHours: Math.max(0, currentTarget - Number(current.totalActualHours)),
+          ...(typeof planVersion === "number" ? { planVersion } : {}), reused: true };
+      }
+      if (!["PLAN", "PROSES"].includes(current.status)) throw new Error("COUNTDOWN_REVISION_STATUS_INVALID");
+      if (["REQUESTED", "MO_REVIEW"].includes(current.extensionRequestStatus ?? "")) throw new Error("COUNTDOWN_REVISION_ALREADY_REQUESTED");
+      const oldTarget = Number(currentCountdownTarget(current) ?? 0);
+      if (Math.round(oldTarget * 60) !== input.expectedTargetMinutes || Math.round(Number(current.totalActualHours) * 60) !== input.expectedActualMinutes) throw new Error("COUNTDOWN_STALE_TARGET");
+      if (target < Number(current.totalActualHours) - 0.005 || target >= oldTarget) throw new Error("COUNTDOWN_REDUCTION_INVALID");
+      const planVersion = await params.beforeWrite?.();
+      await connection.execute(`UPDATE sm_jobdesc_countdown
+        SET target_hours = ?, remaining_hours = GREATEST(? - COALESCE(total_actual_hours, 0), 0),
+            user_update = ?, updated_at = NOW() WHERE id = ?`, [target, target, params.employeeId, params.countdownId]);
+      await insertCountdownRevision(connection, {
+        countdownId: params.countdownId, oldTargetHours: oldTarget, newTargetHours: target,
+        oldDeadlineDate: current.deadlineDate, newDeadlineDate: current.deadlineDate,
+        oldPicPlan: current.picPlan, newPicPlan: current.picPlan,
+        oldRequiredGrade: current.requiredGrade, newRequiredGrade: current.requiredGrade,
+        reasonCode: "SCOPE_REDUCED", reasonDetail: input.reason, referenceType,
+        referenceId: input.commandId, changedBy: params.employeeId,
+      });
+      await connection.commit();
+      return { countdownId: params.countdownId, targetHours: target,
+        remainingHours: Math.max(0, target - Number(current.totalActualHours)),
+        ...(typeof planVersion === "number" ? { planVersion } : {}), reused: false };
+    } catch (error) {
+      await connection.rollback();
+      throw error;
+    } finally {
+      connection.release();
+    }
+  }
+
   private async lockRevision(
     connection: PoolConnection,
     params: ScopeParams & { countdownId: string },
@@ -1519,7 +1784,8 @@ export class CountdownRepository {
               pic_plan AS picPlan,
               required_grade AS requiredGrade,
               (
-                SELECT cr.approval_status
+                SELECT CASE WHEN cr.approval_status = 'REQUESTED' AND cr.reference_type = 'MO_REVIEW'
+                            THEN 'MO_REVIEW' ELSE cr.approval_status END
                 FROM sm_jobdesc_countdown_revisions cr
                 WHERE cr.countdown_id = sm_jobdesc_countdown.id
                 ORDER BY cr.created_at DESC, cr.id DESC
@@ -1541,31 +1807,6 @@ export class CountdownRepository {
       throw new Error("SCOPE_FORBIDDEN");
     }
     return revision;
-  }
-
-  async isCountdownKp(countdownId: string, employeeId: string): Promise<boolean> {
-    const [rows] = await this.poolFactory().query<ValidationPacket[]>(
-      `SELECT cpa.car_id AS id
-       FROM sm_jobdesc_countdown cd
-       JOIN car_project_assignment cpa ON cpa.car_id = cd.car_id
-       WHERE cd.id = ? AND cpa.kp_id = ? AND cpa.ended_at IS NULL
-       LIMIT 1`,
-      [countdownId, employeeId],
-    );
-    return rows.length > 0;
-  }
-
-  private async isActiveCountdownKp(
-    connection: PoolConnection,
-    carId: string,
-    employeeId: string,
-  ): Promise<boolean> {
-    const [rows] = await connection.query<ValidationPacket[]>(
-      `SELECT car_id AS id FROM car_project_assignment
-       WHERE car_id = ? AND kp_id = ? AND ended_at IS NULL LIMIT 1`,
-      [carId, employeeId],
-    );
-    return rows.length > 0;
   }
 
   async listFilterReferences(params: ScopeParams): Promise<CountdownReferenceOptions> {
@@ -1702,14 +1943,11 @@ export class CountdownRepository {
     };
   }
 
-  async createCountdown(
+  private async insertCountdown(
+    connection: PoolConnection,
     params: ScopeParams,
     input: CountdownCreateRequest,
-  ): Promise<CountdownDetail> {
-    const connection = await this.poolFactory().getConnection();
-
-    try {
-      await connection.beginTransaction();
+  ): Promise<string> {
       await assertUnitAcceptsNewWork(connection, input.carId);
       const normalized = await normalizeAndValidateCountdownMutation(connection, params, input);
       const countdownId = randomUUID();
@@ -1727,7 +1965,8 @@ export class CountdownRepository {
             ref_taks_id,
             prerequisite_core_id,
             panel_id,
-            section_name,
+            finding_id,
+            work_description,
             job_type_id,
             target_hours_initial,
             target_hours,
@@ -1748,7 +1987,7 @@ export class CountdownRepository {
             temuan_awal,
             keterangan,
             last_qc_level
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL)
         `,
         [
           countdownId,
@@ -1758,7 +1997,8 @@ export class CountdownRepository {
           normalized.refWoId,
           normalized.prerequisiteCoreId,
           normalized.panelId,
-          normalized.sectionName,
+          normalized.findingId ?? null,
+          normalized.workDescription,
           normalized.jobTypeId,
           normalized.targetHoursInitial,
           targetHoursRevised,
@@ -1776,6 +2016,15 @@ export class CountdownRepository {
         ],
       );
 
+      await saveCountdownWorkSteps(connection, countdownId, input.workSteps);
+      return countdownId;
+  }
+
+  async createCountdown(params: ScopeParams, input: CountdownCreateRequest): Promise<CountdownDetail> {
+    const connection = await this.poolFactory().getConnection();
+    try {
+      await connection.beginTransaction();
+      const countdownId = await this.insertCountdown(connection, params, input);
       await connection.commit();
       const created = await this.findCountdownDetail({
         employeeId: params.employeeId,
@@ -1793,6 +2042,18 @@ export class CountdownRepository {
     } finally {
       connection.release();
     }
+  }
+
+  async createCountdownBatch(params: ScopeParams, input: CountdownBatchCreateRequest): Promise<string[]> {
+    return runBusinessTransaction(this.poolFactory(), this.transactionEnv ?? getApiEnv(), {
+      operationKey: input.operationKey,
+      businessEventKey: `countdown:batch:${params.employeeId}:${input.operationKey}`,
+      operationType: "countdown.create_batch", actorId: params.employeeId, request: { items: input.items },
+    }, async connection => {
+      const ids: string[] = [];
+      for (const item of input.items) ids.push(await this.insertCountdown(connection, params, item));
+      return ids;
+    });
   }
 
   async updateCountdown(
@@ -1847,9 +2108,13 @@ export class CountdownRepository {
       );
 
       const scopeParams: ScopeParams = params;
-      const normalized = await normalizeAndValidateCountdownMutation(connection, scopeParams, input);
+      const normalized = await normalizeAndValidateCountdownMutation(connection, scopeParams, { ...input, workDescription: input.workDescription === undefined ? existing.workDescription : input.workDescription });
       const totalActualHours = Number(existing.totalActualHours ?? 0);
-      const targetHoursRevised = normalized.targetHoursInitial;
+      const lockedTarget = lockedRows[0];
+      if (lockedTarget && Number(lockedTarget.targetHoursInitial) !== normalized.targetHoursInitial) {
+        throw new Error("COUNTDOWN_REVISION_REQUIRED");
+      }
+      const targetHoursRevised = Number(currentCountdownTarget(lockedTarget ?? { targetHoursInitial: normalized.targetHoursInitial }));
       const remainingHours = Math.max(targetHoursRevised - totalActualHours, 0);
       const actualProgressPercent =
         targetHoursRevised > 0
@@ -1866,7 +2131,8 @@ export class CountdownRepository {
             ref_taks_id = ?,
             prerequisite_core_id = ?,
             panel_id = ?,
-            section_name = ?,
+            finding_id = ?,
+            work_description = ?,
             job_type_id = ?,
             target_hours_initial = ?,
             target_hours = ?,
@@ -1890,7 +2156,8 @@ export class CountdownRepository {
           normalized.refWoId,
           normalized.prerequisiteCoreId,
           normalized.panelId,
-          normalized.sectionName,
+          normalized.findingId ?? null,
+          normalized.workDescription,
           normalized.jobTypeId,
           normalized.targetHoursInitial,
           targetHoursRevised,
@@ -1935,6 +2202,7 @@ export class CountdownRepository {
         }
       }
 
+      await saveCountdownWorkSteps(connection, countdownId, input.workSteps);
       await connection.commit();
       const updated = await this.findCountdownDetail({
         employeeId: params.employeeId,
@@ -2023,7 +2291,7 @@ export class CountdownRepository {
         const divisionId = toNumber(row.divisionId);
         const panelId = row.panelId ? toNumber(row.panelId) : null;
         const jobTypeId = row.jobTypeId ? toStringValue(row.jobTypeId) : null;
-        const sectionName = toStringValue(row.sectionName);
+        const workDescription = toNullableString(row.workDescription);
         const targetHoursInitial = toNumber(row.targetHoursInitial, NaN);
         const startDate = toIsoDate(row.startDate);
         const deadlineDate = toIsoDate(row.deadlineDate);
@@ -2031,7 +2299,7 @@ export class CountdownRepository {
         const refWoId = toNullableString(row.refWoId);
         const note = toNullableString(row.note);
         const temuanAwal = toNullableString(row.temuanAwal);
-        // Sama seperti create/update: `note` dan `keterangan` menulis ke kolom cd.keterangan.
+        // Member notes remain separate from the work description.
         const keterangan = toNullableString(row.keterangan) ?? note;
 
         if (!carId) {
@@ -2046,11 +2314,7 @@ export class CountdownRepository {
           continue;
         }
 
-        if (!sectionName) {
-          issues.push(mapImportIssue(row.rowNumber, "sectionName", "sectionName wajib diisi.", row.sectionName));
-          rejected += 1;
-          continue;
-        }
+
 
         if (!Number.isFinite(targetHoursInitial) || targetHoursInitial < 0) {
           issues.push(mapImportIssue(row.rowNumber, "targetHoursInitial", "targetHoursInitial tidak valid.", row.targetHoursInitial));
@@ -2184,7 +2448,7 @@ export class CountdownRepository {
               ref_taks_id,
               prerequisite_core_id,
               panel_id,
-              section_name,
+              work_description,
               job_type_id,
               target_hours_initial,
               target_hours,
@@ -2213,7 +2477,7 @@ export class CountdownRepository {
             refWoId,
             prerequisiteCoreId,
             panelId,
-            sectionName,
+            workDescription,
             jobTypeId,
             targetHoursInitial,
             targetHoursRevised,

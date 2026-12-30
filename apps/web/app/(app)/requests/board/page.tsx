@@ -1,56 +1,33 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { fetchCurrentUser } from "@/shared/auth/server";
-import { fetchWoGrid } from "@/shared/api/wo/wo";
-import { fetchPrGrid } from "@/shared/api/pr/pr";
-import { fetchVendorGrid } from "@/shared/api/vendor/vendor";
 import { RequestsOutstandingShell } from "@/modules/requests/components/requests-outstanding-shell";
+import { loadRequestFeeds } from "@/modules/requests/load-request-feeds";
+import { ModuleUnavailableState } from "@/shared/ui/module-unavailable-state";
 
 async function RequestsBoardPageContent() {
   const requestHeaders = await headers();
   const cookieHeader = requestHeaders.get("cookie") ?? "";
 
-  const [
-    { payload: woPayload },
-    { payload: prPayload },
-    { payload: vendorPayload },
-    { user },
-  ] = await Promise.all([
-    fetchWoGrid(cookieHeader, { limit: "100", viewMode: "active" }),
-    fetchPrGrid(cookieHeader, { limit: "100", viewMode: "active" }),
-    fetchVendorGrid(cookieHeader, { limit: "100", viewMode: "active" }),
-    fetchCurrentUser(cookieHeader),
-  ]);
+  const { user } = await fetchCurrentUser(cookieHeader);
 
   if (!user) {
     redirect("/login");
   }
 
-  const safeWoPayload = woPayload || {
-    data: [],
-    references: { units: [], divisions: [], statuses: [] },
-    summary: { pendingApproval: 0, approvedOpen: 0, urgentCount: 0 }
-  };
-
-  const safePrPayload = prPayload || {
-    data: [],
-    references: { units: [], divisions: [], statuses: [], approvalStages: [], vendors: [] },
-    summary: { pendingApproval: 0, huntingCount: 0, orderedCount: 0, criticalCount: 0 }
-  };
-
-  const safeVendorPayload = vendorPayload || {
-    data: [],
-    references: { units: [], divisions: [], statuses: [], approvalStages: [], vendors: [] },
-    summary: { pendingApproval: 0, activeVendorCount: 0, overdueCount: 0, reworkCount: 0 }
-  };
+  const feeds = await loadRequestFeeds(cookieHeader, user.permissions, "active");
+  if (!feeds.hasAccess || feeds.failures.length) {
+    return <ModuleUnavailableState module="Procurement" title={feeds.hasAccess ? "Permintaan belum dapat dimuat" : "Akses permintaan dibatasi"}
+      message={feeds.hasAccess ? `Data ${feeds.failures.map((feed) => `${feed.label} (HTTP ${feed.status})`).join(", ")} belum tersedia. Muat ulang setelah akses atau koneksi pulih.` : "Anda belum mempunyai izin membaca WO, PR, atau WOV."} />;
+  }
 
   return (
-    <RequestsOutstandingShell
+    <div className="space-y-3"><p className="text-sm text-muted-foreground">Data sesuai akses: {feeds.visibleFeeds}.</p><RequestsOutstandingShell
       user={user}
-      woPayload={safeWoPayload}
-      prPayload={safePrPayload}
-      vendorPayload={safeVendorPayload}
-    />
+      woPayload={feeds.woPayload}
+      prPayload={feeds.prPayload}
+      vendorPayload={feeds.vendorPayload}
+    /></div>
   );
 }
 

@@ -516,7 +516,7 @@ describe("units routes", () => {
     const body = await response.json();
 
     expect(response.status).toBe(200);
-    expect(body.data.clients).toEqual([{ name: "Mr. SILMY", unitCount: 1 }]);
+    expect(body.data.clients).toEqual([{ name: "MR. SILMY", unitCount: 1 }]);
   });
 
   test("allows SPF publisher to read the distinct client source", async () => {
@@ -658,6 +658,26 @@ describe("units routes", () => {
     expect(response.status).toBe(403);
   });
 
+  test("Countdown creators may add parts but cannot edit or delete existing panels", async () => {
+    const fetchHandler = createApiFetchHandler({
+      authService: createStubAuthService({ async getCurrentSession() {
+        return { ...sampleSession, user: { ...sampleUser, permissions: [permissionCodes.viewUnits, permissionCodes.unitDetailView, permissionCodes.countdownCreate] } };
+      } }),
+      unitsService: createStubUnitsService(),
+    });
+    const input = { parentId: 1, section: "Interior", name: "Anak part", category: "INTERIOR" };
+    const response = await fetchHandler(new Request("http://localhost/api/units/MB500SEL_MRSILMY/master-panels", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+    }));
+    expect(response.status).toBe(201);
+    for (const method of ["PUT", "DELETE"]) {
+      const denied = await fetchHandler(new Request("http://localhost/api/units/MB500SEL_MRSILMY/master-panels/10", {
+        method, headers: { "Content-Type": "application/json" }, ...(method === "PUT" ? { body: JSON.stringify(input) } : {}),
+      }));
+      expect(denied.status).toBe(403);
+    }
+  });
+
   test("lists unit master panels and mutates with manage permission", async () => {
     const fetchHandler = createApiFetchHandler({
       authService: createStubAuthService({
@@ -684,7 +704,7 @@ describe("units routes", () => {
     const listBody = await listResponse.json();
 
     expect(listResponse.status).toBe(200);
-    expect(listBody.data.tree[0].children[0].name).toBe("Panel Speedometer");
+    expect(listBody.data.tree[0].children[0].name).toBe("PANEL SPEEDOMETER");
 
     const createResponse = await fetchHandler(
       new Request("http://localhost/api/units/MB500SEL_MRSILMY/master-panels", {

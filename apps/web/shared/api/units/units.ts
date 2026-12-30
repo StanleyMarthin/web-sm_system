@@ -14,10 +14,6 @@ import {
 } from "@smsystem/contracts/unit";
 import { unitBomWorkspaceEnvelopeSchema } from "@smsystem/contracts/unit-bom";
 import {
-  workflowLayoutEnvelopeSchema,
-  type WorkflowLayoutPayload,
-} from "@smsystem/contracts/workflow-layout";
-import {
   unitPanelCategoryRenameEnvelopeSchema,
   unitPanelCollectionEnvelopeSchema,
   unitPanelDeleteEnvelopeSchema,
@@ -27,6 +23,7 @@ import {
   type CreateUnitPanelRequest,
   type RenameUnitPanelCategoryRequest,
   type UpdateUnitPanelRequest,
+  type UpdateUnitPanelSurveyRequest,
 } from "@smsystem/contracts/unit-panel";
 import { z } from "zod";
 import { getApiBaseUrl } from "@/shared/api/config/config";
@@ -236,68 +233,6 @@ export async function fetchUnitPanelDetail(cookieHeader: string, unitId: string,
       status: 503,
     };
   }
-}
-
-export async function fetchWorkflowLayout(
-  cookieHeader: string,
-  unitId: string,
-  scopeId: string,
-) {
-  try {
-    const response = await fetch(
-      `${getApiBaseUrl()}/api/units/${encodeURIComponent(unitId)}/workflow-layout/${encodeURIComponent(scopeId)}`,
-      buildServerOrBrowserRequestInit(cookieHeader),
-    );
-
-    if (!response.ok) {
-      return {
-        payload: null,
-        status: response.status,
-      };
-    }
-
-    return {
-      payload: workflowLayoutEnvelopeSchema.parse(await response.json()),
-      status: response.status,
-    };
-  } catch {
-    return {
-      payload: null,
-      status: 503,
-    };
-  }
-}
-
-export async function saveWorkflowLayout(
-  unitId: string,
-  scopeId: string,
-  layout: WorkflowLayoutPayload,
-) {
-  const response = await fetch(
-    `${getApiBaseUrl()}/api/units/${encodeURIComponent(unitId)}/workflow-layout/${encodeURIComponent(scopeId)}`,
-    {
-      method: "PUT",
-      credentials: "include",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(layout),
-    },
-  );
-
-  if (!response.ok) {
-    const failure = await parseFailure(response);
-    return {
-      ...failure,
-      success: false as const,
-    };
-  }
-
-  const payload = workflowLayoutEnvelopeSchema.parse(await response.json());
-  return {
-    success: true as const,
-    result: payload.data.layout,
-  };
 }
 
 export async function createUnit(input: CreateUnitRequest) {
@@ -515,6 +450,14 @@ export async function createUnitPanel(unitId: string, input: CreateUnitPanelRequ
     success: true as const,
     result: payload.data.record,
   };
+}
+
+export async function updateUnitPanelSurvey(unitId: string, panelId: number, input: UpdateUnitPanelSurveyRequest) {
+  const response = await fetch(`${getApiBaseUrl()}/api/units/${encodeURIComponent(unitId)}/master-panels/${panelId}`, {
+    method: "PATCH", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+  });
+  if (!response.ok) return { ...(await parseFailure(response)), success: false as const };
+  return { success: true as const, result: unitPanelMutationEnvelopeSchema.parse(await response.json()).data.record };
 }
 
 export async function updateUnitPanel(

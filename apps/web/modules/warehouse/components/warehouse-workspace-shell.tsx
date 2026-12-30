@@ -1,5 +1,7 @@
 "use client";
 
+import {formatDecimalQuantity} from "@/shared/format/quantity";
+
 import Image from "next/image";
 import type {
   CreateWarehouseItem,
@@ -45,11 +47,11 @@ import {
   RefreshCcw,
   Trash2,
   Upload,
-  X,
 } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useMemo, useRef, useState, useTransition } from "react";
-import { CompactDateInput, CompactDateRangeInput } from "@/shared/ui/compact";
+import { CompactDateInput, CompactDateRangeInput, SearchableSelect } from "@/shared/ui/compact";
+import { WorkspaceDialog } from "@/shared/ui/workspace-dialog";
 import { type WarehouseSectionId } from "@/modules/warehouse/config/workspace";
 import {
   approveWarehouseRequest,
@@ -69,6 +71,7 @@ import {
   storeWarehouseRequest,
   updateWarehouseStockCard,
   updateWarehouseItem,
+  updateWarehouseItemLifecycle,
   updateWarehouseStockCardPhotos,
   updateWarehouseStorageLocation,
   deleteWarehouseStorageLocation,
@@ -80,7 +83,11 @@ import { WarehouseLocationForm, type LocationFormValues } from "./forms/warehous
 import { WarehouseRequestForm, type RequestFormValues } from "./forms/warehouse-request-form";
 import { WarehouseStockCardForm, type StockCardFormValues } from "./forms/warehouse-stock-card-form";
 import { WarehouseItemForm, type WarehouseItemFormValues } from "./forms/warehouse-item-form";
+import { WarehouseItemLifecycleDialog } from "./forms/warehouse-item-lifecycle-dialog";
+import { WarehouseMasterDialog } from "./warehouse-master-dialog";
+import { createCommandIntent } from "@/shared/api/command-intent";
 import { SmartDataGrid } from "@/shared/datagrid/smart-data-grid";
+import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
 import type {
   SmartDataGridColumn,
   SmartDataGridFilterDefinition,
@@ -192,6 +199,7 @@ interface WarehouseShellProps {
       hasPrev: boolean;
     };
     state: GridQueryState;
+    references?: { warehouses: Array<{ value: string; label: string }> };
   };
   stockOpnames?: {
     rows: WarehouseStockOpnameRecord[];
@@ -315,6 +323,8 @@ function buildWarehouseItemPayload(
 ): CreateWarehouseItem {
   return {
     itemCode: optionalText(data.itemCode),
+    partNumber:optionalText(data.partNumber),trackingPolicy:data.trackingPolicy,qcRequired:data.qcRequired,returnRequired:data.returnRequired,
+    brandName:optionalText(data.brandName),specification:optionalText(data.specification),
     itemName: data.itemName.trim(),
     itemCategory: data.itemCategory,
     uom: optionalText(data.uom),
@@ -328,7 +338,9 @@ function itemToFormValues(row: WarehouseItemRecord): WarehouseItemFormValues {
     itemId: row.itemId,
     itemCode: row.itemCode ?? "",
     itemName: row.itemName,
-    itemCategory: row.itemCategory === "TOOLS" ? "TOOLS" : "BAHAN",
+    itemCategory:row.itemCategory,
+    partNumber:row.partNumber??"",trackingPolicy:row.trackingPolicy??"QUANTITY",qcRequired:row.qcRequired??false,returnRequired:row.returnRequired??false,documentVersion:row.documentVersion,
+    brandName:row.brandName??"",specification:row.specification??"",
     uom: row.uom ?? "",
     description: row.description ?? "",
     isActive: row.isActive,
@@ -450,35 +462,14 @@ function TableList({
     return <p className="text-sm text-muted-foreground dark:text-foreground/35">{emptyMessage}</p>;
   }
 
-  return (
-    <div className="overflow-x-auto border border-border dark:border-white/[0.05] bg-muted dark:bg-background">
-      <table className="min-w-full text-left text-[12px]">
-        <thead className="sticky top-0 z-10 bg-white dark:bg-card">
-          <tr className="border-b border-border dark:border-white/[0.06] bg-white dark:bg-card font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground dark:text-foreground/30">
-            {columns.map((column) => (
-              <th key={column} className="px-3 py-2 font-medium">
-                {column}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((row, index) => (
-            <tr
-              key={`row-${index}`}
-              className="border-b border-white/[0.04] transition-colors last:border-b-0 hover:bg-muted dark:hover:bg-white/[0.02]"
-            >
-              {row.map((cell, cellIndex) => (
-                <td key={`cell-${index}-${cellIndex}`} className="px-3 py-2 align-top text-[12px] text-foreground/82">
-                  {cell}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
+  return <SmsAgGrid<{ id: string; cells: React.ReactNode[] }>
+    rowData={rows.map((cells, index) => ({ id: String(index), cells }))}
+    columnDefs={columns.map((label, index) => ({ colId: String(index), headerName: label, flex: 1, minWidth: 130,
+      cellRenderer: (params: { data?: { cells: React.ReactNode[] } }) => params.data?.cells[index] ?? null, sortable: false, filter: false, autoHeight: true, wrapText: true }))}
+    getRowId={params => params.data.id}
+    rowHeight={52}
+    heightClassName="h-64"
+  />;
 }
 
 function ModalFrame({
@@ -490,23 +481,7 @@ function ModalFrame({
   onClose: () => void;
   children: React.ReactNode;
 }) {
-  return (
-    <div className="fixed inset-0 z-[85] flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-3xl border border-border dark:border-white/[0.08] bg-popover">
-        <div className="flex items-center justify-between gap-3 border-b border-border dark:border-white/[0.06] px-4 py-3">
-          <h3 className="text-[13px] font-medium text-foreground dark:text-foreground">{title}</h3>
-          <button
-            type="button"
-            onClick={onClose}
-            className="border border-border dark:border-white/[0.08] p-2 text-muted-foreground dark:text-foreground/55 transition-colors hover:text-foreground dark:text-foreground"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-        <div className="max-h-[78vh] overflow-y-auto p-4">{children}</div>
-      </div>
-    </div>
-  );
+  return <WorkspaceDialog title={title} onClose={onClose}>{children}</WorkspaceDialog>;
 }
 
 const stockCardStatusOptions = ["IN_STORAGE", "RETRIEVED", "INSTALLED", "LOST"].map((value) => ({
@@ -562,6 +537,7 @@ const stockCardColumns: SmartDataGridColumn[] = [
 
 const locationColumns: SmartDataGridColumn[] = [
   { key: "label", label: "Lokasi", kind: "mono" },
+  { key: "warehouseName", label: "Gudang" },
   { key: "locationType", label: "Tipe", kind: "status", filterKey: "locationType", filterOptions: [
     { value: "GUDANG", label: "Gudang" },
     { value: "WORKSHOP", label: "Workshop" },
@@ -578,11 +554,12 @@ const locationColumns: SmartDataGridColumn[] = [
 ];
 
 const itemColumns: SmartDataGridColumn[] = [
+  {key:"verificationStatus",label:"Identitas",renderCell:(_,row)=><span>{row.verificationStatus==="REDIRECTED"?`Dialihkan ke ${row.canonicalItemName??"SKU terverifikasi"}`:row.verificationStatus==="VERIFIED"?"Terverifikasi":"Sementara"}</span>},
+  {key:"partNumber",label:"Part number",kind:"mono"},
   { key: "itemCode", label: "Kode", kind: "mono" },
   { key: "itemName", label: "Barang" },
   { key: "itemCategory", label: "Kategori", kind: "status" },
   { key: "uom", label: "Satuan" },
-  { key: "latestPrice", label: "Harga Terakhir", kind: "number", align: "right" },
   { key: "usageCount", label: "Dipakai", kind: "number", align: "right" },
 ];
 
@@ -590,7 +567,7 @@ const usageColumns: SmartDataGridColumn[] = [
   { key: "usageDate", label: "Tanggal", kind: "mono" },
   { key: "divisionName", label: "Divisi" },
   { key: "itemName", label: "Bahan" },
-  { key: "qty", label: "Qty", kind: "number", align: "right" },
+  { key: "qty", label: "Qty", kind: "number", align: "right",renderCell:(_,row)=>formatDecimalQuantity(String(row.quantityExact??row.qty)) },
   { key: "uom", label: "Satuan" },
 ];
 
@@ -648,6 +625,7 @@ export function WarehouseShell({
   );
   const [isLoadingRequestRefs, setIsLoadingRequestRefs] = useState(false);
   const [isSubmittingRequest, setIsSubmittingRequest] = useState(false);
+  const requestIntents = useRef(new Map<string,{operationKey:string;complete:boolean}>());
   const [returnModal, setReturnModal] = useState<ReturnModalState | null>(null);
   const [storeModal, setStoreModal] = useState<StoreModalState | null>(null);
   const [storeLocationOptions, setStoreLocationOptions] = useState<WarehouseStorageLocationRecord[]>([]);
@@ -670,8 +648,11 @@ export function WarehouseShell({
     initialValues: null,
   });
   const [isSavingItem, setIsSavingItem] = useState(false);
+  const [redirectItem,setRedirectItem]=useState<WarehouseItemRecord|null>(null);
+  const itemLifecycleIntent=useRef(createCommandIntent());
   const [locationModal, setLocationModal] = useState<LocationModalState>({ isOpen: false, initialValues: null });
   const [isSavingLocation, setIsSavingLocation] = useState(false);
+  const [isWarehouseMasterOpen,setIsWarehouseMasterOpen]=useState(false);
 
   const isOverview = activeTab === "transactions" && activeSection === "overview";
   const isTransactions = activeTab === "transactions" && activeSection !== "overview";
@@ -931,9 +912,10 @@ export function WarehouseShell({
 
     setIsSubmittingRequest(true);
     let submittedCount = 0;
+    let approvalPendingCount=0;
 
     for (const item of data.items) {
-      const result = await createWarehouseRequest({
+      const payload = {
         carId: selectedJob.carId ?? null,
         coreId: selectedJob.coreId,
         unitName: selectedJob.unitName,
@@ -965,7 +947,12 @@ export function WarehouseShell({
         ]
           .filter(Boolean)
           .join("\n") || null,
-      });
+      };
+      const fingerprint=JSON.stringify(payload);
+      let intent=requestIntents.current.get(fingerprint);
+      if(!intent){intent={operationKey:crypto.randomUUID(),complete:false};requestIntents.current.set(fingerprint,intent);}
+      if(intent.complete){submittedCount++;continue;}
+      const result=await createWarehouseRequest({...payload,operationKey:intent.operationKey,businessEventKey:`wh-request:${intent.operationKey}`});
 
       if (!result.success) {
         setIsSubmittingRequest(false);
@@ -978,14 +965,15 @@ export function WarehouseShell({
         return;
       }
 
+      if(result.result?.approvalStartError)approvalPendingCount++;
+      intent.complete=true;
       submittedCount += 1;
     }
 
+    requestIntents.current.clear();
     setIsSubmittingRequest(false);
-    sweetAlert.notifySuccess(
-      submittedCount > 1 ? "Pengajuan dikirim" : "Permintaan dikirim",
-      `${submittedCount} item berhasil diajukan ke gudang.`
-    );
+    if(approvalPendingCount)sweetAlert.notifyWarning("Permintaan tersimpan",`${approvalPendingCount} item belum masuk alur persetujuan. Pilih permintaan untuk mencoba lagi atau hubungi admin untuk memeriksa approver.`);
+    else sweetAlert.notifySuccess(submittedCount>1?"Pengajuan dikirim":"Permintaan dikirim",`${submittedCount} item berhasil diajukan ke gudang.`);
     setIsRequestDialogOpen(false);
     router.refresh();
   }
@@ -1251,6 +1239,7 @@ export function WarehouseShell({
         ? await createWarehouseItem(payload)
         : await updateWarehouseItem({
             itemId: data.itemId,
+            expectedVersion:data.documentVersion,
             ...payload,
           } as UpdateWarehouseItem);
     setIsSavingItem(false);
@@ -1263,6 +1252,17 @@ export function WarehouseShell({
     setItemModal({ isOpen: false, initialValues: null });
     sweetAlert.notifySuccess(data.itemId === null ? "Master barang ditambahkan" : "Master barang diperbarui");
     router.refresh();
+  }
+
+  async function verifyItem(row:WarehouseItemRecord){
+    if(!await sweetAlert.confirm({title:"Verifikasi identitas barang?",description:`Pastikan nama, satuan, dan cara pelacakan ${row.itemName} sudah benar.`,confirmLabel:"Verifikasi",tone:"warning"}))return;
+    const payload={action:"VERIFY" as const,itemId:row.itemId,expectedVersion:row.documentVersion??1};
+    const key=itemLifecycleIntent.current.key(payload);
+    try{
+      const result=await updateWarehouseItemLifecycle({...payload,operationKey:key,businessEventKey:`item:${key}`});
+      if(!result.success){sweetAlert.notifyError("Barang belum terverifikasi",result.message);return;}
+      itemLifecycleIntent.current.reset();sweetAlert.notifySuccess("Identitas barang diverifikasi");router.refresh();
+    }catch{sweetAlert.notifyError("Hasil belum dapat dipastikan","Coba kembali untuk memeriksa hasil verifikasi.");}
   }
 
   async function handleDeleteItem(row: WarehouseItemRecord) {
@@ -1295,6 +1295,8 @@ export function WarehouseShell({
       isOpen: true,
       initialValues: {
         storageLocationId: row.storageLocationId,
+        warehouseId: row.warehouseId ?? null,
+        warehouseName: row.warehouseName ?? null,
         locationType: row.locationType,
         zone: row.zone ?? "",
         rack: row.rack ?? "",
@@ -1307,8 +1309,10 @@ export function WarehouseShell({
 
   async function submitLocation(data: LocationFormValues) {
     setIsSavingLocation(true);
+    const current=locations?.rows.find(row=>row.storageLocationId===data.storageLocationId);
     const payload = {
       locationType: data.locationType,
+      ...(data.storageLocationId===null||data.warehouseId!==(current?.warehouseId??null)?{warehouseId:data.warehouseId??null}:{}),
       zone: data.zone?.trim() || null,
       rack: data.rack?.trim() || null,
       shelf: data.shelf?.trim() || null,
@@ -1521,29 +1525,20 @@ export function WarehouseShell({
         const actualRow = (items?.rows ?? []).find(
           (item) => item.itemId === String(row.itemId ?? ""),
         );
-        const editable = actualRow?.itemCategory === "BAHAN" || actualRow?.itemCategory === "TOOLS";
+        const editable = actualRow?.verificationStatus!=="REDIRECTED";
         if (!actualRow || !canManageStockCard || !editable) {
           return null;
         }
 
-        return (
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => openEditItemDialog(actualRow)}
-              className="border border-border dark:border-white/[0.08] px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-foreground dark:text-foreground/70"
-            >
-              Edit
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleDeleteItem(actualRow)}
-              className="border border-destructive/35 px-2.5 py-1 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-destructive"
-            >
-              Nonaktifkan
-            </button>
-          </div>
-        );
+        const actions=[{value:"edit",label:"Edit barang"},
+          ...(actualRow.isActive&&actualRow.verificationStatus!=="VERIFIED"?[{value:"verify",label:"Verifikasi identitas"},{value:"redirect",label:"Gunakan SKU yang sudah ada"}]:[]),
+          ...(actualRow.isActive?[{value:"deactivate",label:"Nonaktifkan barang"}]:[])];
+        return <SearchableSelect ariaLabel={`Tindakan untuk ${actualRow.itemName}`} value="" placeholder="Pilih tindakan" className="min-h-11 w-full" options={actions} onChange={action=>{
+          if(action==="edit")openEditItemDialog(actualRow);
+          if(action==="verify")void verifyItem(actualRow);
+          if(action==="redirect")setRedirectItem(actualRow);
+          if(action==="deactivate")void handleDeleteItem(actualRow);
+        }}/>;
       },
     },
   ];
@@ -1812,6 +1807,8 @@ export function WarehouseShell({
           </section>
 
           <SmartDataGrid
+            renderMode="ag-grid"
+            rowKeyField="transactionId"
             title="Daftar transaksi"
             description=""
             columns={transactionColumns}
@@ -1891,6 +1888,8 @@ export function WarehouseShell({
           </section>
 
           <SmartDataGrid
+            renderMode="ag-grid"
+            rowKeyField="stockCardId"
             title="Sheet stock"
             description=""
             columns={stockCardColumnsWithActions}
@@ -1935,10 +1934,13 @@ export function WarehouseShell({
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {canManageLocation ? (
+                  <button type="button" className="inline-flex min-h-11 items-center gap-2 border border-border px-3 text-sm" onClick={()=>setIsWarehouseMasterOpen(true)}>Kelola gudang</button>
+                ) : null}
+                {canManageLocation ? (
                   <button
                     type="button"
                     onClick={openCreateLocationDialog}
-                    className="inline-flex h-8 items-center gap-2 border border-primary/40 px-3 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-app-accent-ink transition-colors hover:bg-primary/10"
+                    className="inline-flex min-h-11 items-center gap-2 border border-primary/40 px-3 text-sm font-semibold text-app-accent-ink transition-colors hover:bg-primary/10"
                   >
                     <MapPinned className="h-3.5 w-3.5" />
                     Tambah lokasi
@@ -1947,7 +1949,7 @@ export function WarehouseShell({
                 <button
                   type="button"
                   onClick={() => startRefresh(() => router.refresh())}
-                  className="inline-flex h-8 items-center gap-2 border border-border dark:border-white/[0.08] bg-transparent px-3 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground dark:text-foreground/55"
+                  className="inline-flex min-h-11 items-center gap-2 border border-border dark:border-white/[0.08] bg-transparent px-3 text-sm text-muted-foreground dark:text-foreground/55"
                 >
                   <RefreshCcw className="h-3.5 w-3.5" />
                   {isRefreshing ? "Memuat" : "Refresh"}
@@ -1957,6 +1959,8 @@ export function WarehouseShell({
           </section>
 
           <SmartDataGrid
+            renderMode="ag-grid"
+            rowKeyField="storageLocationId"
             title="Sheet lokasi"
             description=""
             columns={locationColumnsWithActions}
@@ -1965,13 +1969,15 @@ export function WarehouseShell({
             state={locations.state}
             sortOptions={[
               { label: "Lokasi", value: "label" },
+              { label: "Gudang", value: "warehouseName" },
               { label: "Tipe", value: "locationType" },
               { label: "Zona", value: "zone" },
               { label: "Isi", value: "itemCount" },
             ]}
-            searchPlaceholder="Cari label, zona, rak, atau shelf..."
+            searchPlaceholder="Cari lokasi, gudang, zona, atau rak..."
             emptyMessage="Belum ada lokasi untuk query saat ini."
             filters={[
+              { field: "warehouseId", label: "Gudang", options: locations.references?.warehouses??[] },
               { field: "locationType", label: "Tipe Lokasi", options: [
                 { value: "GUDANG", label: "Gudang" },
                 { value: "WORKSHOP", label: "Workshop" },
@@ -2003,7 +2009,7 @@ export function WarehouseShell({
                     className="inline-flex h-8 items-center gap-2 border border-primary/40 px-3 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-app-accent-ink transition-colors hover:bg-primary/10"
                   >
                     <PackagePlus className="h-3.5 w-3.5" />
-                    Tambah bahan/tools
+                    Tambah barang
                   </button>
                 ) : null}
                 <button
@@ -2018,19 +2024,23 @@ export function WarehouseShell({
             </div>
           </section>
           <SmartDataGrid
+            renderMode="ag-grid"
+            rowKeyField="itemId"
             title="Master barang"
             description=""
             columns={itemColumnsWithActions}
             rows={itemRowsWithActions as Array<Record<string, string | number | boolean | null>>}
             meta={items.meta}
             state={items.state}
-            searchPlaceholder="Cari barang atau kode..."
+            searchPlaceholder="Cari nama, kode, alias, atau part number"
             emptyMessage="Belum ada data barang."
             viewportClassName="max-h-[calc(100svh-260px)]"
             filters={[
               { field: "itemCategory", label: "Kategori", options: [
                 { value: "BAHAN", label: "Bahan" },
                 { value: "TOOLS", label: "Tools" },
+                { value: "SPARE_PART", label: "Sparepart" },
+                { value: "CONSUMABLE", label: "Kebutuhan rutin" },
               ] },
             ]}
           />
@@ -2071,6 +2081,8 @@ export function WarehouseShell({
             </div>
           </section>
           <SmartDataGrid
+            renderMode="ag-grid"
+            rowKeyField="usageId"
             title="Bahan keluar"
             description=""
             columns={usageColumns}
@@ -2103,6 +2115,8 @@ export function WarehouseShell({
             </div>
           </section>
           <SmartDataGrid
+            renderMode="ag-grid"
+            rowKeyField="opnameId"
             title="Stock opname"
             description=""
             columns={opnameColumns}
@@ -2135,6 +2149,8 @@ export function WarehouseShell({
             </div>
           </section>
           <SmartDataGrid
+            renderMode="ag-grid"
+            rowKeyField="adjustmentId"
             title="Penyesuaian stok"
             description=""
             columns={adjustmentColumns}
@@ -2191,9 +2207,11 @@ export function WarehouseShell({
         </ModalFrame>
       ) : null}
 
+      {redirectItem?<WarehouseItemLifecycleDialog item={redirectItem} onClose={()=>setRedirectItem(null)} onSaved={()=>{setRedirectItem(null);router.refresh();}}/>:null}
+
       {itemModal.isOpen ? (
         <ModalFrame
-          title={itemModal.initialValues === null ? "Tambah bahan/tools" : "Edit bahan/tools"}
+          title={itemModal.initialValues === null ? "Tambah barang" : "Edit barang"}
           onClose={() => setItemModal({ isOpen: false, initialValues: null })}
         >
           <WarehouseItemForm
@@ -2352,11 +2370,13 @@ export function WarehouseShell({
         >
           <WarehouseLocationForm
             initialValues={locationModal.initialValues}
+            warehouses={locations?.references?.warehouses??[]}
             isPending={isSavingLocation}
             onSubmit={(data) => void submitLocation(data)}
           />
         </ModalFrame>
       ) : null}
+      {isWarehouseMasterOpen&&canManageLocation?<WarehouseMasterDialog onClose={()=>setIsWarehouseMasterOpen(false)} onChanged={()=>startRefresh(()=>router.refresh())}/>:null}
     </div>
   );
 }

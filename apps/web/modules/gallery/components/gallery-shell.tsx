@@ -14,11 +14,14 @@ import {
   Search,
 } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { useCallback, useEffect, useMemo, useState, useTransition } from "react";
 import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
+import { gridPageParams, useCompleteGridRows } from "@/shared/datagrid/complete-grid-rows";
+import { fetchGalleryGrid } from "@/shared/api/gallery/gallery";
 import { DataGridStatusBadge } from "@/shared/datagrid/status-badge";
 import { CompactDateInput } from "@/shared/ui/compact";
 import { GalleryPhotoDrawer } from "./gallery-photo-drawer";
+import { galleryTextClass } from "../gallery-media";
 
 interface GalleryShellProps {
   rows: GalleryRecord[];
@@ -37,13 +40,16 @@ interface GalleryShellProps {
 }
 
 export function GalleryShell({
-  rows,
-  meta,
+  rows: pageRows,
+  meta: pageMeta,
   state,
   references,
   canManagePhotos,
   canDownloadPhotos,
 }: GalleryShellProps) {
+  const fetchPage = useCallback((page: number) => fetchGalleryGrid("", gridPageParams(state, page)), [state]);
+  const complete = useCompleteGridRows({ rows: pageRows, meta: pageMeta, query: state, fetchPage, rowKey: "actualId" });
+  const { rows, meta } = complete;
   const pathname = usePathname();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -79,10 +85,11 @@ export function GalleryShell({
   }
   const columns = useMemo<ColDef<GalleryRecord>[]>(
     () => [
-      { field: "unitName", headerName: "Unit", minWidth: 180, flex: 1 },
+      { field: "unitName", headerName: "Unit", minWidth: 180, flex: 1, wrapText: true, autoHeight: true },
       { field: "divisionName", headerName: "Divisi", width: 140 },
       {
         headerName: "Panel / part",
+        wrapText: true, autoHeight: true,
         minWidth: 200,
         valueGetter: ({ data }) =>
           data
@@ -91,12 +98,13 @@ export function GalleryShell({
                 .join(" / ")
             : "",
       },
-      { field: "jobName", headerName: "Jobdesc", minWidth: 190 },
+      { field: "jobName", headerName: "Jobdesc", minWidth: 190, wrapText: true, autoHeight: true },
       {
         field: "jobDescription",
         headerName: "Instruksi kerja",
         minWidth: 240,
         tooltipField: "jobDescription",
+        wrapText: true, autoHeight: true,
       },
       { field: "employeeName", headerName: "Pekerja", minWidth: 180 },
       {
@@ -216,12 +224,19 @@ export function GalleryShell({
         ))}
       </div>
       <SmsAgGrid<GalleryRecord>
+        key={complete.key}
+        filterRows={complete.filterRows}
         rowData={rows}
         columnDefs={columns}
         getRowId={({ data }) => data.actualId}
         loading={isPending}
         heightClassName="h-[calc(100svh-340px)] min-h-[24rem]"
-        defaultColDef={{ filter: true, floatingFilter: true }}
+        defaultColDef={{
+          filter: true,
+          floatingFilter: true,
+          headerClass: "text-xs",
+          cellClass: ({ value }) => galleryTextClass(typeof value === "string" ? value : null),
+        }}
         onRowClicked={({ data }) => {
           if (data) setSelectedActualId(data.actualId);
         }}
@@ -229,15 +244,17 @@ export function GalleryShell({
       />
       <div className="flex flex-wrap items-center justify-between gap-3 text-sm text-muted-foreground">
         <span>
-          {meta.total} aktual · Halaman {meta.page} dari {meta.totalPages}
+          {meta.total} aktual · {complete.isComplete ? "Seluruh halaman" : `Halaman ${meta.page} dari ${meta.totalPages}`}
         </span>
         <div className="flex items-center gap-2">
           <select
             aria-label="Jumlah aktual per halaman"
             className={inputClass}
-            value={state.limit}
+            value={complete.isComplete ? "all" : state.limit}
+            disabled={complete.isComplete}
             onChange={(event) => change({ limit: event.target.value })}
           >
+            {complete.isComplete ? <option value="all">Semua hasil</option> : null}
             {[25, 50, 100, 200].map((limit) => (
               <option key={limit} value={limit}>
                 {limit} / halaman

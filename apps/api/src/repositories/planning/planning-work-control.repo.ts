@@ -401,6 +401,7 @@ function buildUnitProgressBaseSql(scopeClause: string): string {
       GROUP BY car_id
     ) issueAgg ON issueAgg.car_id = c.id
     WHERE COALESCE(c.status, 'In_Progress') <> 'DONE'
+      AND c.unit_type = 'PHYSICAL'
       AND COALESCE(cdAgg.remainingHours, 0) > 0
       ${scopeClause ? `AND ${scopeClause}` : ""}
   `;
@@ -569,8 +570,8 @@ export class MySqlPlanningWorkControlRepository implements PlanningWorkControlRe
           cd.id AS jobId,
           cd.division_id AS divisionId,
           d.name AS divisionName,
-          COALESCE(mjt.job_name, cd.section_name, 'Pekerjaan') AS jobName,
-          cd.section_name AS panel,
+          COALESCE(mjt.job_name, cd.work_description, 'Pekerjaan') AS jobName,
+          COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panel,
           COALESCE(cd.status, 'PLAN') AS status,
           ROUND(COALESCE(cd.target_hours, cd.target_hours_initial, 0), 2) AS estimatedHours,
           CASE
@@ -585,6 +586,7 @@ export class MySqlPlanningWorkControlRepository implements PlanningWorkControlRe
         FROM sm_jobdesc_countdown cd
         LEFT JOIN sm_divisi d ON d.id = cd.division_id
         LEFT JOIN master_job_types mjt ON mjt.id = cd.job_type_id
+        LEFT JOIN master_panels mp ON mp.id = cd.panel_id
         WHERE cd.car_id = ?
           AND COALESCE(cd.status, 'PLAN') <> 'DONE'
         ORDER BY cd.deadline_date ASC, cd.created_at ASC
@@ -822,6 +824,7 @@ export class MySqlPlanningWorkControlRepository implements PlanningWorkControlRe
       "pt.period_start <= ?",
       "pt.period_end >= ?",
       "COALESCE(ptd.shortage_hours, 0) > 0",
+      "c.unit_type = 'PHYSICAL'",
     ];
 
     if (!params.scope.canViewAllUnits) {

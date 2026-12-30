@@ -2,7 +2,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import Image from "next/image";
-import { useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { X, Printer, CheckCircle, AlertTriangle, HelpCircle, Eye } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { approveWo, markWoDone, rejectWo } from "@/shared/api/wo/wo";
@@ -10,6 +10,7 @@ import { permissionCodes } from "@smsystem/permissions";
 import { approvePr } from "@/shared/api/pr/pr";
 import { approveVendor } from "@/shared/api/vendor/vendor";
 import { humanizeCodeLabel } from "@/shared/format/humanize";
+import { useCommandIntent } from "@/shared/hooks/use-command-intent";
 
 interface RequestDetailDialogProps {
   type: "WO" | "WOV" | "PR";
@@ -40,6 +41,15 @@ export function RequestDetailDialog({
   vendorPayload
 }: RequestDetailDialogProps) {
   const router = useRouter();
+  const doneIntent = useCommandIntent();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  useEffect(() => {
+    const element = dialog.current;
+    const previous = document.activeElement;
+    element?.showModal();
+    return () => { element?.close(); if (previous instanceof HTMLElement) previous.focus(); };
+  }, []);
   const [activeTab, setActiveTab] = useState<"detail" | "timeline">("detail");
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -106,11 +116,11 @@ export function RequestDetailDialog({
   const canRejectWo = user.permissions.includes(permissionCodes.woReject) && [...woKdStatuses, "PENDING_ADVISOR_APPROVAL", "PENDING_KP_APPROVAL", "PENDING_PM_APPROVAL"].includes(status);
 
   const canApprovePr = user.permissions.includes(permissionCodes.prApprove) && prRecord?.accTracking !== "APPROVED" && !["REJECTED", "CANCELLED", "ARRIVED"].includes(status);
-  const canOrderPr = user.permissions.includes(permissionCodes.prOrder) && prRecord?.accTracking === "APPROVED" && ["OPEN", "HUNTING"].includes(status);
-  const canReceivePr = user.permissions.includes(permissionCodes.prReceive) && prRecord?.accTracking === "APPROVED" && ["HUNTING", "ORDERED"].includes(status);
+  const canOrderPr = user.permissions.includes(permissionCodes.purchaseView) && user.permissions.includes(permissionCodes.purchaseOrder) && prRecord?.accTracking === "APPROVED";
+  const canReceivePr = user.permissions.includes(permissionCodes.purchaseView) && user.permissions.includes(permissionCodes.purchaseReceive) && prRecord?.accTracking === "APPROVED";
 
   const canApproveWov = user.permissions.includes(permissionCodes.vendorApprove) && vendorRecord?.accTracking !== "APPROVED" && !["RECEIVED", "REJECTED", "CANCELLED"].includes(status);
-  const canReceiveWov = user.permissions.includes(permissionCodes.vendorReceive) && vendorRecord?.accTracking === "APPROVED" && ["SENT", "PROSES_VENDOR", "DONE_VENDOR"].includes(status);
+  const canReceiveWov = user.permissions.includes(permissionCodes.purchaseView) && user.permissions.includes(permissionCodes.purchaseWovManage) && vendorRecord?.accTracking === "APPROVED";
 
   async function handleAction(mutationFn: () => Promise<any>, successMsg: string) {
     setError(null);
@@ -251,7 +261,7 @@ export function RequestDetailDialog({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/80 p-4 backdrop-blur-[1px] print:static print:block print:bg-transparent print:p-0 print:backdrop-blur-none">
+    <dialog ref={dialog} aria-labelledby={titleId} onCancel={(event) => { event.preventDefault(); if (!pending) onClose(); }} className="fixed inset-0 z-50 m-auto flex max-h-none max-w-none items-center justify-center border-0 bg-transparent p-4 text-foreground backdrop:bg-background/80 backdrop:backdrop-blur-[1px] print:static print:block print:bg-transparent print:p-0 print:backdrop-blur-none">
       {/* Printable Area - Rendered off-screen normally, styled for high-contrast B&W print layout */}
       <div id="printable-voucher" className="hidden print:block bg-card text-primary-foreground font-sans w-full">
         <div className="p-6 max-w-[210mm] mx-auto flex flex-col">
@@ -673,7 +683,7 @@ export function RequestDetailDialog({
                 </span>
               )}
             </div>
-            <h2 className="text-[15px] font-mono text-foreground mt-1.5 flex items-center gap-3">
+            <h2 id={titleId} className="text-[15px] font-mono text-foreground mt-1.5 flex items-center gap-3">
               {title}
             </h2>
             <p className="text-[15px] font-mono text-muted-foreground mt-1">
@@ -685,6 +695,7 @@ export function RequestDetailDialog({
             {canPrint && (
               <button
                 onClick={handlePrint}
+                aria-label="Cetak dokumen"
                 title="Print dokumen"
                 className="border border-border p-1.5 text-foreground hover:text-foreground hover:bg-accent transition-colors"
               >
@@ -693,6 +704,7 @@ export function RequestDetailDialog({
             )}
             <button
               onClick={onClose}
+              aria-label="Tutup detail permintaan"
               className="border border-border p-1.5 text-foreground hover:text-foreground hover:bg-accent transition-colors"
             >
               <X className="h-4 w-4" />
@@ -977,7 +989,10 @@ export function RequestDetailDialog({
                   <button
                     type="button"
                     disabled={pending}
-                    onClick={() => handleAction(() => markWoDone(id), "Work order berhasil diselesaikan.")}
+                    onClick={() => handleAction(() => {
+                      if (!woRecord.documentVersion) throw new Error("Versi WO belum tersedia. Muat ulang sebelum menyelesaikan pekerjaan.");
+                      return markWoDone(id, { operationKey: doneIntent.key({ id, version: woRecord.documentVersion }), expectedDocumentVersion: woRecord.documentVersion });
+                    }, "Work order berhasil diselesaikan.")}
                     className="border border-primary/40 bg-primary/[0.06] text-app-accent-ink px-3 py-1.5 text-[14px] font-mono uppercase disabled:opacity-30"
                   >
                     Tandai Selesai
@@ -1010,20 +1025,20 @@ export function RequestDetailDialog({
                 {type === "PR" && canOrderPr && (
                   <button
                     type="button"
-                    onClick={openDetailModule}
+                    onClick={() => { router.push("/purchase?section=orders"); onClose(); }}
                     className="border border-info/30 bg-info/[0.04] text-info px-3 py-1.5 text-[14px] font-mono uppercase disabled:opacity-30"
                   >
-                    Lanjutkan Order di PR
+                    Kelola PO di Purchase
                   </button>
                 )}
 
                 {type === "PR" && canReceivePr && (
                   <button
                     type="button"
-                    onClick={openDetailModule}
+                    onClick={() => { router.push("/purchase?section=receiving"); onClose(); }}
                     className="border border-info/30 bg-info/[0.04] text-info px-3 py-1.5 text-[14px] font-mono uppercase disabled:opacity-30"
                   >
-                    Lanjutkan Receive di PR
+                    Terima barang di Purchase
                   </button>
                 )}
 
@@ -1042,10 +1057,10 @@ export function RequestDetailDialog({
                 {type === "WOV" && canReceiveWov && (
                   <button
                     type="button"
-                    onClick={openDetailModule}
+                    onClick={() => { router.push("/purchase?section=wov"); onClose(); }}
                     className="border border-info/30 bg-info/[0.04] text-info px-3 py-1.5 text-[14px] font-mono uppercase disabled:opacity-30"
                   >
-                    Lanjutkan Receive di WOV
+                    Kelola pekerjaan di Purchase
                   </button>
                 )}
 
@@ -1102,6 +1117,6 @@ export function RequestDetailDialog({
           )}
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

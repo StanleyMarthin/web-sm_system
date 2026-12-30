@@ -1,13 +1,18 @@
 import type { GridQueryState } from "@smsystem/contracts/grid";
 import type {
   CountdownCreateRequest,
+  CountdownBatchCreateRequest,
   CountdownDetail,
   CountdownImportResult,
   CountdownRevisionDecision,
   CountdownRevisionRequest,
   CountdownTemplateRow,
   CountdownUpdateRequest,
+  CountdownTargetReduction,
+  CountdownTargetReductionResult,
 } from "@smsystem/contracts/countdown";
+import { jobPlanRuntimeDetailEnvelopeSchema, jobPlanRuntimeMutationEnvelopeSchema } from "@smsystem/contracts/job-plan-runtime";
+import { jobPlanRuntimeBaseUrl } from "@/services/job-plan/runtime-url";
 import { permissionCodes } from "@smsystem/permissions";
 import ExcelJS from "exceljs";
 import type { WebSession } from "@/services/auth/session.service";
@@ -20,6 +25,7 @@ import {
 import { sanitizeCountdownGridQuery } from "@/services/countdown/query";
 import { applyDefaultDivisionIdFilter } from "@/services/grid/division-default";
 import { TtlCache } from "@/lib/ttl-cache";
+import { uppercaseOperationalData } from "@/lib/operational-display";
 import {
   notifyMobileEmployees,
   resolveEmployeeIdsByPermission,
@@ -76,6 +82,11 @@ export interface CountdownListResult {
   data: Awaited<ReturnType<CountdownRepository["findCountdownBoard"]>>["rows"];
   references: Awaited<ReturnType<CountdownRepository["listFilterReferences"]>>;
   canManage: boolean;
+  canCreate?: boolean;
+  canUpdate?: boolean;
+  canDelete?: boolean;
+  canImport?: boolean;
+  canExport?: boolean;
   meta: ReturnType<typeof buildGridMeta>;
   query: ReturnType<typeof sanitizeCountdownGridQuery>;
 }
@@ -84,12 +95,15 @@ export type CountdownDetailWithFlags = CountdownDetail & {
   canRequestRevision: boolean;
   canApproveRevision: boolean;
   canApproveMoRevision: boolean;
+  canReduceTarget: boolean;
 };
 
 export interface CountdownService {
   list(session: WebSession, query: GridQueryState): Promise<CountdownListResult>;
+  filterValues?(session: WebSession, query: GridQueryState, field: string, search: string): ReturnType<CountdownRepository["findCountdownFilterValues"]>;
   detail(session: WebSession, countdownId: string): Promise<CountdownDetailWithFlags | null>;
   create(session: WebSession, input: CountdownCreateRequest): Promise<CountdownDetail>;
+  createBatch(session: WebSession, input: CountdownBatchCreateRequest): Promise<string[]>;
   update(
     session: WebSession,
     countdownId: string,
@@ -98,6 +112,7 @@ export interface CountdownService {
   remove(session: WebSession, countdownId: string): Promise<boolean>;
   requestRevision(session: WebSession, countdownId: string, input: CountdownRevisionRequest): Promise<CountdownRevisionResult>;
   decideRevision(session: WebSession, countdownId: string, input: CountdownRevisionDecision): Promise<CountdownRevisionResult>;
+  reduceTarget(session: WebSession, countdownId: string, input: CountdownTargetReduction): Promise<CountdownTargetReductionResult>;
   download(session: WebSession, query: CountdownDownloadQuery): Promise<Uint8Array>;
   buildTemplateWorkbook(): Promise<Uint8Array>;
   importWorkbook(
@@ -115,7 +130,8 @@ const downloadColumns = [
   ["customerName", "Nama Customer"],
   ["divisionName", "Divisi"],
   ["panelName", "Panel"],
-  ["sectionName", "Section"],
+  ["sectionName", "Bagian"],
+  ["workDescription", "Keterangan Pekerjaan"],
   ["taskCategory", "Kategori Pekerjaan"],
   ["jobTypeName", "Job Type"],
   ["targetHoursInitial", "Target Jam Awal"],
@@ -141,24 +157,44 @@ function countdownScopeCacheKey(session: WebSession): string {
 }
 
 function canManageCountdown(session: WebSession): boolean {
-  return (
-    session.user.scope.canViewAllUnits &&
-    session.user.permissions.includes(permissionCodes.updatePlan)
-  );
+  return session.user.scope.canViewAllUnits && session.user.permissions.includes(permissionCodes.countdownUpdate);
+}
+
+export function canCreateCountdown(session: WebSession): boolean {
+  return session.user.permissions.includes(permissionCodes.countdownCreate);
+}
+
+function assertCountdownCreateScope(session: WebSession, input: CountdownCreateRequest): void {
+  if (!canCreateCountdown(session)) throw new Error("COUNTDOWN_REVISION_FORBIDDEN");
+  if (!session.user.scope.canViewAllUnits) {
+    const basis = session.user.roleProfile?.scopeBasis;
+    if (basis !== "ASSIGNED_UNITS" &&
+        (!(basis === "OWN_DIVISION" || basis === "ASSIGNED_DIVISIONS") || !session.user.scope.divisionIds.includes(input.divisionId))) throw new Error("SCOPE_FORBIDDEN");
+  }
+}
+
+export function countdownCapabilities(session: WebSession) {
+  const has = (code: string) => session.user.permissions.includes(code);
+  return {
+    canCreate: canCreateCountdown(session),
+    canUpdate: canManageCountdown(session),
+    canDelete: session.user.scope.canViewAllUnits && has(permissionCodes.countdownDelete),
+    canImport: session.user.scope.canViewAllUnits && has(permissionCodes.countdownImport),
+    canExport: has(permissionCodes.countdownExport),
+  };
 }
 
 function canRequestRevision(session: WebSession): boolean {
   return session.user.permissions.includes(permissionCodes.countdownRequestRevision);
 }
 
-function canApproveRevision(session: WebSession, isAssignedKp: boolean): boolean {
-  return session.user.permissions.includes(permissionCodes.countdownSubmitApproval) &&
-    (session.user.scope.canViewAllUnits || isAssignedKp);
+function canApproveRevision(session: WebSession): boolean {
+  return session.user.permissions.includes(permissionCodes.countdownSubmitApproval);
 }
 
 function canApproveMoRevision(session: WebSession): boolean {
   return session.user.scope.canViewAllUnits &&
-    session.user.permissions.includes(permissionCodes.countdownSubmitApproval);
+    session.user.permissions.includes(permissionCodes.countdownApproveRevisionFinal);
 }
 
 async function notifyCountdownPlanners(
@@ -210,7 +246,8 @@ const templateColumns: TemplateColumn[] = [
   { field: "panelId", header: "Kode Panel", width: 14 },
   { field: "panelName", header: "Nama Panel", width: 28 },
   { field: "taskCategory", header: "Kategori Pekerjaan", width: 20 },
-  { field: "sectionName", header: "Nama Section", width: 28 },
+  { field: "sectionName", header: "Bagian (master panel)", width: 28 },
+  { field: "workDescription", header: "Keterangan Pekerjaan", width: 40 },
   { field: "jobTypeId", header: "Kode Job Type", width: 28 },
   { field: "jobTypeName", header: "Nama Job Type", width: 28 },
   { field: "targetHoursInitial", header: "Target Jam Awal", width: 16 },
@@ -231,7 +268,8 @@ const templateHeaderAliases: Record<keyof CountdownTemplateRow, string[]> = {
   panelId: ["Kode Panel", "ID Panel"],
   panelName: ["Nama Panel"],
   taskCategory: ["Kategori Pekerjaan", "Jenis Pekerjaan"],
-  sectionName: ["Nama Section", "Section", "Nama Bagian"],
+  sectionName: ["Nama Section", "Section", "Nama Bagian", "Bagian (master panel)"],
+  workDescription: ["Keterangan Pekerjaan", "Work Description", "Rincian Pekerjaan"],
   jobTypeId: ["Kode Job Type", "Kode Job", "ID Job Type"],
   jobTypeName: ["Nama Job Type", "Nama Job"],
   targetHoursInitial: ["Target Jam Awal", "Target Jam", "Jam Target Awal"],
@@ -313,6 +351,7 @@ function normalizeWorkbookRows(rows: Record<string, unknown>[]): ImportRowInput[
         panelName: toStringValue(normalized.panelName) || undefined,
         taskCategory: toTaskCategory(normalized.taskCategory),
         sectionName: toStringValue(normalized.sectionName),
+        workDescription: toStringValue(normalized.workDescription) || undefined,
         jobTypeId: toStringValue(normalized.jobTypeId) || undefined,
         jobTypeName: toStringValue(normalized.jobTypeName) || undefined,
         targetHoursInitial: toNumberValue(normalized.targetHoursInitial),
@@ -412,7 +451,68 @@ function buildTemplateReferenceRows(): Array<Array<string | number>> {
 export class DefaultCountdownService implements CountdownService {
   constructor(
     private readonly repository: CountdownRepository = new CountdownRepository(),
+    private readonly runtimeFetcher: typeof fetch = fetch,
+    private readonly runtimeBase?: string,
   ) {}
+
+  async reduceTarget(session: WebSession, countdownId: string, input: CountdownTargetReduction): Promise<CountdownTargetReductionResult> {
+    if (!session.user.permissions.includes(permissionCodes.countdownReduceTarget) || (input.plan && !session.user.permissions.includes(permissionCodes.reviewTask))) throw new Error("COUNTDOWN_REVISION_FORBIDDEN");
+    let planVersion: number | undefined;
+    let targetSaved = false;
+    try {
+      const result = await this.repository.reduceCountdownTarget({
+        countdownId, employeeId: session.user.employeeId, scope: session.user.scope, input,
+        beforeWrite: input.plan ? async () => {
+          const selected = input.plan!;
+          const base = jobPlanRuntimeBaseUrl(this.runtimeBase);
+          const planUrl = `${base}/sm/job-plans/v2/${encodeURIComponent(selected.planId)}`;
+          let response: Response;
+          try {
+            response = await this.runtimeFetcher(`${planUrl}?${new URLSearchParams({ userId: session.user.employeeId })}`, { signal: AbortSignal.timeout(10_000) });
+          } catch { throw new Error("COUNTDOWN_PLAN_UNAVAILABLE"); }
+          if (!response.ok) throw new Error("COUNTDOWN_PLAN_REDUCTION_FAILED");
+          const detail = jobPlanRuntimeDetailEnvelopeSchema.parse(await response.json());
+          if (!detail.success) throw new Error("COUNTDOWN_PLAN_REDUCTION_FAILED");
+          const plan = detail.data;
+          if (plan.core_id !== countdownId || plan.plan_id !== selected.planId) throw new Error("COUNTDOWN_PLAN_MISMATCH");
+          if (!["DIVISION_REVIEW", "UNIT_REVIEW", "MANAGEMENT_REVIEW"].includes(plan.approval_state)) throw new Error("COUNTDOWN_PLAN_STALE");
+          const minutes = Math.min(plan.planned_work_minutes, input.remainingMinutes);
+          if (plan.version === selected.expectedVersion && minutes === plan.planned_work_minutes) return plan.version;
+          try {
+            response = await this.runtimeFetcher(planUrl, {
+              method: "PUT", headers: { "Content-Type": "application/json" }, signal: AbortSignal.timeout(10_000),
+              body: JSON.stringify({ userId: session.user.employeeId, action: "correct", commandId: input.commandId,
+                expectedVersion: selected.expectedVersion, plannedWorkMinutes: minutes, note: input.reason }),
+            });
+          } catch { throw new Error("COUNTDOWN_PLAN_UNAVAILABLE"); }
+          if (!response.ok) throw new Error("COUNTDOWN_PLAN_REDUCTION_FAILED");
+          const mutation = jobPlanRuntimeMutationEnvelopeSchema.parse(await response.json());
+          if (!mutation.success || mutation.data.planId !== selected.planId) throw new Error("COUNTDOWN_PLAN_REDUCTION_FAILED");
+          planVersion = mutation.data.version;
+          return planVersion;
+        } : undefined,
+      });
+      targetSaved = true;
+      try {
+        const balanceUrl = `${jobPlanRuntimeBaseUrl(this.runtimeBase)}/sm/job-plans/v2/countdowns/${encodeURIComponent(countdownId)}/balance?${new URLSearchParams({ userId: session.user.employeeId })}`;
+        const response = await this.runtimeFetcher(balanceUrl, { signal: AbortSignal.timeout(10_000) });
+        if (!response.ok) throw new Error("COUNTDOWN_BALANCE_SYNC_PENDING");
+      } catch { throw new Error("COUNTDOWN_BALANCE_SYNC_PENDING"); }
+      return result;
+    } catch (error) {
+      if (targetSaved) throw Object.assign(new Error("COUNTDOWN_BALANCE_SYNC_PENDING"), { data: { saved: true, commandId: input.commandId } });
+      // A corrected Plan stays in review if its SQL target update fails; the same command can be retried.
+      if (planVersion !== undefined) throw Object.assign(new Error("COUNTDOWN_TARGET_PARTIAL"), {
+        data: { planId: input.plan!.planId, planVersion, planCorrected: true, commandId: input.commandId }, cause: error,
+      });
+      throw error;
+    }
+  }
+
+  async filterValues(session: WebSession, query: GridQueryState, field: string, search: string) {
+    return this.repository.findCountdownFilterValues({ employeeId: session.user.employeeId, scope: session.user.scope,
+      query: applyDefaultDivisionIdFilter(session, sanitizeCountdownGridQuery(query)), field, valueSearch: search });
+  }
 
   async list(session: WebSession, query: GridQueryState): Promise<CountdownListResult> {
     const normalizedQuery = applyDefaultDivisionIdFilter(
@@ -433,15 +533,18 @@ export class DefaultCountdownService implements CountdownService {
       ),
     ]);
     const canManage = canManageCountdown(session);
-    // Daftar karyawan + grade hanya dipakai form create/edit yang butuh akses kelola.
-    const visibleReferences = canManage
-      ? references
+    const canCreate = canCreateCountdown(session);
+    // Referensi PIC untuk pembuat dibatasi ke scope divisinya.
+    const visibleReferences = canManage || canCreate
+      ? { ...references, employees: references.employees.filter((employee) =>
+        session.user.scope.canViewAllUnits || session.user.scope.divisionIds.includes(Number(employee.divisionId))) }
       : { ...references, employees: [], grades: [] };
 
     return {
       data: payload.rows,
       references: visibleReferences,
       canManage,
+      ...countdownCapabilities(session),
       meta: buildGridMeta(payload.total, normalizedQuery.page, normalizedQuery.limit),
       query: normalizedQuery,
     };
@@ -454,16 +557,16 @@ export class DefaultCountdownService implements CountdownService {
       countdownId,
     });
     if (!detail) return null;
-    const isAssignedKp = session.user.scope.canViewAllUnits ||
-      await this.repository.isCountdownKp(countdownId, session.user.employeeId);
     return {
       ...detail,
       canRequestRevision: canRequestRevision(session) &&
         (detail.status === "PLAN" || detail.status === "PROSES") &&
         detail.extensionRequestStatus !== "REQUESTED" &&
         detail.extensionRequestStatus !== "MO_REVIEW",
-      canApproveRevision: canApproveRevision(session, isAssignedKp) && detail.extensionRequestStatus === "REQUESTED",
+      canApproveRevision: canApproveRevision(session) && detail.extensionRequestStatus === "REQUESTED",
       canApproveMoRevision: canApproveMoRevision(session) && detail.extensionRequestStatus === "MO_REVIEW",
+      canReduceTarget: session.user.permissions.includes(permissionCodes.countdownReduceTarget) && ["PLAN", "PROSES"].includes(detail.status)
+        && !["REQUESTED", "MO_REVIEW"].includes(detail.extensionRequestStatus ?? ""),
     };
   }
 
@@ -505,9 +608,7 @@ export class DefaultCountdownService implements CountdownService {
     });
     if (!existing) throw new Error("COUNTDOWN_NOT_FOUND");
     const isMo = existing.extensionRequestStatus === "MO_REVIEW";
-    const isAssignedKp = session.user.scope.canViewAllUnits ||
-      await this.repository.isCountdownKp(countdownId, session.user.employeeId);
-    if (isMo ? !canApproveMoRevision(session) : !canApproveRevision(session, isAssignedKp)) {
+    if (isMo ? !canApproveMoRevision(session) : !canApproveRevision(session)) {
       throw new Error("COUNTDOWN_REVISION_FORBIDDEN");
     }
     const result = await this.repository.decideCountdownRevision({
@@ -521,7 +622,7 @@ export class DefaultCountdownService implements CountdownService {
       notifyMobileEmployees(
         await resolveEmployeeIdsByPermission(
           result.status === "MO_REVIEW"
-            ? permissionCodes.countdownSubmitApproval
+            ? permissionCodes.countdownApproveRevisionFinal
             : permissionCodes.countdownRequestRevision,
           result.status === "MO_REVIEW" ? undefined : result.divisionId,
         ),
@@ -537,6 +638,7 @@ export class DefaultCountdownService implements CountdownService {
   }
 
   async create(session: WebSession, input: CountdownCreateRequest): Promise<CountdownDetail> {
+    assertCountdownCreateScope(session, input);
     const detail = await this.repository.createCountdown(
       {
         employeeId: session.user.employeeId,
@@ -553,11 +655,19 @@ export class DefaultCountdownService implements CountdownService {
     return detail;
   }
 
+  async createBatch(session: WebSession, input: CountdownBatchCreateRequest): Promise<string[]> {
+    for (const item of input.items) assertCountdownCreateScope(session, item);
+    const ids = await this.repository.createCountdownBatch({ employeeId: session.user.employeeId, scope: session.user.scope }, input);
+    countdownReferenceCache.delete(countdownScopeCacheKey(session));
+    return ids;
+  }
+
   async update(
     session: WebSession,
     countdownId: string,
     input: CountdownUpdateRequest,
   ): Promise<CountdownDetail | null> {
+    if (!canManageCountdown(session)) throw new Error("COUNTDOWN_REVISION_FORBIDDEN");
     const existing = await this.repository.findCountdownDetail({
       employeeId: session.user.employeeId,
       scope: session.user.scope,
@@ -574,10 +684,13 @@ export class DefaultCountdownService implements CountdownService {
       divisionId: input.divisionId ?? (existing.divisionId ?? 0),
       taskCategory: input.taskCategory ?? (existing.taskCategory as CountdownCreateRequest["taskCategory"]),
       sectionName: input.sectionName ?? (existing.sectionName ?? ""),
+      workDescription: mergeOptionalText(input.workDescription, existing.workDescription),
+      workSteps: input.workSteps,
       targetHoursInitial: input.targetHoursInitial ?? existing.targetHoursInitial,
       deadlineDate: input.deadlineDate ?? (existing.deadlineDate ?? ""),
       status: input.status ?? (existing.status as CountdownCreateRequest["status"]),
       panelId: mergeOptionalValue(input.panelId, existing.panelId),
+      findingId: mergeOptionalText(input.findingId, existing.findingId),
       jobTypeId: mergeOptionalText(input.jobTypeId, existing.jobTypeId),
       startDate: mergeOptionalText(input.startDate, existing.startDate),
       prerequisiteCoreId: mergeOptionalText(input.prerequisiteCoreId, existing.prerequisiteCoreId),
@@ -646,7 +759,7 @@ export class DefaultCountdownService implements CountdownService {
       "Countdown",
       [
         downloadColumns.map(([, header]) => header),
-        ...rows.map((row) => downloadColumns.map(([field]) => row[field] ?? "")),
+        ...uppercaseOperationalData(rows).map((row) => downloadColumns.map(([field]) => row[field] ?? "")),
       ],
       downloadColumns.map(([, header]) => Math.max(14, header.length + 4)),
     );

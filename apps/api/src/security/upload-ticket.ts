@@ -254,10 +254,10 @@ export function objectKeyFromPublicUrl(publicUrl: string): string {
   return objectKey;
 }
 
-export async function consumeUploadTicketForPublicUrl(input: {
+async function readUploadTicketForPublicUrl(input: {
   employeeId: string;
   publicUrl: string;
-}): Promise<string> {
+}, consume: boolean): Promise<string> {
   const objectKey = objectKeyFromPublicUrl(input.publicUrl);
   let client;
   try {
@@ -288,8 +288,10 @@ export async function consumeUploadTicketForPublicUrl(input: {
       throw new Error("INVALID_UPLOAD_TICKET");
     }
 
-    memoryTickets.delete(ticketKey);
-    memoryObjectIndex.delete(indexKey);
+    if (consume) {
+      memoryTickets.delete(ticketKey);
+      memoryObjectIndex.delete(indexKey);
+    }
     return objectKey;
   }
 
@@ -308,10 +310,16 @@ export async function consumeUploadTicketForPublicUrl(input: {
     throw new Error("INVALID_UPLOAD_TICKET");
   }
 
-  await Promise.all([
-    client.del(getTicketKey(nonce)),
-    client.del(getObjectKeyIndexKey(objectKey)),
-  ]);
+  if (consume) await Promise.all([
+      client.del(getTicketKey(nonce)),
+      client.del(getObjectKeyIndexKey(objectKey)),
+    ]);
 
   return objectKey;
 }
+
+export const validateUploadTicketForPublicUrl = (input: { employeeId: string; publicUrl: string }) =>
+  readUploadTicketForPublicUrl(input, false);
+
+export const consumeUploadTicketForPublicUrl = (input: { employeeId: string; publicUrl: string }) =>
+  readUploadTicketForPublicUrl(input, true);

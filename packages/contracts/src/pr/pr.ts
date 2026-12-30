@@ -37,12 +37,28 @@ export const prReferenceOptionSchema = z.object({
 });
 
 export const prItemRecordSchema = z.object({
+  intent:z.enum(["PURCHASE","HUNTING","PRICE_CHECK"]).optional(),
   itemId: z.string(),
+  masterItemId: z.string().nullable().optional(),
+  panelId: z.number().int().positive().nullable().optional(),
+  panelName: z.string().nullable().optional(),
+  countdownId: z.string().nullable().optional(),
+  sourceTransactionItemId: z.string().nullable().optional(),
+  sourceRequestId: z.string().nullable().optional(),
+  sourceRequestNumber: z.string().nullable().optional(),
   prId: z.string(),
   itemName: z.string(),
   description: z.string().nullable(),
   originType: prOriginTypeSchema.nullable(),
   qty: z.number(),
+  originalQuantity:z.string().optional(),
+  cancelledQuantity:z.string().optional(),
+  effectiveQuantity:z.string().optional(),
+  receivedQuantity:z.string().optional(),
+  processingResult:z.string().nullable().optional(),
+  completedAt:z.string().nullable().optional(),
+  processingVersion:z.number().int().positive().optional(),
+  processingStatus:z.string().optional(),
   uom: z.string(),
   estimatedPrice: z.number().nullable(),
   actualPrice: z.number().nullable(),
@@ -56,6 +72,10 @@ export const prItemRecordSchema = z.object({
 
 export const prRecordSchema = z.object({
   prId: z.string(),
+  documentVersion: z.number().int().positive().optional(),
+  submittedBy: z.string().nullable().optional(),
+  receivedBy: z.string().nullable().optional(),
+  targetDivisionId: z.number().int().positive().nullable().optional(),
   prNumber: z.string(),
   carId: z.string().nullable(),
   unitName: z.string(),
@@ -65,6 +85,7 @@ export const prRecordSchema = z.object({
   requestedByName: z.string(),
   accTracking: prApprovalStageSchema,
   status: prStatusSchema,
+  processingStatus:z.enum(["OPEN","ACTIVE","PARTIAL","CLOSED","CANCELLED","REJECTED"]).optional(),
   targetDate: z.string().nullable(),
   priority: z.string().nullable(),
   notes: z.string().nullable(),
@@ -132,6 +153,12 @@ export const prMutationEnvelopeSchema = z.object({
 });
 
 export const createPrItemSchema = z.object({
+  intent:z.enum(["PURCHASE","HUNTING","PRICE_CHECK"]).optional(),
+  detailId: z.string().trim().min(1).max(36).optional(),
+  masterItemId: z.string().trim().min(1).max(36).nullable().optional(),
+  panelId: z.number().int().positive().nullable().optional(),
+  countdownId: z.string().trim().min(1).max(36).nullable().optional(),
+  sourceTransactionItemId: z.string().trim().min(1).max(36).nullable().optional(),
   itemName: z.string().trim().min(1).max(255),
   description: z.string().trim().max(1000).nullable().optional().default(null),
   originType: prOriginTypeSchema.nullable().default(null),
@@ -142,6 +169,10 @@ export const createPrItemSchema = z.object({
 });
 
 export const createPrRequestSchema = z.object({
+  targetDivisionId: z.number().int().positive().optional(),
+  operationKey: z.string().trim().min(8).max(100).optional(),
+  businessEventKey: z.string().trim().min(8).max(160).optional(),
+  expectedVersion: z.number().int().positive().optional(),
   carId: z.string().trim().min(1).max(64),
   panelId: z.number().int().positive().nullable().optional().default(null),
   divisionName: z.string().trim().max(100).nullable().optional().default(null),
@@ -181,6 +212,9 @@ export const receivePrRequestSchema = z.object({
 });
 
 export const cancelPrRequestSchema = z.object({
+  operationKey: z.string().trim().min(8).max(100).optional(),
+  businessEventKey: z.string().trim().min(8).max(160).optional(),
+  expectedVersion: z.number().int().positive().optional(),
   reason: z.string().trim().min(1).max(1000),
 });
 

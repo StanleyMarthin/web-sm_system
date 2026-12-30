@@ -1,4 +1,5 @@
 "use client";
+import { useCommandIntent } from "@/shared/hooks/use-command-intent";
 
 import Image from "next/image";
 import { useState } from "react";
@@ -16,6 +17,7 @@ interface ReferenceOption {
 }
 
 interface RequestUser {
+  permissions: string[];
   divisionName?: string;
   scope?: { canViewAllUnits?: boolean };
   roleProfile?: {
@@ -94,9 +96,9 @@ function defaultWoTargetDate() {
 
 interface RequestsOutstandingShellProps {
   user: RequestUser;
-  woPayload: RequestPayload<WoListRow>;
-  prPayload: RequestPayload<PrListRow>;
-  vendorPayload: RequestPayload<VendorListRow>;
+  woPayload: RequestPayload<WoListRow> | null;
+  prPayload: RequestPayload<PrListRow> | null;
+  vendorPayload: RequestPayload<VendorListRow> | null;
 }
 
 export function RequestsOutstandingShell({
@@ -106,6 +108,9 @@ export function RequestsOutstandingShell({
   vendorPayload
 }: RequestsOutstandingShellProps) {
   const router = useRouter();
+  const woCommandIntent = useCommandIntent();
+  const prCommandIntent = useCommandIntent();
+  const wovCommandIntent = useCommandIntent();
   const [selectedItem, setSelectedItem] = useState<{ type: "WO" | "PR" | "WOV"; id: string } | null>(null);
 
   const isDivisionLeadScope =
@@ -355,6 +360,7 @@ export function RequestsOutstandingShell({
           throw new Error("Pilih unit, divisi tujuan, panel/parts, dan rincian pekerjaan!");
         }
         const res = await createWo({
+          operationKey: woCommandIntent.key(woForm),
           carId: woForm.carId,
           toDivisionId: Number(woForm.toDivisionId),
           requestDate: woForm.requestDate,
@@ -378,6 +384,7 @@ export function RequestsOutstandingShell({
         });
         if (!res.success) throw new Error(res.message);
         setComposerSuccess("Work Order berhasil dikirim!");
+        woCommandIntent.reset();
         setWoForm({
           carId: "",
           toDivisionId: "",
@@ -392,6 +399,8 @@ export function RequestsOutstandingShell({
           throw new Error("Pilih unit kendaraan dan lengkapi nama barang!");
         }
         const res = await createPr({
+          operationKey: prCommandIntent.key(prForm),
+          businessEventKey: prCommandIntent.key(prForm),
           carId: prForm.carId,
           divisionName: null,
           targetDate: prForm.targetDate || null,
@@ -409,6 +418,7 @@ export function RequestsOutstandingShell({
         });
         if (!res.success) throw new Error(res.message);
         setComposerSuccess("Purchase Request berhasil dikirim!");
+        prCommandIntent.reset();
         setPrForm({
           carId: "",
           targetDate: "",
@@ -424,6 +434,8 @@ export function RequestsOutstandingShell({
         }
         const selectedVendor = vendorsList.find((vendor) => vendor.value === wovForm.vendorName);
         const res = await createVendor({
+          operationKey: wovCommandIntent.key(wovForm),
+          businessEventKey: wovCommandIntent.key(wovForm),
           carId: wovForm.carId,
           coreId: null,
           prId: null,
@@ -447,6 +459,7 @@ export function RequestsOutstandingShell({
         });
         if (!res.success) throw new Error(res.message);
         setComposerSuccess("Vendor Work Order berhasil dikirim!");
+        wovCommandIntent.reset();
         setWovForm({
           carId: "",
           vendorName: "",

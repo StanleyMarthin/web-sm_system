@@ -1,3 +1,6 @@
+import { inventoryNavigation } from "@/modules/warehouse/inventory-navigation";
+import { purchaseNavigation } from "@/modules/purchase/config";
+import { unitTabHref, type UnitTab } from "@/modules/units/unit-navigation";
 import type { PermissionCode } from "@smsystem/permissions";
 import { permissionCodes, canManageRoleMatrix } from "@smsystem/permissions";
 import { isSystemSuperadminEmployee } from "@smsystem/contracts/auth";
@@ -11,6 +14,7 @@ export interface NavigationSubItem {
   label: string;
   href?: string;
   permission?: PermissionCode;
+  activeHrefs?: string[];
   subItems?: NavigationSubItem[];
 }
 
@@ -20,13 +24,13 @@ export interface NavigationItem {
   href?: string;
   permission?: PermissionCode;
   icon: NavigationIcon;
+  activeHrefs?: string[];
   subItems?: NavigationSubItem[];
   group?: string;
 }
 
 const warehouseOverview = getWarehouseSectionDefinition("overview");
-const warehouseTransactions = getWarehouseSectionDefinition("stock-movements");
-const warehouseStockCard = getWarehouseSectionDefinition("stock-card");
+const warehouseItems = getWarehouseSectionDefinition("stock-items");
 const warehouseLocations = getWarehouseSectionDefinition("reference-locations");
 
 const navigationModules: NavigationItem[] = [
@@ -44,6 +48,12 @@ const navigationModules: NavigationItem[] = [
     permission: permissionCodes.viewUnits,
     icon: "units",
     group: "Production",
+    subItems: [
+      { id: "unit-data", label: "Data Unit", href: "/units", permission: permissionCodes.viewUnits },
+      { id: "unit-catalog", label: "Catalog & Pendataan", href: "/units?tab=catalog", permission: permissionCodes.unitCatalogView },
+      { id: "unit-master-panel", label: "Tracking Panel & Part", href: "/units?tab=master-panel", permission: permissionCodes.viewUnits },
+      { id: "unit-countdown", label: "Countdown", href: "/units?tab=countdown", permission: permissionCodes.viewCountdown },
+    ],
   },
   {
     id: "planning",
@@ -161,11 +171,11 @@ const navigationModules: NavigationItem[] = [
   },
   {
     id: "requests",
-    label: "WO / WOV / PR",
+    label: "Procurement",
     href: "/requests/outstanding",
     permission: permissionCodes.profileView,
     icon: "grid",
-    group: "Procurement",
+    group: "Operational",
     subItems: [
       {
         id: "requests-outstanding",
@@ -186,6 +196,17 @@ const navigationModules: NavigationItem[] = [
         permission: permissionCodes.profileView,
       },
     ],
+  },
+  {
+    id: "field-warehouse", label: "Warehouse Request", href: "/warehouse/requests", permission: permissionCodes.warehouseRequestViewOwn, icon: "grid", group: "Operational",
+    subItems: [
+      { id: "field-warehouse-requests", label: "Permintaan & Riwayat", href: "/warehouse/requests", permission: permissionCodes.warehouseRequestViewOwn },
+      { id: "field-warehouse-loans", label: "Pinjaman & Deadline", href: "/warehouse/requests?engine=loans", permission: permissionCodes.warehouseRequestViewOwn },
+    ],
+  },
+  {
+    id: "purchase", label: "Purchase", href: "/purchase", permission: permissionCodes.purchaseView, icon: "grid", group: "Purchasing",
+    subItems: purchaseNavigation.map(item=>({id:`purchase-${item.sections[0]}`,label:item.label,href:`/purchase?section=${item.sections[0]}`,activeHrefs:item.sections.map(section=>`/purchase?section=${section}`),permission:permissionCodes.purchaseView})),
   },
   {
     id: "reports",
@@ -210,6 +231,7 @@ const navigationModules: NavigationItem[] = [
     icon: "grid",
     group: "Inventory",
     subItems: [
+      ...inventoryNavigation.map(group=>({id:`inventory-${group.sections[0]}`,label:group.label,href:`/warehouse?engine=${group.sections[0]}`,activeHrefs:group.sections.map(section=>`/warehouse?engine=${section}`),permission:permissionCodes.inventoryView})),
       {
         id: "warehouse-dashboard",
         label: warehouseOverview.label,
@@ -217,16 +239,10 @@ const navigationModules: NavigationItem[] = [
         permission: warehouseOverview.permission,
       },
       {
-        id: "warehouse-transactions",
-        label: warehouseTransactions.label,
-        href: warehouseTransactions.href,
-        permission: warehouseTransactions.permission,
-      },
-      {
-        id: "warehouse-stock-card",
-        label: warehouseStockCard.label,
-        href: warehouseStockCard.href,
-        permission: warehouseStockCard.permission,
+        id: "warehouse-items",
+        label: warehouseItems.label,
+        href: warehouseItems.href,
+        permission: warehouseItems.permission,
       },
       {
         id: "warehouse-locations",
@@ -277,9 +293,10 @@ function hasRequestAccess(permissions: readonly string[]) {
 function hasUnitCatalogAccess(permissions: readonly string[]) {
   return [
     permissionCodes.unitCatalogView,
+    permissionCodes.unitCatalogCreate,
     permissionCodes.unitCatalogSurvey,
     permissionCodes.unitCatalogManage,
-    permissionCodes.unitCatalogCreateJobdesc,
+    permissionCodes.countdownCreate,
   ].some((permission) => permissions.includes(permission));
 }
 
@@ -297,7 +314,8 @@ function hasNodePermission(
     return canManageRoleMatrix(context.roleName ?? "", permissions);
   }
   if (item.id === "job-plan") {
-    return [permissionCodes.createTask, permissionCodes.reviewTask, permissionCodes.taskView].some(code => permissions.includes(code));
+    return [permissionCodes.createTask, permissionCodes.reviewTask, permissionCodes.taskView,
+      permissionCodes.taskExecute, permissionCodes.taskSubmit].some(code => permissions.includes(code));
   }
   if (["users", "users-list", "divisions-management"].includes(item.id)) {
     return isSystemSuperadminEmployee(context.employeeId);
@@ -308,6 +326,13 @@ function hasNodePermission(
 
   if (item.id === "requests" || item.id.startsWith("requests-")) {
     return hasRequestAccess(permissions);
+  }
+
+  if (item.id.startsWith("field-warehouse")) {
+    return permissions.includes(permissionCodes.warehouseRequestViewOwn) || permissions.includes(permissionCodes.warehouseRequest);
+  }
+  if (item.id.startsWith("inventory-")) {
+    return permissions.includes(permissionCodes.inventoryView) || permissions.includes(permissionCodes.warehouseView);
   }
 
   if (item.id === "spf" || item.id === "spf-periods") {
@@ -391,4 +416,19 @@ export function buildNavigation(
   }
 
   return filteredItems;
+}
+
+export function scopeUnitsNavigation(navigation: NavigationItem[], unitId: string | null): NavigationItem[] {
+  if (!unitId) return navigation;
+  const tabs: Record<string, UnitTab> = {
+    "unit-catalog": "catalog",
+    "unit-master-panel": "master-panel",
+    "unit-countdown": "countdown",
+  };
+  return navigation.map(item => item.id !== "units" ? item : {
+    ...item,
+    subItems: (item.subItems ?? []).flatMap(subItem => subItem.id === "unit-data"
+      ? [subItem, { id: "unit-summary", label: "Summary", href: unitTabHref("summary", unitId), permission: permissionCodes.viewUnits }]
+      : [{ ...subItem, href: tabs[subItem.id] ? unitTabHref(tabs[subItem.id], unitId) : subItem.href }]),
+  });
 }

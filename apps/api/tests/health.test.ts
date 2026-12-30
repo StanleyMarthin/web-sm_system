@@ -27,9 +27,9 @@ describe("createApiFetchHandler", () => {
       timestamp: "2026-05-13T00:00:00.000Z",
     });
     expect(body.checks.map((check: { name: string }) => check.name)).toEqual([
-      "app",
-      "database",
-      "redis",
+      "APP",
+      "DATABASE",
+      "REDIS",
     ]);
   });
 

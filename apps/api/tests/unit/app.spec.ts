@@ -3,6 +3,15 @@ import { createApiFetchHandler } from "@/app";
 import { getRequestId } from "@/observability/context";
 
 describe("createApiFetchHandler global errors", () => {
+  it("retired diagram layout URLs do not read or write shared layouts", async () => {
+    const handler = createApiFetchHandler({ authService: {
+      async getCurrentUser() { throw new Error("Retired layout must not request a session or Redis"); },
+    } as never });
+    for (const method of ["GET", "PUT"]) {
+      const response = await handler(new Request("http://localhost/api/units/fixture/workflow-layout/panel-12", { method }));
+      expect(response.status).toBe(404);
+    }
+  });
   it("returns standard JSON without exposing internal errors", async () => {
     const fetchHandler = createApiFetchHandler({
       authService: {

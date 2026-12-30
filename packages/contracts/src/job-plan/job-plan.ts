@@ -42,6 +42,7 @@ export const jobPlanEmployeeOptionSchema = jobPlanReferenceOptionSchema.extend({
 });
 
 export const jobPlanCountdownOptionSchema = jobPlanReferenceOptionSchema.extend({
+  taskCategory: z.string().nullable().optional(),
   unitName: z.string(),
   carId: z.string(),
   panelId: z.number().int().positive().nullable().optional(),
@@ -50,6 +51,7 @@ export const jobPlanCountdownOptionSchema = jobPlanReferenceOptionSchema.extend(
   panelName: z.string().nullable().optional(),
   panelSectionName: z.string().nullable().optional(),
   jobName: z.string().nullable().optional(),
+  workDescription: z.string().nullable().optional(),
   kpId: z.string().nullable().optional(),
   kpName: z.string().nullable().optional(),
   qaIds: z.array(z.string()).optional().default([]),
@@ -121,9 +123,11 @@ const jobPlanRecordBaseSchema = z.object({
   draftDeadlineDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).nullable().optional(),
   draftIsRework: z.boolean().nullable().optional(),
   draftUrgent: z.boolean().nullable().optional(),
+  draftReplacesPlanId: z.string().trim().min(1).max(100).nullable().optional(),
   draftLinkedPlanId: z.string().nullable().optional(),
   draftLinkedPlanVersion: z.number().int().positive().nullable().optional(),
   draftIsNonTechnicalJob: z.boolean().nullable().optional(),
+  draftPanelCustomNote: z.string().trim().max(150).nullable().optional(),
   availablePlanHours: z.number().nullable().optional(),
   remainingHours: z.number().nullable(),
   progressPercent: z.number().nullable(),
@@ -149,7 +153,7 @@ const jobPlanRecordBaseSchema = z.object({
 export const jobPlanRecordSchema = jobPlanRecordBaseSchema.transform((row) => ({
   ...row,
   masterJobName: row.masterJobName ?? row.jobName ?? row.jobDescription ?? row.panelName ?? null,
-  instructionText: row.instructionText ?? row.note ?? "",
+  instructionText: row.instructionText || row.jobDescription || "",
   targetDailyHours: row.targetDailyHours ?? row.targetHours,
 }));
 
@@ -307,9 +311,10 @@ export const createJobPlanWorkspaceRequestSchema = z.object({
 });
 
 export const createJobPlanAdditionalCountdownRequestSchema = z.object({
-  carId: z.string().trim().min(1).max(100),
+  carId: z.string().trim().max(100).nullable().optional().default(null),
   divisionId: z.number().int().positive(),
-  panelId: z.number().int().positive(),
+  panelId: z.number().int().positive().nullable().optional().default(null),
+  panelCustomNote: z.string().trim().max(150).nullable().optional(),
   isNonTechnicalJob: z.boolean().default(false),
   urgent: z.boolean().optional(),
   jobTypeId: z.string().trim().max(100).nullable().optional().default(null),
@@ -323,6 +328,14 @@ export const createJobPlanAdditionalCountdownRequestSchema = z.object({
   note: z.string().trim().max(500).nullable().optional().default(null),
   picPlan: z.string().trim().max(50).nullable().optional(),
   requiredGrade: optionalNullableTextSchema,
+}).superRefine((input, context) => {
+  if (input.isNonTechnicalJob && input.jobDescription.length > 255) {
+    context.addIssue({ code: "custom", path: ["jobDescription"], message: "Nama aktivitas maksimal 255 karakter." });
+  }
+  if (!input.isNonTechnicalJob) {
+    if (!input.carId) context.addIssue({ code: "custom", path: ["carId"], message: "Pilih unit pekerjaan teknis." });
+    if (!input.panelId) context.addIssue({ code: "custom", path: ["panelId"], message: "Pilih panel/part pekerjaan teknis." });
+  }
 });
 
 export const createJobPlanAdditionalCountdownResponseSchema = z.object({
@@ -353,6 +366,7 @@ export const updateJobPlanStatusRequestSchema = z.object({
 
 export const jobPlanDraftRecordSchema = z.object({
   draftItemId: z.string().trim().min(1).max(120),
+  replacesPlanId: z.string().trim().min(1).max(100).nullable().optional(),
   linkedPlanId: z.string().trim().min(1).max(100).nullable().optional(),
   linkedPlanVersion: z.number().int().positive().nullable().optional(),
   sourceType: z.string().trim().min(1).max(32).default("COUNTDOWN"),
@@ -363,6 +377,7 @@ export const jobPlanDraftRecordSchema = z.object({
   divisionName: nullableTextSchema,
   panelId: z.number().int().positive().nullable().optional().default(null),
   panelName: nullableTextSchema,
+  panelCustomNote: z.string().trim().max(150).nullable().optional(),
   jobTypeId: z.string().trim().max(100).nullable().optional().default(null),
   jobName: nullableTextSchema,
   assignedUserId: z.string().trim().min(1).max(50),

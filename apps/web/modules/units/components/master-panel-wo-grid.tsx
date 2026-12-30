@@ -3,8 +3,9 @@
 import type { UnitPanelActivity, UnitPanelDetail } from "@smsystem/contracts/unit-panel";
 import type { WoCreateRequest } from "@smsystem/contracts/wo";
 import type { CellValueChangedEvent, ColDef, ICellRendererParams } from "ag-grid-community";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { createWo } from "@/shared/api/wo/wo";
+import { createCommandIntent, type CommandIntent } from "@/shared/api/command-intent";
 import { SmsAgGrid, SmsGridDraftActions } from "@/shared/datagrid/sms-ag-grid";
 import { SmartSelectCellEditor, type SmartSelectOption } from "./master-panel-smart-select-editor";
 
@@ -144,6 +145,7 @@ export function MasterPanelWoGrid({ detail, canCreateWo, onCreated }: MasterPane
   const [draftRows, setDraftRows] = useState<WoGridRow[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const commandIntents = useRef(new Map<string, CommandIntent>());
   const rows = useMemo(() => [...existingRows, ...draftRows], [draftRows, existingRows]);
 
   const columnDefs = useMemo<ColDef<WoGridRow>[]>(() => [
@@ -190,13 +192,24 @@ export function MasterPanelWoGrid({ detail, canCreateWo, onCreated }: MasterPane
     setIsSaving(true);
     setError(null);
     for (const row of validated) {
-      const result = await createWo(buildPayload(detail, row));
+      const payload = buildPayload(detail, row);
+      const intent = commandIntents.current.get(row.clientId) ?? createCommandIntent();
+      commandIntents.current.set(row.clientId, intent);
+      let result;
+      try { result = await createWo({ ...payload, operationKey: intent.key(payload) }); }
+      catch {
+        setError("Layanan WO belum dapat dihubungi. Coba simpan kembali untuk melanjutkan draft yang sama.");
+        setIsSaving(false);
+        return;
+      }
       if (!result.success) {
         setDraftRows((current) => current.map((draft) => draft.clientId === row.clientId ? { ...draft, error: result.message } : draft));
         setError(result.message);
         setIsSaving(false);
         return;
       }
+      commandIntents.current.delete(row.clientId);
+      setDraftRows(current => current.filter(draft => draft.clientId !== row.clientId));
     }
     setDraftRows([]);
     await onCreated();
@@ -216,7 +229,7 @@ export function MasterPanelWoGrid({ detail, canCreateWo, onCreated }: MasterPane
           isSaving={isSaving}
           onAdd={() => setDraftRows((current) => [...current, makeDraftRow(divisionOptions)])}
           onSave={() => void saveDrafts()}
-          onCancel={() => { setDraftRows([]); setError(null); }}
+          onCancel={() => { setDraftRows([]); commandIntents.current.clear(); setError(null); }}
         />
       </div>
       <SmsAgGrid<WoGridRow>

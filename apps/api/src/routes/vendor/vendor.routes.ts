@@ -13,6 +13,8 @@ import { requireSession } from "@/middleware/auth.middleware";
 import { requirePermission } from "@/middleware/permission.middleware";
 import type { AuthService } from "@/services/auth/auth.service";
 import type { VendorService } from "@/services/vendor/vendor.service";
+import {PurchaseError} from "@/services/purchase/purchase-policy";
+import {requestCancellationMessages} from "@/services/purchase/request-cancellation";
 import { sanitizeVendorGridQuery } from "@/services/vendor/query";
 import { applyDefaultDivisionNameFilter } from "@/services/grid/division-default";
 import { applyRequestsVisibilityScope } from "@/services/requests/scope";
@@ -47,6 +49,13 @@ function mapVendorError(request: Request, error: unknown): Response {
   }
 
   if (error instanceof Error) {
+    if (error.message === "INVENTORY_UOM_NOT_CONFIGURED") return errorResponse(request, "Satuan belum terdaftar atau sudah nonaktif. Pilih satuan aktif dari Master Satuan.", 400, error.message);
+    if (error.message === "OPERATION_CONFLICT") return errorResponse(request, "Permintaan ini sudah pernah dikirim dengan isi berbeda. Muat ulang dokumen sebelum mencoba lagi.", 409, error.message);
+    if (error.message === "WOV_COUNTDOWN_PARENT_MISMATCH") return errorResponse(request, "Pekerjaan Countdown tidak sesuai dengan unit atau panel item. Pilih kembali pekerjaan yang sesuai.", 409, error.message);
+    if (error.message === "REQUEST_SCOPE_FORBIDDEN") return errorResponse(request, "Anda tidak memiliki akses ke unit yang dipilih.", 403, error.message);
+    if (["UNIT_NOT_FOUND", "UNIT_PANEL_NOT_FOUND"].includes(error.message)) return errorResponse(request, "Unit atau panel yang dipilih tidak tersedia. Pilih kembali referensi item.", 404, error.message);
+    if(error instanceof PurchaseError&&requestCancellationMessages[error.code])return errorResponse(request,requestCancellationMessages[error.code],error.status,error.code);
+    if (/^(CANONICAL_|DOCUMENT_VERSION_|REQUEST_|WOV_.*PARENT|WOV_ITEM_|STABLE_DETAIL_|DECIMAL_)/u.test(error.message)) return errorResponse(request,error.message,409,error.message);
     if (error.message === "VENDOR_WO_NOT_FOUND") {
       return errorResponse(request, "Vendor WO tidak ditemukan.", 404, "VENDOR_WO_NOT_FOUND");
     }

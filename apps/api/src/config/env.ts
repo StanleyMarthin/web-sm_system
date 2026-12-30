@@ -17,6 +17,7 @@ export interface ApiEnv {
   API_PORT: number;
   SM_LOGIN_BASE_URL: string;
   SM_LOGIN_INTERNAL_TOKEN?: string;
+  SM_QC_BASE_URL?: string;
   SM_TASKS_BASE_URL?: string;
   JOB_PLAN_RUNTIME_BASE_URL?: string;
   WEB_ALLOWED_ORIGINS: string[];
@@ -41,6 +42,7 @@ export interface ApiEnv {
   R2_BUCKET_NAME?: string;
   R2_PUBLIC_URL?: string;
   REDIS_HOST: string;
+  REDIS_SOCKET_PATH?:string;
   REDIS_PORT: number;
   REDIS_DB: number;
   REDIS_PASSWORD?: string;
@@ -155,6 +157,7 @@ export function loadApiEnv(
     API_PORT: parseInteger(merged.API_PORT, 3001, "API_PORT"),
     SM_LOGIN_BASE_URL: loginBase,
     SM_LOGIN_INTERNAL_TOKEN: merged.SM_LOGIN_INTERNAL_TOKEN?.trim() || undefined,
+    SM_QC_BASE_URL: merged.SM_QC_BASE_URL?.trim() || undefined,
     SM_TASKS_BASE_URL: merged.SM_TASKS_BASE_URL?.trim() || undefined,
     JOB_PLAN_RUNTIME_BASE_URL: merged.JOB_PLAN_RUNTIME_BASE_URL?.trim() || undefined,
     WEB_ALLOWED_ORIGINS: (merged.WEB_ALLOWED_ORIGINS?.trim() || "")
@@ -191,6 +194,7 @@ export function loadApiEnv(
     R2_BUCKET_NAME: merged.R2_BUCKET_NAME?.trim() || undefined,
     R2_PUBLIC_URL: merged.R2_PUBLIC_URL?.trim() || undefined,
     REDIS_HOST: merged.REDIS_HOST!.trim(),
+    REDIS_SOCKET_PATH:merged.REDIS_SOCKET_PATH?.trim()||undefined,
     REDIS_PORT: parseInteger(merged.REDIS_PORT, 6379, "REDIS_PORT"),
     REDIS_DB: parseInteger(merged.REDIS_DB, 0, "REDIS_DB", 0),
     REDIS_PASSWORD: merged.REDIS_PASSWORD?.trim() || undefined,

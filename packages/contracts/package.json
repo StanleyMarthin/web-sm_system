@@ -26,6 +26,12 @@
     "./pr": "./src/pr/pr.ts",
     "./vendor": "./src/vendor/vendor.ts",
     "./warehouse": "./src/warehouse/warehouse.ts",
+    "./inventory": "./src/inventory/inventory.ts",
+    "./inventory/catalog": "./src/inventory/catalog.ts",
+    "./inventory-reports": "./src/inventory/inventory-reports.ts",
+    "./purchase": "./src/purchase/purchase.ts",
+    "./purchase-reports": "./src/purchase/purchase-reports.ts",
+    "./purchase-references": "./src/purchase/purchase-reference.ts",
     "./bubut-invoice": "./src/bubut-invoice/bubut-invoice.ts",
     "./reports": "./src/reports/reports.ts",
     "./rbac": "./src/rbac/rbac.ts",
@@ -36,6 +42,6 @@
     "./unit-bom": "./src/units/unit-bom.ts",
     "./unit-panel": "./src/units/unit-panel.ts",
     "./panel-media": "./src/units/panel-media.ts",
-    "./workflow-layout": "./src/workflow-layout/workflow-layout.ts"
+    "./panel-finding": "./src/units/panel-finding.ts"
   }
 }

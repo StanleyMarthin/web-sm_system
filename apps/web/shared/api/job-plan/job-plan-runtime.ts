@@ -135,6 +135,21 @@ export function createJobPlan(input: CreateJobPlanRuntimeRequest) {
   return postJson("", input);
 }
 
+export async function issueOwnNonTechnicalJobPlan(input: CreateJobPlanRuntimeRequest) {
+  if (!input.isNonTechnicalJob || input.employeeId !== input.userId) {
+    return { success: false as const, message: "Penerbitan langsung hanya untuk aktivitas nonteknis sendiri." };
+  }
+  try {
+    const created = await createJobPlan(input);
+    if (!created.success || created.result.approvalState === "APPROVED") return created;
+    return await mutateJobPlanApproval(created.result.planId, {
+      action: "submit", userId: input.userId, commandId: `${input.commandId}:submit`, expectedVersion: created.result.version,
+    });
+  } catch {
+    return { success: false as const, message: "Penerbitan belum terkonfirmasi. Isian tetap tersedia; muat ulang daftar sebelum mencoba lagi." };
+  }
+}
+
 export async function submitSharedJobPlanDraft(input: CreateJobPlanRuntimeRequest & {
   draftItemId: string;
   linkedPlanId?: string;
@@ -143,27 +158,42 @@ export async function submitSharedJobPlanDraft(input: CreateJobPlanRuntimeReques
   try {
     const { linkedPlanId, draftRecord, ...createInput } = input;
     let planId = linkedPlanId;
-    if (!planId) {
-      const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${input.userId}:${input.draftItemId}`));
-      const key = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-      const created = await createJobPlan({ ...createInput, commandId: `web-draft-create:${key}` });
-      if (!created.success) return created;
-      planId = created.result.planId;
-      if (draftRecord && !input.draftItemId.startsWith("qc-rework:")) {
-        const linked = await saveJobPlanDraft({ replaceItems: false, items: [{
-          ...draftRecord, linkedPlanId: planId, linkedPlanVersion: created.result.version,
-        }] });
-        if (!linked.success) return linked;
+    let cancelledLink = "";
+    let plan: ReturnType<typeof jobPlanRuntimeReadItemSchema.parse> | undefined;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (!planId) {
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${input.userId}:${input.draftItemId}${cancelledLink}`));
+        const key = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        const created = await createJobPlan({ ...createInput, commandId: `web-draft-create:${key}` });
+        if (!created.success) return created;
+        planId = created.result.planId;
+        if (draftRecord && !input.draftItemId.startsWith("qc-rework:")) {
+          const linked = await saveJobPlanDraft({ replaceItems: false, items: [{
+            ...draftRecord, linkedPlanId: planId, linkedPlanVersion: created.result.version,
+          }] });
+          if (!linked.success) return linked;
+        }
       }
+      const response = await fetch(`/api/job-plan-runtime/${encodeURIComponent(planId)}?${new URLSearchParams({ userId: input.userId })}`, {
+        credentials: "include", cache: "no-store",
+      });
+      if (!response.ok) return parseFailure(response);
+      plan = jobPlanRuntimeReadItemSchema.parse((await response.json()).data);
+      if (plan.plan_id !== planId || !plan.version) {
+        return { success: false as const, message: "Plan berbeda dari draft. Muat ulang sebelum mengajukan." };
+      }
+      if (plan.approval_state === "CANCELLED" && draftRecord && !input.draftItemId.startsWith("qc-rework:") && attempt === 0) {
+        cancelledLink = `:retry:${plan.plan_id}:${plan.version}`;
+        planId = undefined;
+        continue;
+      }
+      if (plan.core_id !== input.coreId || plan.is_overtime !== input.isOvertime || plan.urgent !== (input.urgent ?? false)
+        || (plan.replaces_plan_id || null) !== (input.replacesPlanId || null)) {
+        return { success: false as const, message: "Plan berbeda dari draft. Muat ulang sebelum mengajukan." };
+      }
+      break;
     }
-    const response = await fetch(`/api/job-plan-runtime/${encodeURIComponent(planId)}?${new URLSearchParams({ userId: input.userId })}`, {
-      credentials: "include", cache: "no-store",
-    });
-    if (!response.ok) return parseFailure(response);
-    const plan = jobPlanRuntimeReadItemSchema.parse((await response.json()).data);
-    if (plan.plan_id !== planId || plan.core_id !== input.coreId || plan.is_overtime !== input.isOvertime || plan.urgent !== (input.urgent ?? false) || !plan.version) {
-      return { success: false as const, message: "Plan berbeda dari draft. Muat ulang sebelum mengajukan." };
-    }
+    if (!plan?.version || !planId) return { success: false as const, message: "Draft belum dapat diajukan. Muat ulang lalu coba lagi." };
     const edits = {
       employeeId: input.employeeId, taskDate: input.taskDate,
       plannedStartMinute: input.plannedStartMinute, plannedWorkMinutes: input.plannedWorkMinutes,
@@ -175,9 +205,11 @@ export async function submitSharedJobPlanDraft(input: CreateJobPlanRuntimeReques
     let version = plan.version;
     if (plan.approval_state === "DRAFT") {
       if (changed) {
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify({ planId, version, ...edits })));
+        const editKey = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
         const edited = await mutateJobPlanApproval(planId, {
           ...edits, action: "edit_draft", userId: input.userId,
-          commandId: `web-draft-edit:${planId}:${version}`, expectedVersion: version,
+          commandId: `web-draft-edit:${editKey}`, expectedVersion: version,
         });
         if (!edited.success) return edited;
         version = edited.result.version;

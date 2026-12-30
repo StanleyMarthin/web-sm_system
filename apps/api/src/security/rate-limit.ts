@@ -138,7 +138,7 @@ export async function enforceSecurityRateLimit(
   const url = new URL(request.url);
   const ip = getClientIp(request);
 
-  if (request.method === "POST" && url.pathname === "/api/auth/login") {
+  if (request.method === "POST" && ["/api/auth/login", "/auth/login"].includes(url.pathname)) {
     const ipRateLimitResponse = await enforceRateLimit(
       request,
       getLoginIpRateLimitRule(ip),
@@ -164,7 +164,7 @@ export async function enforceSecurityRateLimit(
     return null;
   }
 
-  if (request.method === "POST" && url.pathname === "/api/auth/refresh") {
+  if (request.method === "POST" && ["/api/auth/refresh", "/auth/refresh"].includes(url.pathname)) {
     const deviceId = getCookie(request, DEVICE_COOKIE_NAME) ?? ip;
     return enforceRateLimit(request, {
       key: `refresh:${deviceId}`,

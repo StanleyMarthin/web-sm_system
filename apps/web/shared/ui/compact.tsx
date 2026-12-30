@@ -3,7 +3,7 @@
  * Tujuan: semua halaman terasa padat dan fokus pada data, bukan chrome UI.
  */
 
-import { useState, useRef, useEffect, Children, isValidElement, type ReactNode } from "react";
+import { useState, useRef, useEffect, useId, Children, isValidElement, type ReactNode } from "react";
 import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, Search } from "lucide-react";
 
 /* ------------------------------------------------------------------ */
@@ -28,7 +28,7 @@ export function PageHeader({
             <span className="text-muted-foreground dark:text-foreground/25">·</span>
           </>
         )}
-        <h1 className="truncate text-[16px] font-semibold text-foreground dark:text-foreground">{title}</h1>
+        <h1 className="break-words text-[16px] font-semibold text-foreground dark:text-foreground">{title}</h1>
       </div>
       {actions && <div className="flex flex-wrap items-center gap-1.5">{actions}</div>}
     </div>
@@ -105,11 +105,13 @@ export function ActionButton({
   variant = "default",
   type = "button",
   disabled,
+  sentenceCase=false,
   className = "",
   title,
   ...buttonProps
 }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: "default" | "primary" | "danger" | "success";
+  sentenceCase?:boolean;
 }) {
   const styles: Record<string, string> = {
     default:  "border border-border text-muted-foreground hover:border-border hover:bg-muted hover:text-foreground dark:border-white/[0.08] dark:text-foreground/60 dark:hover:text-foreground",
@@ -125,7 +127,7 @@ export function ActionButton({
       onClick={onClick}
       disabled={disabled}
       title={title}
-      className={`inline-flex h-9 items-center gap-1.5 border px-3 font-mono text-[12px] font-medium uppercase tracking-[0.08em] transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${styles[variant]} ${className}`}
+      className={`inline-flex h-9 items-center gap-1.5 border px-3 font-mono text-[12px] font-medium ${sentenceCase?"normal-case tracking-normal":"uppercase tracking-[0.08em]"} transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${styles[variant]} ${className}`}
     >
       {children}
     </button>
@@ -643,93 +645,44 @@ export function CompactSelect(props: React.SelectHTMLAttributes<HTMLSelectElemen
   );
 }
 
-export function SearchableSelect({
-  value,
-  onChange,
-  options,
-  placeholder = "Pilih...",
-  className = "",
-  disabled = false,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-  options: { value: string; label: string }[];
-  placeholder?: string;
-  className?: string;
-  disabled?: boolean;
+export function SearchableSelect({ value,onChange,options,placeholder="Pilih...",className="",disabled=false,id,ariaLabel,describedBy,onSearchChange,loading=false,searchError,hasMore,onLoadMore }: {
+  value:string;onChange:(value:string)=>void;options:{value:string;label:string}[];placeholder?:string;className?:string;disabled?:boolean;id?:string;ariaLabel?:string;describedBy?:string;
+  onSearchChange?:(query:string)=>void;loading?:boolean;searchError?:string;hasMore?:boolean;onLoadMore?:()=>void;
 }) {
-  const [open, setOpen] = useState(false);
-  const [search, setSearch] = useState("");
-  const containerRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    function handleClick(e: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    }
-    document.addEventListener("mousedown", handleClick);
-    return () => document.removeEventListener("mousedown", handleClick);
-  }, []);
-
-  const selected = options.find((o) => o.value === value);
-  const showSearch = options.length > 3;
-  const filtered = options.filter((o) => o.label.toLowerCase().includes(search.toLowerCase()));
-
-  return (
-    <div ref={containerRef} className={`relative ${className}`}>
-      <button
-        type="button"
-        disabled={disabled}
-        onClick={() => !disabled && setOpen(!open)}
-        className="flex h-9 w-full items-center justify-between gap-2 border border-border bg-card px-3 text-[13px] text-foreground outline-none transition-colors hover:bg-muted focus:border-primary/55 disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground dark:border-white/[0.08] dark:bg-muted dark:text-foreground/90 dark:hover:bg-white/[0.04] dark:focus:border-primary/45 dark:disabled:opacity-50"
-      >
-        <span className="truncate">{selected ? selected.label : <span className="text-muted-foreground dark:text-foreground/40">{placeholder}</span>}</span>
-        <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground dark:text-foreground/30" />
-      </button>
-
-      {open && (
-        <div className="absolute z-50 mt-1 w-full min-w-[200px] max-w-[90vw] overflow-hidden border border-border bg-popover shadow-lg dark:border-white/[0.05] dark:bg-popover dark:shadow-none">
-          {showSearch ? (
-            <div className="flex items-center gap-2 border-b border-border bg-muted px-2.5 py-1.5 dark:border-white/[0.05] dark:bg-background">
-              <Search className="h-3 w-3 text-muted-foreground dark:text-foreground/30" />
-              <input
-                type="text"
-                autoFocus
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Cari..."
-                className="w-full bg-transparent text-[13px] text-foreground outline-none placeholder:text-muted-foreground dark:text-foreground dark:placeholder:text-foreground/35"
-              />
-            </div>
-          ) : null}
-          <div className="max-h-[200px] overflow-y-auto p-1">
-            <button
-              type="button"
-              onClick={() => { onChange(""); setOpen(false); }}
-              className={`w-full px-3 py-2 text-left text-[13px] transition-colors hover:bg-muted dark:hover:bg-white/[0.05] ${!value ? "border border-primary/35 bg-transparent text-app-accent-ink dark:border-primary/30 dark:text-app-accent-ink" : "text-foreground dark:text-foreground/70"}`}
-            >
-              {placeholder}
-            </button>
-            {filtered.length === 0 ? (
-              <div className="px-3 py-3 text-center text-[12px] text-muted-foreground dark:text-foreground/45">Tidak ada hasil</div>
-            ) : (
-              filtered.map((o) => (
-                <button
-                  key={o.value}
-                  type="button"
-                  onClick={() => { onChange(o.value); setOpen(false); }}
-                  className={`w-full truncate px-3 py-2 text-left text-[13px] transition-colors hover:bg-muted dark:hover:bg-white/[0.05] ${value === o.value ? "border border-primary/35 bg-transparent text-app-accent-ink dark:border-primary/30 dark:text-app-accent-ink" : "text-foreground dark:text-foreground/85"}`}
-                >
-                  {o.label}
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
+  const [open,setOpen]=useState(false),[search,setSearch]=useState(""),[active,setActive]=useState(0);
+  const containerRef=useRef<HTMLDivElement>(null),buttonRef=useRef<HTMLButtonElement>(null);
+  const generatedId=useId(),controlId=id??generatedId,listId=`${controlId}-options`;
+  const filtered=onSearchChange?options:options.filter(option=>option.label.toLocaleLowerCase().includes(search.toLocaleLowerCase()));
+  const choices=[{value:"",label:placeholder},...filtered],selected=options.find(option=>option.value===value);
+  const close=()=>{setOpen(false);setSearch("");};
+  const choose=(next:string)=>{onChange(next);close();buttonRef.current?.focus();};
+  useEffect(()=>{
+    const outside=(event:MouseEvent)=>{if(!containerRef.current?.contains(event.target as Node)){setOpen(false);setSearch("");}};
+    document.addEventListener("mousedown",outside);return()=>document.removeEventListener("mousedown",outside);
+  },[]);
+  return <div ref={containerRef} className={`relative ${className}`} onBlur={event=>{if(!event.currentTarget.contains(event.relatedTarget)){close();}}} onKeyDown={event=>{
+    if(event.key==="Escape"&&open){event.preventDefault();event.stopPropagation();close();buttonRef.current?.focus();return;}
+    if(event.key==="ArrowDown"||event.key==="ArrowUp"){
+      event.preventDefault();const next=open?(active+(event.key==="ArrowDown"?1:-1)+choices.length)%choices.length:Math.max(0,choices.findIndex(option=>option.value===value));
+      if(!open)onSearchChange?.("");setOpen(true);setActive(next);requestAnimationFrame(()=>document.getElementById(`${listId}-${next}`)?.scrollIntoView({block:"nearest"}));
+    }else if(event.key==="Enter"&&open){event.preventDefault();choose(choices[active]?.value??"");}
+  }}>
+    <button ref={buttonRef} id={controlId} type="button" role="combobox" aria-label={ariaLabel} aria-describedby={describedBy} aria-expanded={open} aria-haspopup="listbox" aria-controls={listId} aria-activedescendant={open?`${listId}-${active}`:undefined} disabled={disabled}
+      onClick={()=>{if(open)close();else{onSearchChange?.("");setOpen(true);setActive(Math.max(0,choices.findIndex(option=>option.value===value)));}}}
+      className="flex min-h-11 w-full items-center justify-between gap-2 border border-border bg-card px-3 py-2 text-left text-[13px] text-foreground transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground sm:min-h-9 dark:border-white/[0.08] dark:bg-muted">
+      <span className={`truncate ${selected?"":"text-muted-foreground"}`}>{selected?.label??placeholder}</span><ChevronDown aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground" />
+    </button>
+    {open?<div className="absolute z-50 mt-1 w-full min-w-0 overflow-hidden border border-border bg-popover shadow-lg">
+      {options.length>3||onSearchChange?<div className="flex items-center gap-2 border-b border-border px-3 py-1"><Search aria-hidden="true" className="h-4 w-4 shrink-0 text-muted-foreground"/><input autoFocus type="search" role="combobox" aria-label={`Cari ${ariaLabel??"pilihan"}`} aria-expanded="true" aria-controls={listId} aria-activedescendant={`${listId}-${active}`} aria-autocomplete="list" value={search} onChange={event=>{setSearch(event.target.value);setActive(0);onSearchChange?.(event.target.value);}} placeholder="Ketik untuk mencari..." className="min-h-11 min-w-0 w-full bg-transparent text-sm outline-none focus-visible:ring-2 focus-visible:ring-primary"/></div>:null}
+      <div id={listId} role="listbox" aria-label={ariaLabel??"Pilihan"} className="max-h-56 overflow-y-auto p-1">
+        {choices.map((option,index)=><button key={option.value} id={`${listId}-${index}`} type="button" role="option" tabIndex={-1} aria-selected={value===option.value} onMouseMove={()=>setActive(index)} onMouseDown={event=>event.preventDefault()} onClick={()=>choose(option.value)} className={`flex min-h-11 w-full items-center px-3 py-2 text-left text-sm sm:min-h-9 ${active===index?"bg-muted":""} ${value===option.value?"font-medium text-app-accent-ink":"text-foreground"}`}><span className="truncate">{option.label}</span></button>)}
+        {filtered.length===0&&!loading&&!searchError?<p className="px-3 py-3 text-sm text-muted-foreground">Tidak ada pilihan yang cocok.</p>:null}
+      </div>
+      {loading?<p role="status" className="px-3 py-2 text-sm text-muted-foreground">Mencari...</p>:null}
+      {searchError?<p role="alert" className="px-3 py-2 text-sm text-destructive">{searchError}</p>:null}
+      {hasMore&&onLoadMore?<button type="button" disabled={loading} onClick={onLoadMore} className="min-h-11 w-full border-t border-border px-3 py-2 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-primary">Muat pilihan berikutnya</button>:null}
+    </div>:null}
+  </div>;
 }
 
 export function CompactTextarea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement>) {

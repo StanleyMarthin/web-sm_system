@@ -201,3 +201,76 @@ test("does not submit or remove a supplemental draft linked to an ordinary plan"
   expect(result.success).toBe(false);
   expect(mutations).toEqual([]);
 });
+
+
+test("retries a cancelled linked ordinary draft with one stable new identity, retaining the cancelled plan", async () => {
+  const record = jobPlanDraftRecordSchema.parse({
+    draftItemId: "draft-retry", coreId: draft.coreId, assignedUserId: draft.employeeId,
+    taskDate: draft.taskDate, targetHours: 1, startTime: "08:00", finishTime: "09:00", jobDescription: draft.jobDescription,
+  });
+  const calls: Array<{path: string; method: string; body: Record<string, unknown>}> = [];
+  globalThis.fetch = (async (url, options) => {
+    const path = new URL(String(url), "http://localhost").pathname;
+    const method = options?.method ?? "GET";
+    const body = options?.body ? JSON.parse(String(options.body)) : {};
+    calls.push({path, method, body});
+    if (method === "GET") return ok(path.endsWith("PLAN-1") ? snapshot(8, "CANCELLED") : {...snapshot(1), plan_id: "PLAN-2"});
+    if (path === "/api/job-plan-runtime") return ok({planId: "PLAN-2", version: 1, approvalState: "DRAFT"});
+    if (method === "PUT") return Response.json({success: false, message: "Jam rencana bertumpuk"}, {status: 409});
+    return ok({status: "DRAFT"});
+  }) as typeof fetch;
+  const input = {...draft, draftItemId: record.draftItemId, linkedPlanId: "PLAN-1", draftRecord: record};
+  expect((await submitSharedJobPlanDraft(input)).success).toBe(false);
+  expect((await submitSharedJobPlanDraft(input)).success).toBe(false);
+  const creates = calls.filter(c => c.method === "POST" && c.path === "/api/job-plan-runtime");
+  expect(creates).toHaveLength(2);
+  expect(creates[0]?.body.commandId).toBe(creates[1]?.body.commandId);
+  expect(calls.some(c => c.method !== "GET" && c.path.endsWith("PLAN-1"))).toBe(false);
+  expect(calls.filter(c => c.path === "/api/job-plan/draft")[0]?.body).toMatchObject({items: [{...record, linkedPlanId: "PLAN-2", linkedPlanVersion: 1}]});
+  expect(calls.some(c => c.path.endsWith("draft/delete"))).toBe(false);
+});
+
+test("rejects a draft linked to a different replacement source", async () => {
+  const mutations: string[] = [];
+  globalThis.fetch = (async (url, options) => {
+    if (!options?.method) return ok({...snapshot(), urgent: true, replaces_plan_id: "OTHER-PLAN"});
+    mutations.push(String(url)); return ok({planId: "PLAN-1", version: 8});
+  }) as typeof fetch;
+  expect((await submitSharedJobPlanDraft({...draft, linkedPlanId: "PLAN-1", urgent: true, replacesPlanId: "SOURCE-PLAN"})).success).toBe(false);
+  expect(mutations).toEqual([]);
+});
+
+
+test("corrected draft edits use a new idempotency identity while unchanged retries reuse it", async () => {
+  const commands: unknown[] = [];
+  globalThis.fetch = (async (_url, options) => {
+    if (!options?.method) return ok(snapshot());
+    const payload = JSON.parse(String(options.body));
+    if (payload.action === "edit_draft") commands.push(payload.commandId);
+    return Response.json({success: false, message: "Jam tidak sesuai"}, {status: 409});
+  }) as typeof fetch;
+  for (const start of [540, 540, 600]) await submitSharedJobPlanDraft({...draft, linkedPlanId: "PLAN-1", plannedStartMinute: start});
+  expect(commands).toHaveLength(3);
+  expect(commands[0]).toBe(commands[1]);
+  expect(commands[0]).not.toBe(commands[2]);
+});
+
+
+test("allows an explicitly rescheduled cancelled additional draft to become overtime", async () => {
+  const record = jobPlanDraftRecordSchema.parse({draftItemId: "draft-additional", coreId: draft.coreId,
+    assignedUserId: draft.employeeId, taskDate: draft.taskDate, targetHours: 1, startTime: "17:00", finishTime: "18:00",
+    jobDescription: draft.jobDescription, isOvertime: true, urgent: true});
+  const posts: Record<string, unknown>[] = [];
+  globalThis.fetch = (async (url, options) => {
+    const path = String(url);
+    if (!options?.method) return ok(path.includes("OLD-PLAN") ? {...snapshot(8, "CANCELLED"), plan_id: "OLD-PLAN", urgent: true}
+      : {...snapshot(1), plan_id: "NEW-PLAN", urgent: true, is_overtime: true, planned_start_minute: 1020, planned_finish_minute: 1080});
+    const body = JSON.parse(String(options.body));
+    if (path.endsWith("/api/job-plan-runtime")) { posts.push(body); return ok({planId: "NEW-PLAN", version: 1}); }
+    return ok({planId: "NEW-PLAN", version: 2, status: "DRAFT"});
+  }) as typeof fetch;
+  const result = await submitSharedJobPlanDraft({...draft, draftItemId: record.draftItemId, draftRecord: record,
+    linkedPlanId: "OLD-PLAN", urgent: true, isOvertime: true, plannedStartMinute: 1020});
+  expect(result.success).toBe(true);
+  expect(posts[0]).toMatchObject({isOvertime: true, urgent: true, plannedStartMinute: 1020});
+});

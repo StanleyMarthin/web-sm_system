@@ -129,6 +129,8 @@ class InMemoryGalleryRepository implements GalleryRepository {
           afterCount: 0,
           defectCount: 0,
           submittedToLedger: false,
+          canUploadPhotos: true,
+          recordSource: "ACTUAL",
         } satisfies GalleryRecord,
       ],
       total: 1,
@@ -146,6 +148,18 @@ class InMemoryGalleryRepository implements GalleryRepository {
 
   async getActualContext() {
     return this.context;
+  }
+
+  async listPlanContextsByPlanIds() {
+    return [];
+  }
+
+  async findActualIdsByPlanIds() {
+    return [];
+  }
+
+  async listPhotoUrlsByActualIds() {
+    return [];
   }
 
   async listPhotosByActualId() {
@@ -292,6 +306,7 @@ describe("DefaultGalleryService", () => {
           return;
         },
       } satisfies AuditService,
+      { async listByCoreIds() { return []; }, async listByDate() { return []; }, async getByPlanId() { return null; } },
     );
 
     const list = await service.listGallery(sampleSession, {

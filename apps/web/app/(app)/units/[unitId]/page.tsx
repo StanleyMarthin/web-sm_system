@@ -1,18 +1,20 @@
 import { permissionCodes } from "@smsystem/permissions";
-import { encodeGridFilterToken, parseGridFilterToken } from "@smsystem/contracts/grid";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { UnitWorkspaceShell } from "@/modules/units/components/unit-workspace-shell";
 import { fetchCurrentUser } from "@/shared/auth/server";
-import { fetchCountdownBoard } from "@/shared/api/countdown/countdown";
-import { fetchUnitBom, fetchUnitDetail, fetchUnitPanels, fetchUnitWorkspace } from "@/shared/api/units/units";
+import { fetchUnitDetail, fetchUnitWorkspace } from "@/shared/api/units/units";
 import { ModuleUnavailableState } from "@/shared/ui/module-unavailable-state";
+import { UnitScopeFilter } from "@/modules/units/components/unit-scope-filter";
+import { UnitSurfacePage } from "@/modules/units/components/unit-surface-page";
+import { resolveUnitTab, unitTabHref } from "@/modules/units/unit-navigation";
 
 const unitCatalogPermissions = new Set<string>([
   permissionCodes.unitCatalogView,
+  permissionCodes.unitCatalogCreate,
   permissionCodes.unitCatalogSurvey,
   permissionCodes.unitCatalogManage,
-  permissionCodes.unitCatalogCreateJobdesc,
+  permissionCodes.countdownCreate,
 ]);
 
 interface UnitDetailPageProps {
@@ -29,40 +31,27 @@ async function UnitDetailPageContent({ params, searchParams }: UnitDetailPagePro
   const { unitId } = await params;
   const resolvedSearchParams = await searchParams;
   const activeTab = resolveSingleSearchParam(resolvedSearchParams?.tab);
-  const requestedFilters = resolvedSearchParams?.filter;
-  const countdownFilters = (Array.isArray(requestedFilters) ? requestedFilters : requestedFilters ? [requestedFilters] : [])
-    .filter((token) => parseGridFilterToken(token)?.field !== "unitId");
+  const tab = resolveUnitTab(activeTab);
+  if (tab && tab !== activeTab) redirect(unitTabHref(tab, unitId));
+  if (tab && tab !== "summary") return <UnitSurfacePage tab={tab} unitId={unitId} searchParams={resolvedSearchParams ?? {}} />;
   const requestHeaders = await headers();
   const cookieHeader = requestHeaders.get("cookie") ?? "";
   const [
     { payload: detailPayload, status: detailStatus },
     { payload: workspacePayload, status: workspaceStatus },
-    { payload: bomPayload, status: bomStatus },
-    { payload: masterPanelPayload, status: masterPanelStatus },
-    { payload: countdownPayload, status: countdownStatus },
     { user },
   ] =
     await Promise.all([
       fetchUnitDetail(cookieHeader, unitId),
       fetchUnitWorkspace(cookieHeader, unitId),
-      fetchUnitBom(cookieHeader, unitId),
-      activeTab === "master-panel"
-        ? fetchUnitPanels(cookieHeader, unitId)
-        : Promise.resolve({ payload: null, status: 200 }),
-      activeTab === "countdown"
-        ? fetchCountdownBoard(cookieHeader, {
-            ...resolvedSearchParams,
-            filter: [encodeGridFilterToken({ field: "unitId", operator: "eq", value: unitId }), ...countdownFilters],
-          })
-        : Promise.resolve({ payload: null, status: 200 }),
       fetchCurrentUser(cookieHeader),
     ]);
 
-  if (detailStatus === 401 || workspaceStatus === 401 || bomStatus === 401 || masterPanelStatus === 401 || countdownStatus === 401) {
+  if (detailStatus === 401 || workspaceStatus === 401) {
     redirect("/login");
   }
 
-  if (detailStatus === 403 || workspaceStatus === 403 || bomStatus === 403 || masterPanelStatus === 403 || countdownStatus === 403) {
+  if (detailStatus === 403 || workspaceStatus === 403) {
     redirect("/forbidden");
   }
 
@@ -82,13 +71,12 @@ async function UnitDetailPageContent({ params, searchParams }: UnitDetailPagePro
 
   return (
     <div className="space-y-6">
+      <UnitScopeFilter key={`scope:${unitId}`} tab="summary" unitId={unitId} unitName={detailPayload.data.unit.unitName} canDiscoverUnits={Boolean(user?.permissions.includes(permissionCodes.viewUnits))} />
       <UnitWorkspaceShell
+        key={unitId}
         unit={detailPayload.data.unit}
         workspace={workspacePayload.data}
-        bom={bomPayload?.data ?? null}
-        masterPanels={masterPanelPayload?.data ?? null}
-        canManagePhotos={Boolean(user?.permissions.includes(permissionCodes.galleryPhotoManage))}
-        canDownloadPhotos={Boolean(user?.permissions.includes(permissionCodes.galleryDownload))}
+        masterPanels={null}
         canManageUnit={Boolean(
           user && (
             user.scope.canViewAllUnits
@@ -101,24 +89,14 @@ async function UnitDetailPageContent({ params, searchParams }: UnitDetailPagePro
         canCreateWo={Boolean(user?.permissions.includes(permissionCodes.woCreate))}
         canCreatePr={Boolean(user?.permissions.includes(permissionCodes.prCreate))}
         canCreateVendor={Boolean(user?.permissions.includes(permissionCodes.vendorCreate))}
+        canCreateCatalog={Boolean(user?.permissions.includes(permissionCodes.unitCatalogCreate))}
+        canCreateCountdown={Boolean(user?.permissions.includes(permissionCodes.countdownCreate))}
+        canCreatePanels={Boolean(user && [permissionCodes.viewUnits, permissionCodes.unitDetailView].every(code => user.permissions.includes(code)) && [permissionCodes.countdownCreate, permissionCodes.unitPanelManage].some(code => user.permissions.includes(code)))}
         canManageCatalog={Boolean(user?.permissions.includes(permissionCodes.unitCatalogManage))}
         canUseCatalog={Boolean(
           user?.permissions.some((permission) => unitCatalogPermissions.has(permission)),
         )}
-        countdownBoard={countdownPayload ? {
-          rows: countdownPayload.data,
-          references: countdownPayload.references ?? {
-            divisions: [],
-            units: [],
-            panels: [],
-            sections: [],
-            jobTypes: [],
-            taskCategories: [],
-          },
-          canManage: countdownPayload.canManage ?? false,
-          meta: countdownPayload.meta,
-          state: countdownPayload.query,
-        } : null}
+        countdownBoard={null}
       />
     </div>
   );

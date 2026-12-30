@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, CheckCircle2, Info, XCircle } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, useRef, useId } from "react";
 import { ActionButton } from "@/shared/ui/compact";
 
 type SweetAlertTone = "success" | "error" | "warning" | "info";
@@ -12,6 +12,7 @@ interface ConfirmState {
   tone: SweetAlertTone;
   confirmLabel: string;
   cancelLabel: string;
+  returnFocusTo: Element | null;
   resolve: (value: boolean) => void;
 }
 
@@ -55,6 +56,8 @@ function toneStyles(tone: SweetAlertTone) {
 }
 
 export function useSweetAlert() {
+  const dialog=useRef<HTMLDialogElement>(null);
+  const titleId=useId();
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
   const [notices, setNotices] = useState<NoticeState[]>([]);
 
@@ -76,24 +79,20 @@ export function useSweetAlert() {
     };
   }, [notices]);
 
-  useEffect(() => {
-    if (!confirmState) return;
-    const pendingConfirmation = confirmState;
-
-    function cancelOnEscape(event: KeyboardEvent) {
-      if (event.key !== "Escape") return;
-      pendingConfirmation.resolve(false);
-      setConfirmState(null);
-    }
-
-    window.addEventListener("keydown", cancelOnEscape);
-    return () => window.removeEventListener("keydown", cancelOnEscape);
-  }, [confirmState]);
+  useEffect(()=>{
+    if(!confirmState)return;
+    const previous=confirmState.returnFocusTo,element=dialog.current;
+    element?.showModal();
+    return()=>{
+      element?.close();
+      requestAnimationFrame(()=>{if(previous instanceof HTMLElement&&previous.isConnected)previous.focus();});
+    };
+  },[confirmState]);
 
   const alertElement = useMemo(() => (
     <>
       {notices.length > 0 ? (
-        <div role="status" aria-live="polite" className="fixed right-4 top-4 z-[80] flex w-full max-w-sm flex-col gap-2">
+        <div role="status" aria-live="polite" className="fixed inset-x-4 top-4 z-[80] flex max-w-sm flex-col gap-2 sm:left-auto sm:w-full">
           {notices.map((notice) => {
             const styles = toneStyles(notice.tone);
 
@@ -118,7 +117,7 @@ export function useSweetAlert() {
       ) : null}
 
       {confirmState ? (
-        <div role="dialog" aria-modal="true" aria-labelledby="sweet-alert-title" className="fixed inset-0 z-[90] flex items-center justify-center bg-black/60 p-4">
+        <dialog ref={dialog} role="alertdialog" aria-labelledby={titleId} aria-describedby={`${titleId}-description`} onCancel={event=>{event.preventDefault();event.stopPropagation();confirmState.resolve(false);setConfirmState(null);}} className="m-auto max-h-[90svh] w-[calc(100%-2rem)] max-w-md overflow-y-auto border-0 bg-transparent p-0 text-foreground backdrop:bg-black/60">
           <div className="w-full max-w-md border border-border bg-card p-5 shadow-sm dark:border-white/[0.08] dark:bg-card dark:shadow-none">
             <div className="flex items-start gap-3">
               <div className={`mt-0.5 border p-2 ${toneStyles(confirmState.tone).ring}`}>
@@ -128,13 +127,14 @@ export function useSweetAlert() {
                 <p className="text-[10px] uppercase tracking-[0.16em] text-app-accent-ink dark:text-app-accent-ink/70">
                   Konfirmasi
                 </p>
-                <h3 id="sweet-alert-title" className="mt-1 text-base font-semibold text-foreground dark:font-medium dark:text-foreground">{confirmState.title}</h3>
-                <p className="mt-2 text-sm leading-6 text-muted-foreground dark:text-foreground/65">{confirmState.description}</p>
+                <h3 id={titleId} className="mt-1 text-base font-semibold text-foreground dark:font-medium dark:text-foreground">{confirmState.title}</h3>
+                <p id={`${titleId}-description`} className="mt-2 text-sm leading-6 text-muted-foreground">{confirmState.description}</p>
               </div>
             </div>
 
             <div className="mt-5 flex justify-end gap-2 border-t border-border pt-4 dark:border-white/[0.05]">
-              <ActionButton
+              <ActionButton sentenceCase
+                autoFocus className="min-h-11 normal-case tracking-normal"
                 onClick={() => {
                   confirmState.resolve(false);
                   setConfirmState(null);
@@ -142,8 +142,8 @@ export function useSweetAlert() {
               >
                 {confirmState.cancelLabel}
               </ActionButton>
-              <ActionButton
-                variant={toneStyles(confirmState.tone).button}
+              <ActionButton sentenceCase
+                variant={toneStyles(confirmState.tone).button} className="min-h-11 normal-case tracking-normal"
                 onClick={() => {
                   confirmState.resolve(true);
                   setConfirmState(null);
@@ -153,10 +153,10 @@ export function useSweetAlert() {
               </ActionButton>
             </div>
           </div>
-        </div>
+        </dialog>
       ) : null}
     </>
-  ), [confirmState, notices]);
+  ), [confirmState, notices, titleId]);
 
   const pushNotice = useCallback((tone: SweetAlertTone, title: string, description?: string) => {
     setNotices((currentValue) => [
@@ -184,6 +184,7 @@ export function useSweetAlert() {
         tone: options.tone ?? "warning",
         confirmLabel: options.confirmLabel ?? "Lanjutkan",
         cancelLabel: options.cancelLabel ?? "Batal",
+        returnFocusTo: document.activeElement,
         resolve,
       });
     });

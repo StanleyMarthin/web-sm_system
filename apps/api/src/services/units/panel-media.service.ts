@@ -1,3 +1,4 @@
+import { unitSurveyScope } from "./unit-survey-scope";
 import type { CreatePanelMediaRequest, PanelMediaCollection, PanelMediaDestination, PanelMediaSource } from "@smsystem/contracts/panel-media";
 import { panelMediaRecordSchema } from "@smsystem/contracts/panel-media";
 import { hasAnyPermission, hasPermission, permissionCodes } from "@smsystem/permissions";
@@ -15,6 +16,8 @@ const vendorWritePermissions = [permissionCodes.vendorCreate, permissionCodes.ve
 export interface PanelMediaService {
   getCollection(session: WebSession, unitId: string, panelId: number): Promise<PanelMediaCollection | null>;
   getVendorCollection(session: WebSession, wovId: string): Promise<PanelMediaCollection | null>;
+  createVendorDocument(session: WebSession, wovId: string, input: CreatePanelMediaRequest): Promise<{ id: string }>;
+  uploadVendorFile(session: WebSession, wovId: string, input: { filename: string; contentType: string; bytes: Uint8Array<ArrayBuffer> }): Promise<{ publicUrl: string; objectKey: string }>;
   create(session: WebSession, unitId: string, panelId: number, input: CreatePanelMediaRequest): Promise<{ id: string }>;
   uploadFile(session: WebSession, unitId: string, panelId: number, input: { source: "INITIAL" | "VENDOR"; sourceId: string; filename: string; contentType: string; bytes: Uint8Array<ArrayBuffer> }): Promise<{ publicUrl: string; objectKey: string }>;
 }
@@ -29,6 +32,7 @@ export class DefaultPanelMediaService implements PanelMediaService {
   ) {}
 
   private canUpload(session: WebSession, source: PanelMediaSource) {
+    if (source === "CATALOG") return false;
     const permissions = session.user.permissions;
     if (source === "INITIAL") return hasAnyPermission(permissions, [permissionCodes.unitPanelManage, permissionCodes.unitCatalogManage, permissionCodes.unitCatalogSurvey]);
     if (source === "JOBDESC") return hasPermission(permissions, permissionCodes.galleryPhotoManage);
@@ -37,7 +41,7 @@ export class DefaultPanelMediaService implements PanelMediaService {
   }
 
   async getCollection(session: WebSession, unitId: string, panelId: number): Promise<PanelMediaCollection | null> {
-    const context = await this.repository.findPanel(unitId, panelId, session.user.employeeId, session.user.scope);
+    const context = await this.repository.findPanel(unitId, panelId, session.user.employeeId, unitSurveyScope(session));
     if (!context) return null;
     const params = { ...context, employeeId: session.user.employeeId, scope: session.user.scope };
     const permissions = session.user.permissions;
@@ -51,6 +55,7 @@ export class DefaultPanelMediaService implements PanelMediaService {
         warnings.push(`Dokumentasi ${source} belum dapat dimuat. Coba lagi atau hubungi MIS.`);
       }
     };
+    if (hasAnyPermission(permissions, [permissionCodes.unitCatalogView, permissionCodes.unitCatalogSurvey, permissionCodes.unitCatalogManage]) && this.repository.listCatalog) await optionalSource("catalog", () => this.repository.listCatalog!(params));
     if (hasPermission(permissions, permissionCodes.galleryView)) await optionalSource("pengerjaan", () => this.repository.listJobs(params));
     if (hasPermission(permissions, permissionCodes.vendorView)) await optionalSource("vendor", () => this.repository.listVendor(params));
     if (hasAnyPermission(permissions, [permissionCodes.spfAdmin, permissionCodes.spfApprove, permissionCodes.spfPublish])) await optionalSource("SPF", () => this.repository.listSpf(params));
@@ -76,16 +81,23 @@ export class DefaultPanelMediaService implements PanelMediaService {
     if (!hasPermission(session.user.permissions, permissionCodes.vendorView)) throw new Error("FORBIDDEN");
     const panel = await this.repository.findVendorPanel(wovId, session.user.employeeId, session.user.scope);
     if (!panel) return null;
-    const collection = await this.getCollection(session, panel.unitId, panel.panelId);
-    if (!collection) return null;
-    collection.media = collection.media.filter((photo) => photo.source === "VENDOR" && photo.sourceId === wovId);
-    collection.destinations = collection.destinations.filter((destination) => destination.source === "VENDOR" && destination.sourceId === wovId);
+    const source = await this.repository.listVendor({ ...panel, employeeId: session.user.employeeId, scope: session.user.scope, vendorId: wovId });
+    const warnings: string[] = [];
+    const collection = { ...panel, warnings,
+      media: source.media.filter(photo => {
+        if (photo.sourceId !== wovId) return false;
+        if (panelMediaRecordSchema.safeParse(photo).success) return true;
+        warnings.push("Ada tautan dokumentasi WOV yang tidak valid dan belum dapat ditampilkan.");
+        return false;
+      }).map(photo => ({ ...photo, canDownload: hasPermission(session.user.permissions, permissionCodes.galleryDownload) })),
+      destinations: source.destinations.filter(destination => destination.sourceId === wovId).map(destination => ({ ...destination, canUpload: destination.canUpload && this.canUpload(session, "VENDOR") })),
+    };
     return collection.destinations.length ? collection : null;
   }
 
   private async destination(session: WebSession, unitId: string, panelId: number, source: "INITIAL" | "VENDOR", sourceId: string): Promise<PanelMediaDestination> {
     if (!this.canUpload(session, source)) throw new Error("FORBIDDEN");
-    const context = await this.repository.findPanel(unitId, panelId, session.user.employeeId, session.user.scope);
+    const context = await this.repository.findPanel(unitId, panelId, session.user.employeeId, source === "INITIAL" ? unitSurveyScope(session) : session.user.scope);
     if (!context) throw new Error("PANEL_MEDIA_NOT_FOUND");
     const params: PanelMediaScope = { ...context, employeeId: session.user.employeeId, scope: session.user.scope };
     const rows = source === "INITIAL" ? await this.repository.listInitial(params) : await this.repository.listVendor(params);
@@ -100,24 +112,44 @@ export class DefaultPanelMediaService implements PanelMediaService {
     const url = new URL(input.url);
     if (url.protocol !== "https:") throw new Error("INVALID_EXTERNAL_MEDIA_URL");
     const isDrive = ["drive.google.com", "docs.google.com"].includes(url.hostname.toLowerCase());
-    if (!isDrive) await this.uploadTicketStore.consumeUploadTicketForPublicUrl({ employeeId: session.user.employeeId, publicUrl: input.url });
+    if (!isDrive && input.source === "INITIAL") await this.uploadTicketStore.consumeUploadTicketForPublicUrl({ employeeId: session.user.employeeId, publicUrl: input.url });
     const context = { unitId, panelId, panelName: "", url: input.url, caption: input.caption ?? null };
     const result = input.source === "INITIAL"
       ? await this.repository.createInitial(context)
       : await this.repository.createVendor({ ...context, sourceId: input.sourceId, mediaType: input.mediaType, employeeId: session.user.employeeId });
-    await this.audit.log({ actorId: session.user.employeeId, actorName: session.user.fullName, action: "unit.panel.media.create", module: input.source === "VENDOR" ? "vendor" : "units", recordId: result.id, newValue: { ...input, unitId, panelId } });
+    if (input.source === "INITIAL") await this.audit.log({ actorId: session.user.employeeId, actorName: session.user.fullName, action: "unit.panel.media.create", module: "units", recordId: result.id, newValue: { ...input, unitId, panelId } });
     return result;
   }
 
   async uploadFile(session: WebSession, unitId: string, panelId: number, input: { source: "INITIAL" | "VENDOR"; sourceId: string; filename: string; contentType: string; bytes: Uint8Array<ArrayBuffer> }) {
     await this.destination(session, unitId, panelId, input.source, input.sourceId);
+    return this.uploadBytes(session, `panel-media/${encodeURIComponent(unitId)}/${panelId}/${input.source.toLowerCase()}/${encodeURIComponent(input.sourceId)}`, input);
+  }
+
+  async createVendorDocument(session: WebSession, wovId: string, input: CreatePanelMediaRequest) {
+    if (input.source !== "VENDOR" || input.sourceId !== wovId) throw new Error("PANEL_MEDIA_NOT_FOUND");
+    const collection = await this.getVendorCollection(session, wovId);
+    if (!collection) throw new Error("PANEL_MEDIA_NOT_FOUND");
+    if (!collection.destinations.some(destination => destination.canUpload)) throw new Error("FORBIDDEN");
+    return this.repository.createVendor({ unitId: collection.unitId, panelId: collection.panelId, panelName: collection.panelName,
+      sourceId: wovId, url: input.url, caption: input.caption ?? null, mediaType: input.mediaType, employeeId: session.user.employeeId });
+  }
+
+  async uploadVendorFile(session: WebSession, wovId: string, input: { filename: string; contentType: string; bytes: Uint8Array<ArrayBuffer> }) {
+    const collection = await this.getVendorCollection(session, wovId);
+    if (!collection) throw new Error("PANEL_MEDIA_NOT_FOUND");
+    if (!collection.destinations.some(destination => destination.canUpload)) throw new Error("FORBIDDEN");
+    return this.uploadBytes(session, `vendor-media/${encodeURIComponent(wovId)}`, input);
+  }
+
+  private async uploadBytes(session: WebSession, prefix: string, input: { contentType: string; bytes: Uint8Array<ArrayBuffer> }) {
     const contentType = normalizeAllowedGalleryMediaContentType(input.contentType);
     const contentLength = parseGalleryMediaContentLength(String(input.bytes.byteLength), contentType);
     if (contentType === "video/mp4") {
       if (input.bytes.length < 12 || new TextDecoder().decode(input.bytes.subarray(4, 8)) !== "ftyp") throw new Error("INVALID_UPLOAD_CONTENT_TYPE");
     } else assertImageMagicBytes(contentType, input.bytes);
     const nonce = createUploadNonce();
-    const objectKey = `panel-media/${encodeURIComponent(unitId)}/${panelId}/${input.source.toLowerCase()}/${encodeURIComponent(input.sourceId)}/${nonce}.${extensionForGalleryMediaContentType(contentType)}`;
+    const objectKey = `${prefix}/${nonce}.${extensionForGalleryMediaContentType(contentType)}`;
     const ticket = await this.tickets.createTicket({ objectKey, contentType, contentLength });
     await this.uploadTicketStore.storeUploadTicket({ nonce, employeeId: session.user.employeeId, objectKey });
     try {

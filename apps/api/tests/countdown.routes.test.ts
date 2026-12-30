@@ -17,7 +17,7 @@ const sampleUser: AuthUser = {
   divisionId: 29,
   divisionName: "MANAGER PRODUKSI",
   grade: "KEPALA PRODUKSI",
-  permissions: [permissionCodes.viewCountdown],
+  permissions: [permissionCodes.viewCountdown, permissionCodes.countdownImport],
   scope: {
     canViewAllUnits: false,
     canViewAssignedUnits: true,
@@ -251,7 +251,7 @@ describe("countdown routes", () => {
             ...sampleSession,
             user: {
               ...sampleUser,
-              permissions: [permissionCodes.viewCountdown, permissionCodes.updatePlan],
+              permissions: [permissionCodes.viewCountdown, permissionCodes.updatePlan, permissionCodes.countdownCreate, permissionCodes.countdownUpdate, permissionCodes.countdownImport],
               scope: {
                 ...sampleUser.scope,
                 canViewAllUnits: true,
@@ -319,7 +319,7 @@ describe("countdown routes", () => {
             ...sampleSession,
             user: {
               ...sampleUser,
-              permissions: [permissionCodes.viewCountdown, permissionCodes.updatePlan],
+              permissions: [permissionCodes.viewCountdown, permissionCodes.updatePlan, permissionCodes.countdownCreate, permissionCodes.countdownUpdate, permissionCodes.countdownImport],
               scope: {
                 ...sampleUser.scope,
                 canViewAllUnits: true,
@@ -370,8 +370,8 @@ describe("countdown routes", () => {
     expect(body.canManage).toBe(true);
     expect(capturedInputs[0]?.temuanAwal).toBe("Baret fender depan");
     expect(capturedInputs[0]?.keterangan).toBe("Kerjakan pengecekan awal sebelum bongkar");
-    expect(body.data.countdown.temuanAwal).toBe("Baret fender depan");
-    expect(body.data.countdown.keterangan).toBe("Kerjakan pengecekan awal sebelum bongkar");
+    expect(body.data.countdown.temuanAwal).toBe("BARET FENDER DEPAN");
+    expect(body.data.countdown.keterangan).toBe("KERJAKAN PENGECEKAN AWAL SEBELUM BONGKAR");
   });
 
   test("blocks countdown create when global manage access is missing", async () => {

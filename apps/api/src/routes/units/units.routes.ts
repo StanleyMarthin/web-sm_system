@@ -1,3 +1,4 @@
+import { panelFindingInputSchema } from "@smsystem/contracts/panel-finding";
 import { parseGridQueryParams } from "@smsystem/contracts/grid";
 import {
   createUnitMediaFolderRequestSchema,
@@ -21,12 +22,13 @@ import {
   createUnitPanelRequestSchema,
   renameUnitPanelCategoryRequestSchema,
   updateUnitPanelRequestSchema,
+  updateUnitPanelSurveyRequestSchema,
 } from "@smsystem/contracts/unit-panel";
 import { permissionCodes } from "@smsystem/permissions";
 import { parseJsonBody } from "@/http/request";
 import { errorResponse, successResponse, withCors } from "@/http/response";
 import { requireSession } from "@/middleware/auth.middleware";
-import { requirePermission } from "@/middleware/permission.middleware";
+import { requireAnyPermission, requirePermission } from "@/middleware/permission.middleware";
 import { logger } from "@/observability/logger";
 import type { AuthService } from "@/services/auth/auth.service";
 import type { UnitsService } from "@/services/units/units.service";
@@ -91,6 +93,13 @@ async function requireUnitDetailSession(
   return { session: sessionResult.session };
 }
 
+async function requireUnitPanelReadSession(request: Request, authService: AuthService) {
+  const session = await requireSession(request, authService);
+  if ("response" in session) return session;
+  if ([permissionCodes.unitCatalogSurvey, permissionCodes.unitCatalogManage].some(code => session.session.user.permissions.includes(code))) return session;
+  return requireUnitDetailSession(request, authService);
+}
+
 async function requireUnitPanelManageSession(
   request: Request,
   authService: AuthService,
@@ -109,6 +118,19 @@ async function requireUnitPanelManageSession(
     return permissionResult;
   }
 
+  return { session: sessionResult.session };
+}
+
+async function requireUnitPanelCreateSession(request: Request, authService: AuthService) {
+  const sessionResult = await requireUnitPanelReadSession(request, authService);
+  if ("response" in sessionResult) return sessionResult;
+  const permissionResult = requireAnyPermission(request, sessionResult.session, [
+    permissionCodes.unitPanelManage,
+    permissionCodes.countdownCreate,
+    permissionCodes.unitCatalogSurvey,
+    permissionCodes.unitCatalogManage,
+  ]);
+  if ("response" in permissionResult) return permissionResult;
   return { session: sessionResult.session };
 }
 
@@ -142,6 +164,11 @@ async function requireUnitManageSession(
 }
 
 export function mapUnitsError(request: Request, error: unknown): Response {
+  if(error instanceof Error&&error.message==="FORBIDDEN")return errorResponse(request,"Anda belum memiliki izin untuk mencatat part tambahan.",403,"FORBIDDEN");
+  if(error instanceof Error&&error.message==="OPERATION_CONFLICT")return errorResponse(request,"Identitas pengiriman sudah dipakai untuk data berbeda. Periksa isian lalu coba kembali.",409,"OPERATION_CONFLICT");
+  if (error instanceof Error && error.message === "UNIT_KP_REQUIRED") return errorResponse(request, "KP wajib untuk unit fisik.", 400, "UNIT_KP_REQUIRED");
+  if (error instanceof Error && error.message === "UNIT_CUSTOMER_AMBIGUOUS") return errorResponse(request, "Nama customer cocok dengan lebih dari satu akun. Minta admin memeriksa identitas customer sebelum menyimpan unit.", 409, "UNIT_CUSTOMER_AMBIGUOUS");
+  if (error instanceof Error && error.message === "UNIT_TYPE_IMMUTABLE") return errorResponse(request, "Jenis unit tidak dapat diubah melalui pembaruan profil.", 409, "UNIT_TYPE_IMMUTABLE");
   if (typeof error === "object" && error !== null && "code" in error && error.code === "ER_DATA_TOO_LONG") {
     return errorResponse(request, "Nilai isian terlalu panjang untuk disimpan.", 422, "UNIT_FIELD_TOO_LONG");
   }
@@ -188,6 +215,9 @@ export function mapUnitsError(request: Request, error: unknown): Response {
       );
     }
 
+    if (error.message === "UNIT_PANEL_SURVEY_CONFLICT") {
+      return errorResponse(request, "Hasil pendataan sudah diubah pengguna lain. Muat ulang sebelum menyimpan kembali.", 409, "UNIT_PANEL_SURVEY_CONFLICT");
+    }
     if (error.message === "UNIT_PANEL_NOT_FOUND") {
       return errorResponse(request, "Master panel tidak ditemukan.", 404, "UNIT_PANEL_NOT_FOUND");
     }
@@ -501,8 +531,10 @@ export async function handleUnitPanelsRoute(
 ): Promise<Response> {
   const sessionResult =
     request.method === "GET"
-      ? await requireUnitDetailSession(request, authService)
-      : await requireUnitPanelManageSession(request, authService);
+      ? await requireUnitPanelReadSession(request, authService)
+      : request.method === "POST"
+        ? await requireUnitPanelCreateSession(request, authService)
+        : await requireUnitPanelManageSession(request, authService);
   if ("response" in sessionResult) {
     return sessionResult.response;
   }
@@ -562,14 +594,24 @@ export async function handleUnitPanelDetailRoute(
   unitsService: UnitsService,
 ): Promise<Response> {
   const sessionResult =
-    request.method === "GET"
-      ? await requireUnitDetailSession(request, authService)
+    request.method === "GET" || request.method === "PATCH"
+      ? await requireUnitPanelReadSession(request, authService)
       : await requireUnitPanelManageSession(request, authService);
   if ("response" in sessionResult) {
     return sessionResult.response;
   }
 
   try {
+    if (request.method === "PATCH") {
+      const allowed = requireAnyPermission(request, sessionResult.session, [
+        permissionCodes.unitCatalogSurvey, permissionCodes.unitCatalogManage, permissionCodes.unitPanelManage,
+      ]);
+      if ("response" in allowed) return allowed.response;
+      const body = await parseJsonBody(request, updateUnitPanelSurveyRequestSchema);
+      if (!body.success) return withCors(request, body.response);
+      const record = await unitsService.updateUnitPanelSurvey(sessionResult.session, unitId, panelId, body.data);
+      return successResponse(request, "Hasil pendataan tersimpan.", { record });
+    }
     if (request.method === "GET") {
       const detail = await unitsService.getUnitPanelDetail(sessionResult.session, unitId, panelId);
       if (!detail) {
@@ -635,6 +677,28 @@ export async function handleUnitPanelCategoryRoute(
 
     return successResponse(request, "Kategori master panel berhasil diperbarui.", result);
   } catch (error) {
+    return mapUnitsError(request, error);
+  }
+}
+
+export async function handleUnitPanelFindingsRoute(request: Request, unitId: string, panelId: number,
+  authService: AuthService, unitsService: UnitsService): Promise<Response> {
+  const session = await requireUnitPanelReadSession(request, authService);
+  if ("response" in session) return session.response;
+  try {
+    if (request.method === "GET") return successResponse(request, "Temuan Part siap.", await unitsService.listPanelFindings(session.session, unitId, panelId));
+    const permission = requireAnyPermission(request, session.session, [permissionCodes.unitCatalogSurvey, permissionCodes.unitCatalogManage, permissionCodes.unitPanelManage]);
+    if ("response" in permission) return permission.response;
+    const body = await parseJsonBody(request, panelFindingInputSchema);
+    if (!body.success) return withCors(request, body.response);
+    const result = await unitsService.savePanelFinding(session.session, unitId, panelId, body.data);
+    return successResponse(request, "Temuan Part tersimpan.", result);
+  } catch (error) {
+    const code = error instanceof Error ? error.message : "";
+    if (code === "PANEL_FINDING_FORBIDDEN") return errorResponse(request, "Temuan divisi lain tidak dapat diubah.", 403, code);
+    if (code === "PANEL_FINDING_CONFLICT") return errorResponse(request, "Temuan sudah berubah. Muat ulang sebelum menyimpan.", 409, code);
+    if (code === "PANEL_FINDING_PHOTO_ASSIGNED") return errorResponse(request, "Foto sudah terhubung ke temuan lain.", 409, code);
+    if (code === "PANEL_FINDING_PHOTO_INVALID" || code === "PANEL_FINDING_DIVISION_INVALID") return errorResponse(request, "Divisi atau foto temuan tidak sesuai Part.", 400, code);
     return mapUnitsError(request, error);
   }
 }

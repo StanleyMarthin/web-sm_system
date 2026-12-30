@@ -70,6 +70,24 @@ function mapGalleryError(request: Request, error: unknown): Response {
       );
     }
 
+    if (error.message === "RUNTIME_PHOTO_READ_ONLY") {
+      return errorResponse(
+        request,
+        "Foto pekerjaan ini hanya dapat dilihat dan diunduh.",
+        409,
+        "RUNTIME_PHOTO_READ_ONLY",
+      );
+    }
+
+    if (error.message === "GALLERY_RUNTIME_UNAVAILABLE" || error.message === "GALLERY_MERGE_LIMIT_EXCEEDED") {
+      return errorResponse(
+        request,
+        "Data pekerjaan berjalan belum bisa dibaca. Coba muat ulang beberapa saat lagi.",
+        503,
+        error.message,
+      );
+    }
+
     if (error.message === "GALLERY_UPLOAD_FAILED") {
       return errorResponse(request, "File belum berhasil diunggah ke penyimpanan. Coba lagi.", 502, "GALLERY_UPLOAD_FAILED");
     }
@@ -194,7 +212,13 @@ export async function handleGalleryPhotosRoute(
   }
 
   try {
-    const result = await galleryService.getPhotos(sessionResult.session, actualId);
+    let decodedActualId = actualId;
+    try {
+      decodedActualId = decodeURIComponent(actualId);
+    } catch {
+      decodedActualId = actualId;
+    }
+    const result = await galleryService.getPhotos(sessionResult.session, decodedActualId);
     if (!result) {
       return errorResponse(request, "Data foto tidak ditemukan.", 404, "ACTUAL_NOT_FOUND");
     }

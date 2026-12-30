@@ -26,15 +26,18 @@ const VALID_GRID_SORT_FIELDS = new Set([
   "itemName",
   "itemCode",
   "itemCategory",
-  "latestPrice",
   "usageCount",
   "updatedAt",
   "usageDate",
   "unitName",
   "divisionName",
   "employeeName",
-  "totalPrice",
   "label",
+  "warehouseName",
+  "warehouseCode",
+  "warehouseType",
+  "locationCount",
+  "isActive",
   "locationType",
   "zone",
   "rack",
@@ -59,7 +62,7 @@ const VALID_TRANSACTION_FILTER_FIELDS = new Set([
   "divisionId",
 ]);
 
-const VALID_GENERIC_FILTER_FIELDS = new Set(["itemCategory", "divisionId"]);
+const VALID_GENERIC_FILTER_FIELDS = new Set(["itemCategory", "divisionId", "verificationStatus", "isActive", "locationType", "warehouseId"]);
 
 function resolveSortBy(
   gridQuery: GridQueryState,

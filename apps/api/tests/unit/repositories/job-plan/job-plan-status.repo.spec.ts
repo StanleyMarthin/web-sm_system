@@ -13,16 +13,25 @@ const row = {
 };
 
 describe("Job Plan repository status boundaries", () => {
-  function repository(status: string) {
+  function repository(status: string, divisionId: number | string | null = row.divisionId) {
     const statements: Array<{ sql: string; params: unknown[] }> = [];
     const repo = new MySqlJobPlanRepository(() => ({ query: async (sql: string, params: unknown[]) => {
       statements.push({ sql, params });
-      if (sql.includes("p.id AS planId")) return [[{ ...row, status }]];
+      if (sql.includes("p.id AS planId")) return [[{ ...row, status, divisionId }]];
       if (sql.includes("COUNT(*) AS total")) return [[{ total: 1 }]];
       return [[{ totalHours: 2, pendingCount: 0, approvedCount: 0, overtimeCount: 0 }]];
     } }) as never);
     return { repo, statements };
   }
+
+  it("normalizes numeric division identifiers from SQL while preserving null", async () => {
+    for (const divisionId of [10, "10", null]) {
+      const { repo } = repository("done", divisionId);
+      const result = await repo.list({ employeeId: "EMP-1", scope, query: jobPlanGridQuerySchema.parse({}) });
+      expect(result.rows[0]?.divisionId).toBe(divisionId === null ? null : 10);
+      expect(jobPlanRecordSchema.safeParse(result.rows[0]).success).toBe(true);
+    }
+  });
 
   it("returns canonical Plan status for historical rows while retaining Actual casing", async () => {
     for (const status of ["done", " DoNe ", "onprogress", "OnPrOgReSs"]) {

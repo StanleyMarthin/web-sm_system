@@ -5,6 +5,7 @@ import type { ReportsRepository } from "@/repositories/reports/reports.repo";
 import { DefaultReportsService } from "@/services/reports/reports.service";
 import type { WebSession } from "@/services/auth/session.service";
 import type { AuditService } from "@/services/audit/audit.service";
+import { loadWorkbookFromBuffer } from "@/services/shared/excel";
 
 const reportUser: AuthUser = {
   employeeId: "SM-00.001",
@@ -121,5 +122,17 @@ describe("DefaultReportsService", () => {
     expect(exported.fileName).toContain("delivery-accuracy");
     expect(exported.contentType).toContain("spreadsheetml");
     expect(exported.body instanceof Uint8Array).toBe(true);
+    const workbook = await loadWorkbookFromBuffer(exported.body as Uint8Array);
+    expect(workbook.worksheets[0]!.getRow(2).getCell(2).value).toBe("MR. SILMY");
+    expect(workbook.worksheets[0]!.getRow(2).getCell(4).value).toBe("2026-05-10");
+  });
+
+  test("exports the same uppercase customer in CSV without changing the repository data", async () => {
+    const repository = new InMemoryReportsRepository();
+    const service = new DefaultReportsService(repository, noopAuditService);
+    const exported = await service.exportReport(reportSession, "delivery-accuracy", sampleQuery, "csv");
+    expect(String(exported.body)).toContain('"MR. SILMY"');
+    const result = await service.getReport(reportSession, "delivery-accuracy", sampleQuery);
+    expect(result.data[0]!.customerName).toBe("Mr. Silmy");
   });
 });

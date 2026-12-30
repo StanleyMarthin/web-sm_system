@@ -1,12 +1,12 @@
 name: smsystem-local
 services:
   mysql:
-    image: mysql:8.4
+    image: mysql:8.0.45
     env_file: ../../.dev/local/mysql.env
     ports:
       - "127.0.0.1:13306:3306"
     volumes:
-      - mysql:/var/lib/mysql
+      - mysql80_20261127:/var/lib/mysql
       - ./schema.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_ROOT_PASSWORD mysql --protocol=tcp -h127.0.0.1 -uroot -Nse 'SELECT schema_version FROM sms_local_setup.installation WHERE id=1'"]
@@ -27,5 +27,5 @@ services:
       timeout: 3s
       retries: 10
 volumes:
-  mysql:
+  mysql80_20261127:
   redis:

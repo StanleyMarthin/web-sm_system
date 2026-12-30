@@ -14,6 +14,8 @@ import { requireSession } from "@/middleware/auth.middleware";
 import { requirePermission } from "@/middleware/permission.middleware";
 import type { AuthService } from "@/services/auth/auth.service";
 import type { PrService } from "@/services/pr/pr.service";
+import {PurchaseError} from "@/services/purchase/purchase-policy";
+import {requestCancellationMessages} from "@/services/purchase/request-cancellation";
 import { sanitizePrGridQuery } from "@/services/pr/query";
 import { applyDefaultDivisionNameFilter } from "@/services/grid/division-default";
 import { applyRequestsVisibilityScope } from "@/services/requests/scope";
@@ -56,6 +58,12 @@ function mapPrError(request: Request, error: unknown): Response {
   }
 
   if (error instanceof Error) {
+    if (error.message === "OPERATION_CONFLICT") return errorResponse(request, "Permintaan ini sudah pernah dikirim dengan isi berbeda. Muat ulang dokumen sebelum mencoba lagi.", 409, error.message);
+    if (error instanceof PurchaseError && error.code.startsWith("PR_WAREHOUSE_SOURCE_")) {
+      return errorResponse(request, "Asal permintaan gudang tidak sesuai atau sudah selesai. Pilih item gudang yang masih diperlukan pada unit dan divisi tujuan yang sama.", error.status, error.code);
+    }
+    if(error instanceof PurchaseError&&requestCancellationMessages[error.code])return errorResponse(request,requestCancellationMessages[error.code],error.status,error.code);
+    if (/^(CANONICAL_|DOCUMENT_VERSION_|REQUEST_|WOV_.*PARENT|WOV_ITEM_|STABLE_DETAIL_|DECIMAL_)/u.test(error.message)) return errorResponse(request,error.message,409,error.message);
     if (error.message === "PR_NOT_FOUND") {
       return errorResponse(request, "PR tidak ditemukan.", 404, "PR_NOT_FOUND");
     }
@@ -63,6 +71,8 @@ function mapPrError(request: Request, error: unknown): Response {
     if (error.message === "UNIT_PANEL_NOT_FOUND") {
       return errorResponse(request, "Master panel tidak ditemukan.", 404, "UNIT_PANEL_NOT_FOUND");
     }
+
+    if(error.message==="PR_COUNTDOWN_PARENT_MISMATCH")return errorResponse(request,"Countdown tidak sesuai dengan unit atau Master Panel pada item PR. Periksa asal kebutuhan yang dipilih.",409,error.message);
 
     if (error.message === "PR_REQUIRES_COUNTDOWN") {
       return errorResponse(

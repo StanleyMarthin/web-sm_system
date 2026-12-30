@@ -63,9 +63,17 @@ test("initial and vendor uploads persist to their selected source, retaining med
       return Response.json(requests.length === 1 ? { data: { publicUrl: "https://example.r2.dev/photo.mp4", objectKey: "photo.mp4" } } : { success: true, data: { id: "new" } });
     }) as typeof fetch;
     await savePanelMedia({ ...base, destination: destination(source), file: new File(["video"], "photo.mp4", { type: "video/mp4" }) });
-    expect(requests[0].url).toContain(`/master-panels/12/media/upload?source=${source}&sourceId=target`);
+    expect(requests[0].url).toContain(source === "VENDOR" ? "/api/vendor/target/media/upload?source=VENDOR&sourceId=target" : "/master-panels/12/media/upload?source=INITIAL&sourceId=target");
     expect(JSON.parse(String(requests[1].init?.body))).toMatchObject({ source, sourceId: "target", caption: base.caption, mediaType: "VIDEO" });
   }
+});
+
+test("unit-level WOV upload never constructs a null or fake Master Panel URL", async () => {
+  const requests: string[] = [];
+  global.fetch = mock(async (url: unknown) => { requests.push(String(url)); return Response.json({ success: true, data: { id: "media" } }); }) as typeof fetch;
+  await savePanelMedia({ ...base, panelId: null, destination: destination("VENDOR"), url: "https://drive.google.com/file/d/test/view" });
+  expect(requests.length).toBe(1);
+  expect(new URL(requests[0]).pathname).toBe("/api/vendor/target/media");
 });
 
 test("storage failure does not create a media record", async () => {

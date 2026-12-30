@@ -1,7 +1,13 @@
+import { compatibilityDecimal,resolveRequestDivision,validateRequestParents,validateMasterItem,nextRequestNumber,validateRequestScope } from "@/services/purchase/request-validation";
+import { lockActiveBaseUom } from "@/services/inventory/inventory-catalog.service";
 import { randomUUID } from "node:crypto";
+import { runBusinessTransaction } from "@/services/transactions/business-transaction";
+import {cancelProcurementRequest,type RequestCancellationContext} from "@/services/purchase/request-cancellation";
 import type { AuthScope } from "@smsystem/contracts/auth";
 import type {
   CreateVendorRequest,
+  VendorDetailItem,
+  VendorContextReferences,
   VendorGridQuery,
   VendorGridReference,
   VendorMutationResult,
@@ -42,6 +48,10 @@ interface OptionRow extends RowDataPacket {
 
 interface VendorRow extends RowDataPacket {
   wovId: string;
+  documentVersion: number;
+  submittedBy: string | null;
+  receivedBy: string | null;
+  targetDivisionId: number | null;
   wovNumber: string;
   carId: string | null;
   unitName: string | null;
@@ -77,6 +87,7 @@ interface CreateVendorContext {
   actorId: string;
   actorName: string;
   divisionName: string;
+  scope?: AuthScope;
 }
 
 function normalizeVendorApprovalStage(value: unknown): VendorRecord["accTracking"] {
@@ -142,6 +153,10 @@ function mapVendorRow(row: VendorRow): VendorRecord {
 
   return {
     wovId: row.wovId,
+    documentVersion: Number(row.documentVersion ?? 1),
+    submittedBy: row.submittedBy == null ? null : String(row.submittedBy),
+    receivedBy: row.receivedBy == null ? null : String(row.receivedBy),
+    targetDivisionId: row.targetDivisionId == null ? null : Number(row.targetDivisionId),
     wovNumber: row.wovNumber,
     carId: row.carId,
     unitName: row.unitName ?? row.carId ?? "-",
@@ -230,6 +245,10 @@ function buildVendorSelectSql(purchaseDb: string, coreDb: string): string {
   return `
     SELECT
       w.id AS wovId,
+      w.document_version AS documentVersion,
+      w.submitted_by AS submittedBy,
+      w.purchase_received_by AS receivedBy,
+      w.request_division_id AS targetDivisionId,
       w.wov_number AS wovNumber,
       w.car_id AS carId,
       COALESCE(c.unit_name, w.car_name, w.car_id) AS unitName,
@@ -346,38 +365,18 @@ function buildOrderBy(sortBy: VendorGridQuery["sortBy"], direction: "asc" | "des
   return `${columnMap[sortBy] ?? "w.created_at"} ${direction.toUpperCase()}, w.created_at DESC`;
 }
 
-async function nextWovNumber(connection: PoolConnection, purchaseDb: string): Promise<string> {
-  const month = String(new Date().getMonth() + 1).padStart(2, "0");
-  const year = String(new Date().getFullYear());
-  const likePattern = `WOV/%/${month}/${year}`;
-  const [rows] = await connection.query<RowDataPacket[]>(
-    `SELECT wov_number AS code FROM ${qualifyTable(purchaseDb, "vnd_wo_vendor")} WHERE wov_number LIKE ?`,
-    [likePattern],
-  );
-
-  let maxSequence = 0;
-  for (const row of rows) {
-    const code = String(row.code ?? "");
-    const parts = code.split("/");
-    const parsed = Number.parseInt(parts[1] ?? "0", 10);
-    if (Number.isFinite(parsed)) {
-      maxSequence = Math.max(maxSequence, parsed);
-    }
-  }
-
-  return `WOV/${String(maxSequence + 1).padStart(3, "0")}/${month}/${year}`;
-}
 
 export interface VendorRepository {
   list(params: VendorListParams): Promise<{ rows: VendorRecord[]; total: number; summary: VendorSummary }>;
   listReferences(params: ScopeParams): Promise<VendorGridReference>;
+  contextReferences?(params:ScopeParams&{carId:string;masterPanelId?:number}):Promise<VendorContextReferences>;
   create(context: CreateVendorContext, input: CreateVendorRequest): Promise<VendorMutationResult>;
-  update(wovId: string, input: CreateVendorRequest): Promise<VendorMutationResult>;
-  findById(params: ScopeParams & { wovId: string }): Promise<{ ticket: VendorRecord } | null>;
+  update(wovId: string, input: CreateVendorRequest, context?: CreateVendorContext): Promise<VendorMutationResult>;
+  findById(params: ScopeParams & { wovId: string }): Promise<{ ticket: VendorRecord; items?:VendorDetailItem[] } | null>;
   advanceApproval(wovId: string, notes: string | null): Promise<VendorMutationResult>;
   updateStatus(wovId: string, input: VendorStatusUpdateRequest): Promise<VendorMutationResult>;
   receive(wovId: string, input: ReceiveVendorRequest): Promise<VendorMutationResult>;
-  cancel(wovId: string, reason: string): Promise<VendorMutationResult>;
+  cancel(wovId: string, reason: string, context?:RequestCancellationContext): Promise<VendorMutationResult>;
 }
 
 export class MySqlVendorRepository implements VendorRepository {
@@ -556,143 +555,90 @@ export class MySqlVendorRepository implements VendorRepository {
     };
   }
 
-  async create(context: CreateVendorContext, input: CreateVendorRequest): Promise<VendorMutationResult> {
-    const pool = this.poolFactory(this.env);
-    const connection = await pool.getConnection();
+  async contextReferences(params:ScopeParams&{carId:string;masterPanelId?:number}):Promise<VendorContextReferences>{
+    const connection=await this.poolFactory(this.env).getConnection();
+    try{
+      await validateRequestScope(connection,this.env,{actorId:params.employeeId,scope:params.scope},params.carId);
+      await validateRequestParents(connection,this.env,params);
+      const core=(name:string)=>qualifyTable(this.env.CORE_DB_NAME,name);
+      const [panels]=await connection.query<RowDataPacket[]>(`SELECT id,COALESCE(NULLIF(name_part,''),panel_name) label FROM ${core("master_panels")} WHERE car_id=? ORDER BY id`,[params.carId]);
+      const [jobs]=await connection.query<RowDataPacket[]>(`SELECT cd.id,cd.panel_id,COALESCE(NULLIF(jt.job_name,''),NULLIF(cd.work_description,''),cd.id) label FROM ${core("sm_jobdesc_countdown")} cd LEFT JOIN ${core("master_job_types")} jt ON jt.id=cd.job_type_id WHERE cd.car_id=?${params.masterPanelId===undefined?"":" AND cd.panel_id=?"} ORDER BY cd.id`,params.masterPanelId===undefined?[params.carId]:[params.carId,params.masterPanelId]);
+      return {panels:panels.map(row=>({value:String(row.id),label:String(row.label??row.id)})),countdowns:jobs.map(row=>({value:String(row.id),label:String(row.label??row.id),masterPanelId:row.panel_id==null?null:Number(row.panel_id)}))};
+    }finally{connection.release();}
+  }
 
-    try {
-      await connection.beginTransaction();
-
-      const createItems = input.items && input.items.length > 0
-        ? input.items
-        : [
-            {
-              itemName: input.itemName || "",
-              quantity: input.quantity,
-              uom: input.uom,
-              goodsConditionOut: input.goodsConditionOut,
-              estimatedCost: input.estimatedCost,
-            },
-          ];
-
-      const createdIds: string[] = [];
-
-      for (const item of createItems) {
-        const wovId = randomUUID();
-        const wovNumber = await nextWovNumber(connection, this.env.PURCHASE_DB_NAME);
-        const today = new Date().toISOString().slice(0, 10);
-
-        await connection.execute(
-          `
-            INSERT INTO ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor")} (
-              id,
-              wov_number,
-              car_id,
-              core_id,
-              pr_id,
-              requested_by,
-              requested_by_name,
-              division_name,
-              acc_tracking,
-              status,
-              vendor_id,
-              vendor_name,
-              pic_vendor,
-              item_name,
-              quantity,
-              uom,
-              goods_condition_out,
-              date_out,
-              target_date_return,
-              estimated_cost,
-              remarks
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING_ADV', 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          `,
-          [
-            wovId,
-            wovNumber,
-            input.carId,
-            input.coreId,
-            input.prId,
-            context.actorId,
-            context.actorName,
-            context.divisionName,
-            input.vendorId,
-            input.vendorName,
-            input.picVendor,
-            item.itemName,
-            item.quantity,
-            item.uom,
-            item.goodsConditionOut,
-            today,
-            input.targetDateReturn,
-            item.estimatedCost,
-            input.remarks,
-          ],
-        );
-
-        createdIds.push(wovId);
+  private requestItems(input: CreateVendorRequest):CreateVendorRequest["items"] {
+    const items=input.items.length?input.items:[{itemName:input.itemName??"",quantity:input.quantity,uom:input.uom,goodsConditionOut:input.goodsConditionOut,estimatedCost:input.estimatedCost}];
+    if(items.some(item=>!item.itemName||!item.quantity||!item.uom))throw new Error("WOV_ITEM_QUANTITY_UOM_REQUIRED");
+    return items;
+  }
+  private async itemContext(connection:PoolConnection,input:CreateVendorRequest,item:CreateVendorRequest["items"][number],stored?:RowDataPacket){
+    const masterPanelId=item.masterPanelId===undefined?(stored?.master_panel_id??input.masterPanelId??null):(item.masterPanelId??input.masterPanelId??null);
+    const countdownId=item.countdownId===undefined?(stored?.countdown_id??input.coreId??null):(item.countdownId??input.coreId??null);
+    await validateRequestParents(connection,this.env,{carId:input.carId,masterPanelId});
+    if(countdownId){
+      const [rows]=await connection.query<RowDataPacket[]>(`SELECT id,panel_id FROM ${qualifyTable(this.env.CORE_DB_NAME,"sm_jobdesc_countdown")} WHERE id=? AND car_id=? FOR SHARE`,[countdownId,input.carId]);
+      if(!rows[0]||(masterPanelId!==null&&rows[0].panel_id!==null&&Number(rows[0].panel_id)!==masterPanelId))throw new Error("WOV_COUNTDOWN_PARENT_MISMATCH");
+    }
+    return {masterPanelId,countdownId};
+  }
+  async create(context: CreateVendorContext,input: CreateVendorRequest):Promise<VendorMutationResult>{
+    const {operationKey,businessEventKey,...request}=input;
+    if(!operationKey||!businessEventKey)throw new Error("REQUEST_OPERATION_IDENTITY_REQUIRED");
+    return runBusinessTransaction(this.poolFactory(this.env),this.env,{operationKey,businessEventKey,operationType:"wov.create",actorId:context.actorId,request},async connection=>{
+      await validateRequestScope(connection,this.env,context,input.carId);
+      const requestDivisionId=await resolveRequestDivision(connection,this.env,context.actorId,input.targetDivisionId,context.scope);
+      await validateRequestParents(connection,this.env,input);
+      const items=this.requestItems(input),first=items[0],id=randomUUID();
+      const number=await nextRequestNumber(connection,this.env,"WOV","WOV");
+      await connection.execute(`INSERT INTO ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor")} (id,wov_number,car_id,master_panel_id,core_id,pr_id,requested_by,requested_by_name,division_name,acc_tracking,status,vendor_id,vendor_name,pic_vendor,item_name,quantity,uom,goods_condition_out,date_out,target_date_return,estimated_cost,remarks,document_version) VALUES (?,?,?,?,?,?,?,?,?,'PENDING_ADV','OPEN',?,?,?,?,?,?,?,NULL,?,?,?,1)`,[id,number,input.carId,input.masterPanelId??null,input.coreId,input.prId,context.actorId,context.actorName,context.divisionName,input.vendorId,input.vendorName??"",input.picVendor,first.itemName,compatibilityDecimal(first.quantity!),first.uom,first.goodsConditionOut,input.targetDateReturn,first.estimatedCost===null?null:compatibilityDecimal(first.estimatedCost),input.remarks]);
+      await connection.execute(`UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor")} SET request_division_id=? WHERE id=?`,[requestDivisionId,id]);
+      for(const item of items){
+        await lockActiveBaseUom(connection,this.env.WAREHOUSE_DB_NAME,item.uom);
+        await validateMasterItem(connection,this.env.WAREHOUSE_DB_NAME,item.masterItemId,item.uom);
+        const parent=await this.itemContext(connection,input,item);
+        await connection.execute(`INSERT INTO ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor_items")} (id,wov_id,item_id,item_name,qty,uom,master_panel_id,countdown_id,goods_condition_out,estimated_cost,document_version) VALUES (?,?,?,?,?,?,?,?,?,?,1)`,[randomUUID(),id,item.masterItemId??null,item.itemName,compatibilityDecimal(item.quantity!),item.uom,parent.masterPanelId,parent.countdownId,item.goodsConditionOut,item.estimatedCost===null?null:compatibilityDecimal(item.estimatedCost)]);
       }
-
-      await connection.commit();
-      return {
-        wovId: createdIds[0] || randomUUID(),
-        accTracking: "PENDING_ADV",
-        status: "OPEN",
-      };
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+      return {wovId:id,accTracking:"PENDING_ADV",status:"OPEN"};
+    });
+  }
+  async update(wovId:string,input:CreateVendorRequest,context?:CreateVendorContext):Promise<VendorMutationResult>{
+    const {operationKey,businessEventKey,...document}=input;
+    if(!context||!operationKey||!businessEventKey)throw new Error("REQUEST_OPERATION_IDENTITY_REQUIRED");
+    if(input.expectedVersion===undefined)throw new Error("DOCUMENT_VERSION_REQUIRED");
+    return runBusinessTransaction(this.poolFactory(this.env),this.env,{operationKey,businessEventKey,operationType:"wov.update",actorId:context.actorId,request:{wovId,...document}},async connection=>{
+      const [headers]=await connection.query<RowDataPacket[]>(`SELECT * FROM ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor")} WHERE id=? FOR UPDATE`,[wovId]);const header=headers[0];if(!header)throw new Error("VENDOR_WO_NOT_FOUND");
+      const inheritedInput={...input,masterPanelId:input.masterPanelId??header.master_panel_id??null,coreId:input.coreId??header.core_id??null};
+      if(header.requested_by!==context.actorId)throw new Error("REQUEST_MAKER_FORBIDDEN");
+      await validateRequestScope(connection,this.env,context,input.carId);
+      const requestDivisionId=await resolveRequestDivision(connection,this.env,context.actorId,input.targetDivisionId,context.scope);
+      if(header.status!=="OPEN")throw new Error("REQUEST_ALREADY_PROCESSED");
+      if(input.expectedVersion!==undefined&&input.expectedVersion!==Number(header.document_version))throw new Error("DOCUMENT_VERSION_CONFLICT");
+      const [assigned]=await connection.query<RowDataPacket[]>(`SELECT id FROM ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor_assignments")} WHERE wov_id=? LIMIT 1`,[wovId]);if(assigned.length)throw new Error("REQUEST_ALREADY_ASSIGNED");
+      await validateRequestParents(connection,this.env,inheritedInput);
+      const items=this.requestItems(input),first=items[0];
+      const [existing]=await connection.query<RowDataPacket[]>(`SELECT id,master_panel_id,countdown_id,goods_condition_out,estimated_cost FROM ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor_items")} WHERE wov_id=? ORDER BY id FOR UPDATE`,[wovId]);
+      if(items.some(item=>!("detailId" in item)||!item.detailId)&&existing.length!==items.length)throw new Error("STABLE_DETAIL_IDS_REQUIRED");
+      const used=new Set<string>();
+      let firstCondition:string|null=null,firstCost:string|null=null;
+      for(const [index,item] of items.entries()){
+        const id=("detailId" in item?item.detailId:null)??String(existing[index]?.id??randomUUID());
+        if(used.has(id)||("detailId" in item&&item.detailId&&!existing.some(row=>row.id===id)))throw new Error("REQUEST_DETAIL_ID_MISMATCH");used.add(id);
+        await lockActiveBaseUom(connection,this.env.WAREHOUSE_DB_NAME,item.uom);
+        await validateMasterItem(connection,this.env.WAREHOUSE_DB_NAME,"masterItemId" in item?item.masterItemId:null,item.uom);
+        const stored=existing.find(row=>row.id===id);
+        const parent=await this.itemContext(connection,inheritedInput,item,stored);
+        const condition=item.goodsConditionOut??stored?.goods_condition_out??null,cost=item.estimatedCost===null?(stored?.estimated_cost??null):compatibilityDecimal(item.estimatedCost);
+        if(index===0){firstCondition=condition;firstCost=cost;}
+        await connection.execute(`INSERT INTO ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor_items")} (id,wov_id,item_id,item_name,qty,uom,master_panel_id,countdown_id,goods_condition_out,estimated_cost,document_version) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE item_id=VALUES(item_id),item_name=VALUES(item_name),qty=VALUES(qty),uom=VALUES(uom),master_panel_id=VALUES(master_panel_id),countdown_id=VALUES(countdown_id),goods_condition_out=VALUES(goods_condition_out),estimated_cost=VALUES(estimated_cost),document_version=VALUES(document_version)`,[id,wovId,item.masterItemId??null,item.itemName,compatibilityDecimal(item.quantity!),item.uom,parent.masterPanelId,parent.countdownId,condition,cost,Number(header.document_version)+1]);
+      }
+      for(const row of existing)if(!used.has(String(row.id)))await connection.execute(`DELETE FROM ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor_items")} WHERE id=? AND wov_id=?`,[row.id,wovId]);
+      await connection.execute(`UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor")} SET car_id=?,master_panel_id=?,core_id=?,pr_id=?,vendor_id=?,vendor_name=?,pic_vendor=?,item_name=?,quantity=?,uom=?,goods_condition_out=?,target_date_return=?,estimated_cost=?,remarks=?,request_division_id=?,submitted_by=NULL,submitted_at=NULL,purchase_received_by=NULL,purchase_received_at=NULL,purchase_received_version=NULL,document_version=document_version+1,acc_tracking='PENDING_ADV' WHERE id=?`,[input.carId,inheritedInput.masterPanelId,inheritedInput.coreId,input.prId,input.vendorId,input.vendorName??"",input.picVendor,first.itemName,compatibilityDecimal(first.quantity!),first.uom,firstCondition??header.goods_condition_out,input.targetDateReturn,firstCost??header.estimated_cost,input.remarks,requestDivisionId,wovId]);
+      return {wovId,accTracking:"PENDING_ADV",status:"OPEN"};
+    });
   }
 
-  async update(wovId: string, input: CreateVendorRequest): Promise<VendorMutationResult> {
-    const item = input.items?.[0];
-    const pool = this.poolFactory(this.env);
-    const [result] = await pool.execute(
-      `
-        UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor")}
-        SET car_id = ?,
-            core_id = ?,
-            pr_id = ?,
-            vendor_id = ?,
-            vendor_name = ?,
-            pic_vendor = ?,
-            item_name = ?,
-            quantity = ?,
-            uom = ?,
-            goods_condition_out = ?,
-            target_date_return = ?,
-            estimated_cost = ?,
-            remarks = ?
-        WHERE id = ?
-      `,
-      [
-        input.carId,
-        input.coreId ?? null,
-        input.prId ?? null,
-        input.vendorId ?? null,
-        input.vendorName,
-        input.picVendor ?? null,
-        item?.itemName ?? input.itemName ?? "",
-        item?.quantity ?? input.quantity ?? null,
-        item?.uom ?? input.uom ?? null,
-        item?.goodsConditionOut ?? input.goodsConditionOut ?? null,
-        input.targetDateReturn ?? null,
-        item?.estimatedCost ?? input.estimatedCost ?? null,
-        input.remarks ?? null,
-        wovId,
-      ],
-    );
-    if ("affectedRows" in result && Number(result.affectedRows) === 0) {
-      throw new Error("VENDOR_WO_NOT_FOUND");
-    }
-    return { wovId, accTracking: "PENDING_ADV", status: "OPEN" };
-  }
-
-  async findById(params: ScopeParams & { wovId: string }): Promise<{ ticket: VendorRecord } | null> {
+  async findById(params: ScopeParams & { wovId: string }): Promise<{ ticket: VendorRecord; items?:VendorDetailItem[] } | null> {
     const pool = this.poolFactory(this.env);
     const queryParams: unknown[] = [params.wovId];
     const whereClauses = ["w.id = ?"];
@@ -715,160 +661,27 @@ export class MySqlVendorRepository implements VendorRepository {
       return null;
     }
 
+    const [items]=await pool.query<RowDataPacket[]>(`SELECT i.id,i.item_id,i.item_name,i.qty,i.uom,i.goods_condition_out,i.estimated_cost,COALESCE(i.master_panel_id,h.master_panel_id) master_panel_id,COALESCE(i.countdown_id,h.core_id) countdown_id,COALESCE(mp.name_part,mp.panel_name) panel_name,COALESCE(NULLIF(jt.job_name,''),NULLIF(cd.work_description,''),cd.id) countdown_job_name FROM ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor_items")} i JOIN ${qualifyTable(this.env.PURCHASE_DB_NAME,"vnd_wo_vendor")} h ON h.id=i.wov_id LEFT JOIN ${qualifyTable(this.env.CORE_DB_NAME,"master_panels")} mp ON mp.id=COALESCE(i.master_panel_id,h.master_panel_id) LEFT JOIN ${qualifyTable(this.env.CORE_DB_NAME,"sm_jobdesc_countdown")} cd ON cd.id=COALESCE(i.countdown_id,h.core_id) LEFT JOIN ${qualifyTable(this.env.CORE_DB_NAME,"master_job_types")} jt ON jt.id=cd.job_type_id WHERE i.wov_id=? ORDER BY i.id`,[params.wovId]);
     return {
       ticket: mapVendorRow(row),
+      items:items.map(item=>({detailId:String(item.id),masterItemId:item.item_id==null?null:String(item.item_id),itemName:String(item.item_name),quantity:Number(item.qty),uom:String(item.uom),masterPanelId:item.master_panel_id==null?null:Number(item.master_panel_id),countdownId:item.countdown_id==null?null:String(item.countdown_id),panelName:item.panel_name==null?null:String(item.panel_name),countdownJobName:item.countdown_job_name==null?null:String(item.countdown_job_name),goodsConditionOut:item.goods_condition_out==null?null:String(item.goods_condition_out),estimatedCost:item.estimated_cost==null?null:String(item.estimated_cost)})),
     };
   }
 
   async advanceApproval(wovId: string, notes: string | null): Promise<VendorMutationResult> {
-    const pool = this.poolFactory(this.env);
-    const connection = await pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
-      const [rows] = await connection.query<RowDataPacket[]>(
-        `SELECT acc_tracking AS accTracking, COALESCE(status, 'OPEN') AS status FROM ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor")} WHERE id = ? FOR UPDATE`,
-        [wovId],
-      );
-      const row = rows[0];
-      if (!row) {
-        throw new Error("VENDOR_WO_NOT_FOUND");
-      }
-
-      const currentStage = normalizeVendorApprovalStage(row.accTracking);
-      let nextStage: VendorMutationResult["accTracking"];
-      if (currentStage === "PENDING_ADV") {
-        nextStage = "PENDING_KP";
-      } else if (currentStage === "PENDING_KP") {
-        nextStage = "PENDING_PM";
-      } else if (currentStage === "PENDING_PM") {
-        nextStage = "APPROVED";
-      } else {
-        throw new Error("INVALID_APPROVAL_STATE");
-      }
-
-      await connection.execute(
-        `
-          UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor")}
-          SET acc_tracking = ?,
-              remarks = CASE
-                WHEN ? IS NULL OR ? = '' THEN remarks
-                WHEN remarks IS NULL OR remarks = '' THEN ?
-                ELSE CONCAT(remarks, '\n', ?)
-              END,
-              updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `,
-        [nextStage, notes, notes, notes, notes, wovId],
-      );
-
-      await connection.commit();
-      return {
-        wovId,
-        accTracking: nextStage,
-        status: String(row.status) as VendorMutationResult["status"],
-      };
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    throw new Error("CANONICAL_APPROVAL_PROTOCOL_REQUIRED");
   }
 
   async updateStatus(wovId: string, input: VendorStatusUpdateRequest): Promise<VendorMutationResult> {
-    const pool = this.poolFactory(this.env);
-    await pool.execute(
-      `
-        UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor")}
-        SET status = ?,
-            target_date_return = COALESCE(?, target_date_return),
-            actual_cost = COALESCE(?, actual_cost),
-            remarks = CASE
-              WHEN ? IS NULL OR ? = '' THEN remarks
-              WHEN remarks IS NULL OR remarks = '' THEN ?
-              ELSE CONCAT(remarks, '\n', ?)
-            END,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `,
-      [
-        input.status,
-        input.targetDateReturn,
-        input.actualCost,
-        input.remarks,
-        input.remarks,
-        input.remarks,
-        input.remarks,
-        wovId,
-      ],
-    );
-
-    return {
-      wovId,
-      accTracking: "APPROVED",
-      status: input.status,
-    };
+    throw new Error("CANONICAL_PURCHASE_COMMAND_REQUIRED");
   }
 
   async receive(wovId: string, input: ReceiveVendorRequest): Promise<VendorMutationResult> {
-    const pool = this.poolFactory(this.env);
-    await pool.execute(
-      `
-        UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor")}
-        SET status = 'RECEIVED',
-            date_in = ?,
-            goods_condition_in = ?,
-            qc_status = ?,
-            actual_cost = COALESCE(?, actual_cost),
-            remarks = CASE
-              WHEN ? IS NULL OR ? = '' THEN remarks
-              WHEN remarks IS NULL OR remarks = '' THEN ?
-              ELSE CONCAT(remarks, '\n', ?)
-            END,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `,
-      [
-        input.dateIn,
-        input.goodsConditionIn,
-        input.qcStatus,
-        input.actualCost,
-        input.remarks,
-        input.remarks,
-        input.remarks,
-        input.remarks,
-        wovId,
-      ],
-    );
-
-    return {
-      wovId,
-      accTracking: "APPROVED",
-      status: "RECEIVED",
-    };
+    throw new Error("CANONICAL_PURCHASE_COMMAND_REQUIRED");
   }
 
-  async cancel(wovId: string, reason: string): Promise<VendorMutationResult> {
-    const pool = this.poolFactory(this.env);
-    await pool.execute(
-      `
-        UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor")}
-        SET status = 'CANCELLED',
-            remarks = CASE
-              WHEN remarks IS NULL OR remarks = '' THEN ?
-              ELSE CONCAT(remarks, '\n', ?)
-            END,
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `,
-      [reason, reason, wovId],
-    );
-
-    return {
-      wovId,
-      accTracking: "APPROVED",
-      status: "CANCELLED",
-    };
+  async cancel(wovId: string, reason: string, context?:RequestCancellationContext): Promise<VendorMutationResult> {
+    const result=await cancelProcurementRequest(this.poolFactory(this.env),this.env,"WOV",wovId,reason,context);
+    return{wovId,status:result.status,accTracking:normalizeVendorApprovalStage(result.accTracking)};
   }
 }

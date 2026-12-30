@@ -4,6 +4,7 @@ import { z } from "zod";
 export const unitRiskLevelSchema = z.enum(["GREEN", "YELLOW", "ORANGE", "RED", "UNKNOWN", "DELIVERED"]);
 export const unitMasterStatusSchema = z.enum(["PLAN", "ON_PROGRESS", "HOLD", "DONE"]);
 export const unitRestorationTypeSchema = z.enum(["FULL_RESTORATION", "PARTIAL_RESTORATION"]);
+export const unitTypeSchema = z.enum(["PHYSICAL", "VIRTUAL"]);
 
 const nullableTrimmedText = z
   .string()
@@ -83,6 +84,7 @@ const nullablePoliceNumber = nullableTrimmedText.refine(
 
 export const unitBoardRowSchema = z.object({
   unitId: z.string(),
+  unitType: unitTypeSchema.optional(),
   unitName: z.string(),
   plateNumber: z.string().nullable(),
   policeNumber: z.string().nullable(),
@@ -152,6 +154,7 @@ export type UnitClientUnit = z.infer<typeof unitClientUnitSchema>;
 
 export const createUnitRequestSchema = z.object({
   unitId: nullableTrimmedText.refine((value) => value === null || value.length <= 36, "ID unit maksimal 36 karakter"),
+  unitType: unitTypeSchema.optional(),
   unitName: z.string().trim().min(1).max(255),
   plateNumber: nullableVinNumber,
   policeNumber: nullablePoliceNumber,
@@ -170,11 +173,14 @@ export const createUnitRequestSchema = z.object({
   targetTdAwal: nullableDateText,
   targetTdCoo: nullableDateText,
   targetDelivery: nullableDateText,
-  kpId: z.string().trim().min(1).max(50),
+  kpId: z.string().trim().min(1).max(50).optional(),
   kdId: nullableTrimmedText,
+}).superRefine((input, context) => {
+  if (input.unitType !== "VIRTUAL" && !input.kpId) context.addIssue({ code: "custom", path: ["kpId"], message: "KP wajib untuk unit fisik." });
 });
 
 export const updateUnitRequestSchema = z.object({
+  unitType: unitTypeSchema.optional(),
   unitName: z.string().trim().min(1).max(255),
   plateNumber: nullableVinNumber,
   policeNumber: nullablePoliceNumber,
@@ -193,7 +199,7 @@ export const updateUnitRequestSchema = z.object({
   targetTdAwal: nullableDateText,
   targetTdCoo: nullableDateText,
   targetDelivery: nullableDateText,
-  kpId: z.string().trim().min(1).max(50),
+  kpId: z.string().trim().min(1).max(50).optional(),
   kdId: nullableTrimmedText,
   status: unitMasterStatusSchema.optional(),
 });

@@ -12,8 +12,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { CellMouseDownEvent, CellMouseOverEvent, ColDef } from "ag-grid-community";
 import type { AgGridReact } from "ag-grid-react";
 import { SmsAgGridCore } from "@/shared/datagrid/sms-ag-grid";
-import { CheckCircle2, Eye } from "lucide-react";
 import {
+  ActionButton,
   CompactInput,
 } from "@/shared/ui/compact";
 import {
@@ -53,18 +53,21 @@ function qtyCellClass(value: unknown) {
 }
 
 function surveyStatusLabel(row: CatalogDraftRow) {
-  if (row.surveyStatus === "MASTER_PANEL_CREATED") return "Master Panel Created";
+  if (row.surveyStatus === "MASTER_PANEL_CREATED") return "Proses restore";
   if (row.surveyStatus === "SUDAH_DIDATA" || row.isRestoration) return "Pendataan Selesai";
   return "Belum Didata";
 }
 
 function surveyStatusTone(row: CatalogDraftRow) {
-  if (row.surveyStatus === "MASTER_PANEL_CREATED") return "bg-foreground";
+  if (row.surveyStatus === "MASTER_PANEL_CREATED") return "bg-success";
   if (row.surveyStatus === "SUDAH_DIDATA" || row.isRestoration) return "bg-success";
   return "bg-amber-500";
 }
 
 function availabilityLabel(value: CatalogDraftRow["availabilityStatus"]) {
+  if (value === "INSTALLED") return "Terpasang";
+  if (value === "REMOVED") return "Dilepas";
+  if (value === "STORED") return "Tersimpan";
   if (value === "AVAILABLE") return "Ada";
   if (value === "NOT_AVAILABLE") return "Tidak Ada";
   if (value === "UNKNOWN") return "Tidak Ditemukan";
@@ -139,60 +142,91 @@ export function UnitCatalogEditor({
     ].filter(Boolean).join(" ");
   }
 
+  const actions = useRef({ onOpenDetail, onMarkPosition, onSurvey });
+  const defaultColDef = useMemo(() => ({ sortable: true, resizable: true, editable: editMode }), [editMode]);
+  useEffect(() => { actions.current = { onOpenDetail, onMarkPosition, onSurvey }; }, [onOpenDetail, onMarkPosition, onSurvey]);
   const columnDefs = useMemo<ColDef<CatalogDraftRow>[]>(() => ([
+    {
+      colId: "rowNumber",
+      headerName: "#",
+      valueGetter: (params) => (params.node?.rowIndex ?? 0) + 1,
+      width: 76,
+      minWidth: 76,
+      maxWidth: 76,
+      checkboxSelection: true,
+      headerCheckboxSelection: true,
+      editable: false,
+      sortable: false,
+      resizable: false,
+    },
     {
       field: "aliasName",
       headerName: "Alias Name",
+      hide: !editMode,
       minWidth: 160,
       editable: false,
       valueGetter: (params) => params.data?.aliasName || "-",
     },
     {
       field: "itemName",
-      headerName: "Original Name",
+      headerName: "Nama part",
       minWidth: 220,
       editable: (params) => isRowEditable(editMode, params.data),
       flex: 1,
+      wrapText: true,
+      autoHeight: true,
+      valueGetter: ({ data }) => data ? editMode ? data.itemName : [data.aliasName, data.itemName, data.partNumber, data.code].filter(Boolean).join(" · ") : "",
+      cellRenderer: ({ data, value }: { data?: CatalogDraftRow; value: string }) => !editMode && data ? <div className="whitespace-normal break-words py-1 text-sm leading-5"><button id={`catalog-detail-${data.rowId}`} type="button" onMouseDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); actions.current.onOpenDetail(data); }} className="min-h-11 text-left font-medium hover:text-primary focus-visible:outline-2 focus-visible:outline-primary">{data.aliasName || data.itemName || "Item belum bernama"}</button>{data.aliasName && data.itemName && data.aliasName !== data.itemName ? <p className="text-muted-foreground">{data.itemName}</p> : null}</div> : value,
       cellClass: (params) => getCellClass("itemName", params.value, params.node.rowIndex),
     },
     {
       field: "partNumber",
-      headerName: "Part Number",
-      minWidth: 160,
+      headerName: "Nomor part",
+      minWidth: 125,
+      width: 135,
       editable: (params) => isRowEditable(editMode, params.data),
       cellClass: (params) => getCellClass("partNumber", params.value, params.node.rowIndex),
     },
     {
       field: "code",
-      headerName: "Code",
-      minWidth: 110,
+      headerName: "Kode",
+      minWidth: 85,
+      width: 90,
       editable: (params) => isRowEditable(editMode, params.data),
       cellClass: (params) => getCellClass("code", params.value, params.node.rowIndex),
     },
     {
       field: "qtyNormal",
-      headerName: "Qty Normal",
+      headerName: "Jumlah",
       minWidth: 96,
+      width: 96,
       editable: (params) => isRowEditable(editMode, params.data),
       cellClass: (params) => getCellClass("qtyNormal", params.value, params.node.rowIndex),
     },
     {
       colId: "availabilityStatus",
-      headerName: "Availability",
-      minWidth: 130,
+      headerName: "Ketersediaan",
+      minWidth: 115,
+      width: 125,
       editable: false,
       valueGetter: (params) => availabilityLabel(params.data?.availabilityStatus ?? null),
     },
     {
       colId: "conditionStatus",
-      headerName: "Condition",
-      minWidth: 130,
+      headerName: "Kondisi",
+      minWidth: 100,
+      width: 110,
+      wrapHeaderText: true,
+      autoHeaderHeight: true,
+      wrapText: true,
+      autoHeight: true,
       editable: false,
-      valueGetter: (params) => conditionLabel(params.data?.conditionStatus ?? null),
+      valueGetter: ({ data }) => data ? conditionLabel(data.conditionStatus) : "",
     },
     {
       field: "isRestoration",
       headerName: "Progress Restorasi",
+      hide: !editMode,
       minWidth: 150,
       editable: (params) => isRowEditable(editMode, params.data),
       cellEditor: "agCheckboxCellEditor",
@@ -202,15 +236,18 @@ export function UnitCatalogEditor({
     },
     {
       colId: "surveyStatus",
-      headerName: "Status",
+      headerName: "Pendataan",
       minWidth: 140,
+      width: 145,
+      wrapText: true,
+      autoHeight: true,
       editable: false,
       valueGetter: (params) => params.data ? surveyStatusLabel(params.data) : "",
       cellRenderer: (params: { data?: CatalogDraftRow }) => {
         if (!params.data) return null;
         return (
-          <span className="inline-flex h-full items-center gap-2 text-xs font-medium">
-            <span className={`h-2 w-2 rounded-full ${surveyStatusTone(params.data)}`} />
+          <span className="inline-flex items-center gap-2 whitespace-normal break-words py-2 text-sm font-medium leading-5">
+            <span className={`h-2 w-2 shrink-0 rounded-full ${surveyStatusTone(params.data)}`} />
             {surveyStatusLabel(params.data)}
           </span>
         );
@@ -223,33 +260,23 @@ export function UnitCatalogEditor({
     },
     {
       colId: "actions",
-      headerName: "Action",
-      minWidth: 128,
+      headerName: "Aksi",
+      width: 96,
+      minWidth: 96,
+      maxWidth: 96,
+      pinned: "right",
       editable: false,
       sortable: false,
       resizable: false,
       cellRenderer: (params: { data?: CatalogDraftRow }) => {
         if (!params.data) return null;
         const row = params.data as CatalogDraftRow;
-        const promoted = Boolean(row.promotedPanelId);
         return (
-          <div className="flex h-full items-center gap-1">
-            <button type="button" className="catalog-icon-button" onClick={() => onOpenDetail(row)} title="Detail">
-              <Eye className="h-3.5 w-3.5" />
-            </button>
-            <button type="button" className="catalog-icon-button" onClick={() => onMarkPosition(row)} title={promoted ? "Lihat lokasi" : "Tandai"}>
-              <span aria-hidden="true" className="text-[13px] leading-none">📌</span>
-            </button>
-            {!promoted ? (
-              <button type="button" className="catalog-icon-button" onClick={() => onSurvey(row)} title="Pendataan">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-              </button>
-            ) : null}
-          </div>
+          <button type="button" aria-label={`Detail ${row.aliasName || row.itemName || row.partNumber || row.code || "item"}`} onMouseDown={event => event.stopPropagation()} onClick={event => { event.stopPropagation(); actions.current.onOpenDetail(row); }} className="min-h-11 px-2 text-sm font-medium text-app-accent-ink focus-visible:outline-2 focus-visible:outline-primary">Detail</button>
         );
       },
     },
-  ]), [editMode, cellRange, onOpenDetail, onMarkPosition, onSurvey]);
+  ]), [editMode, cellRange]);
 
   function handlePaste(text: string) {
     const focused = gridRef.current?.api?.getFocusedCell();
@@ -319,18 +346,25 @@ export function UnitCatalogEditor({
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
-        <div className="min-w-[16rem] flex-1">
+      <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-3">
+        <div className="min-w-0 flex-1 basis-56">
           <CompactInput
+            id="catalog-item-search"
+            aria-label="Cari item catalog"
             value={searchValue}
             onChange={(event) => onSearchChange(event.target.value)}
-            placeholder="Cari alias, part number, atau nama item"
+            placeholder="Cari nama, nomor part, atau kode"
           />
         </div>
+        {editMode ? <>
+          <ActionButton onClick={() => { for (let index = 0; index < 10; index++) onAddRow(); }}>+ 10 baris</ActionButton>
+          <ActionButton disabled={selectedRowIds.length === 0} onClick={onDeleteSelected}>Hapus baris</ActionButton>
+        </> : null}
       </div>
+      {editMode ? <p className="border-b border-border px-3 pb-3 text-sm text-muted-foreground">Ketik langsung atau tempel dari Excel. Tab pindah kolom, Enter pindah baris.</p> : null}
 
       <div
-        className="ag-theme-alpine sms-ag-grid h-full min-h-[30rem] w-full"
+        className="ag-theme-alpine sms-ag-grid min-h-0 w-full flex-1"
         onKeyDownCapture={(event) => {
           if (!editMode) return;
           const activeElement = document.activeElement;
@@ -360,13 +394,11 @@ export function UnitCatalogEditor({
           columnDefs={columnDefs}
           rowSelection="multiple"
           animateRows={false}
+          rowHeight={60}
+          headerHeight={48}
           suppressMovableColumns
           suppressClipboardPaste
-          defaultColDef={{
-            sortable: true,
-            resizable: true,
-            editable: editMode,
-          }}
+          defaultColDef={defaultColDef}
           quickFilterText={searchValue}
           getRowId={(params) => params.data.rowId}
           onSelectionChanged={() => {

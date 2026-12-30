@@ -1,18 +1,20 @@
 "use client";
 
-// ============================================================
-// MinScreenBlocker — blocks usage when viewport is too small.
-// This is a web-only ERP app; small screens are not supported.
-// Shows a full-screen overlay when width < 1024px.
-// ============================================================
-
 import { useEffect, useState } from "react";
+import { usePathname } from "next/navigation";
 import { Monitor } from "lucide-react";
 import { SERIF_STYLE } from "@/lib/constants";
 
 const MIN_WIDTH = 1024;
 
+export function isCompactWorkspaceRoute(pathname:string){
+  return pathname==="/login"||pathname==="/profile"||pathname==="/settings/password"||pathname==="/mobile/profile"||pathname.startsWith("/mobile/profile/")||["/purchase","/warehouse","/pr","/vendor","/wo","/requests"].some(
+    root=>pathname===root||pathname.startsWith(`${root}/`),
+  );
+}
+
 export function MinScreenBlocker() {
+  const pathname=usePathname();
   const [tooSmall, setTooSmall] = useState(false);
 
   useEffect(() => {
@@ -25,7 +27,7 @@ export function MinScreenBlocker() {
     return () => window.removeEventListener("resize", check);
   }, []);
 
-  if (!tooSmall) {
+  if (!tooSmall || isCompactWorkspaceRoute(pathname)) {
     return null;
   }
 

@@ -1,7 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, test } from "bun:test";
 import type { CountdownBoardRow } from "@smsystem/contracts/countdown";
 import type { GridQueryState } from "@smsystem/contracts/grid";
-import { buildCountdownGridRequest, loadCountdownPrintRows, type CountdownGridSnapshot } from "../../../modules/countdown/countdown-grid";
+import { buildCountdownFilterValuesRequest, buildCountdownGridRequest, loadCountdownPrintRows, type CountdownGridSnapshot } from "../../../modules/countdown/countdown-grid";
 import { buildCountdownPrintHtml } from "../../../modules/countdown/countdown-print";
 
 const state: GridQueryState = { page: 3, limit: 25, search: "ENGINE", sortBy: "updatedAt", sortDirection: "desc", view: null, filters: [{ field: "unitId", operator: "eq", value: "UNIT-1" }] };
@@ -10,6 +10,14 @@ const row = (id: number) => ({ countdownId: `CD-${id}`, unitName: "Unit fixture"
 const board = (page: number, total: number, data: CountdownBoardRow[]) => ({ status: 200, payload: { data, meta: { page, total, totalPages: Math.max(1, Math.ceil(total / 100)) } } }) as never;
 
 describe("Countdown column filtering and print", () => {
+  it("keeps the selected job origin in lazy loading and print requests alongside unit and column filters", () => {
+    for (const origin of ["MAIN", "ADDITIONAL", "WO", "WOV"]) {
+      const request = buildCountdownGridRequest({ ...state, filters: [...state.filters, { field: "taskCategory", operator: "eq", value: origin }] }, snapshot, 2);
+      expect(request.filter).toContain(`taskCategory:eq:${origin}`);
+      expect(request.filter).toContain("unitId:eq:UNIT-1");
+      expect(request.filter).toContain("componentName:contains:ENGINE");
+    }
+  });
   it("retains URL scope and global search and maps column filters and sort to server queries", () => {
     expect(buildCountdownGridRequest(state, snapshot, 2)).toEqual({
       page: "2", limit: "100", search: "ENGINE", sortBy: "panelName", sortDirection: "asc",
@@ -60,4 +68,22 @@ describe("Countdown column filtering and print", () => {
     expect(html).toContain("QC READY");
     expect(html).toContain("1 data sesuai filter");
   });
+});
+
+
+test("multiple choices survive lazy loading and print, including empty and excluded selections", () => {
+  for (const exclude of [true, false]) {
+    const filterModel = { panelName: { filterType: "set", values: ["RH", "LH", ""], exclude } };
+    const request = buildCountdownGridRequest(state, { filterModel, sortModel: [] });
+    expect(request.filter).toContain(`panelName:${exclude ? "notIn" : "in"}:["RH","LH",""]`);
+  }
+  expect(buildCountdownGridRequest(state, { filterModel: { picName: { filterType: "set", values: [] } }, sortModel: [] }).filter).toContain("picName:in:[]");
+});
+test("value lists ignore only their own column selection and keep external filters", () => {
+  const request = buildCountdownFilterValuesRequest({ ...state, filters: [...state.filters, { field: "status", operator: "eq", value: "PROSES" }] }, { filterModel: {
+    status: { filterType: "set", values: ["DONE"] }, panelName: { filterType: "set", values: ["RH"] },
+  }, sortModel: [] }, "status");
+  expect(request.filter).toContain("status:eq:PROSES");
+  expect(request.filter).toContain('panelName:in:["RH"]');
+  expect(request.filter).not.toContain('status:in:["DONE"]');
 });

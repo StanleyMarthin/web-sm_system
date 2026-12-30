@@ -13,6 +13,8 @@ import { MasterPanelPrGrid } from "./master-panel-pr-grid";
 import { MasterPanelWoGrid } from "./master-panel-wo-grid";
 import { MasterPanelWovGrid } from "./master-panel-wov-grid";
 import { MasterPanelCreateForm } from "./master-panel-create-form";
+import { PartWorkflowPanel } from "./part-workflow-panel";
+import { PartTreeWorkspace } from "./part-tree-workspace";
 
 const ICON_STROKE_WIDTH = 2.5;
 
@@ -23,6 +25,8 @@ function displayCategory(value: string | null | undefined): string {
 interface MasterPanelManagerProps {
   unitId: string;
   canManage: boolean;
+  canCreateCountdown?: boolean;
+  canCreatePanel?: boolean;
   canCreateWo: boolean;
   canCreatePr: boolean;
   canCreateVendor: boolean;
@@ -315,7 +319,11 @@ function PartStatusRenderer(params: ICellRendererParams<UnitPanelRecord>) {
 
 type ActiveActivityType = "COUNTDOWN" | "WO" | "PR" | "WOV" | null;
 
-export function MasterPanelManager({ unitId, canManage, canCreateWo, canCreatePr, canCreateVendor, initialRows }: MasterPanelManagerProps) {
+export function MasterPanelManager(props: MasterPanelManagerProps) {
+  return <PartTreeWorkspace {...props} canCreatePanel={props.canCreatePanel ?? props.canManage} canCreateCountdown={props.canCreateCountdown ?? false} renderEditor={() => <MasterPanelEditor {...props} />} />;
+}
+
+function MasterPanelEditor({ unitId, canManage, canCreatePanel = canManage, canCreateCountdown = false, canCreateWo, canCreatePr, canCreateVendor, initialRows }: MasterPanelManagerProps) {
   const [rows, setRows] = useState<UnitPanelRecord[]>(() => initialRows ?? []);
   const [isLoading, setIsLoading] = useState(() => initialRows === undefined);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -814,7 +822,7 @@ export function MasterPanelManager({ unitId, canManage, canCreateWo, canCreatePr
   }
 
   async function handleAdditionalSubmit(input: CreateUnitPanelRequest) {
-    if (!canManage) {
+    if (!canCreatePanel) {
       return;
     }
 
@@ -853,7 +861,7 @@ export function MasterPanelManager({ unitId, canManage, canCreateWo, canCreatePr
             className="inline-flex items-center gap-1.5 border border-border px-2 py-1 text-[14px] font-mono uppercase text-foreground hover:text-foreground hover:border-border transition-colors">
             <RefreshCw className="h-3 w-3" strokeWidth={ICON_STROKE_WIDTH} /> Refresh
           </button>
-          {canManage && !expandedPanel && (
+          {canCreatePanel && !expandedPanel && (
             <button type="button" onClick={() => openAdditionalForm()}
               className="inline-flex items-center gap-1.5 border border-primary/30 bg-primary/[0.04] px-2 py-1 text-[14px] font-mono uppercase text-app-accent-ink hover:bg-primary/10 transition-colors">
               <Plus className="h-3 w-3" strokeWidth={ICON_STROKE_WIDTH} /> Tambah Panel / Part
@@ -1112,10 +1120,11 @@ export function MasterPanelManager({ unitId, canManage, canCreateWo, canCreatePr
             <MasterPanelPhotoGallery detail={activePartDetail} />
           ) : (
             <div className="space-y-4">
+              <PartWorkflowPanel key={`${activePartDetail.unitId}:${activePartDetail.panel.id}`} detail={activePartDetail} />
               {activeActivityType === null ? (
                 <MasterPanelActivityMenu
                   detail={activePartDetail}
-                  canCreateCountdown={canManage}
+                  canCreateCountdown={canCreateCountdown}
                   canCreateWo={canCreateWo}
                   canCreatePr={canCreatePr}
                   canCreateVendor={canCreateVendor}
@@ -1135,7 +1144,7 @@ export function MasterPanelManager({ unitId, canManage, canCreateWo, canCreatePr
               {activeActivityType === "COUNTDOWN" ? (
                 <MasterPanelCountdownGrid
                   detail={activePartDetail}
-                  canCreateCountdown={canManage}
+                  canCreateCountdown={canCreateCountdown}
                   onCreated={reloadActivePartDetail}
                 />
               ) : null}
@@ -1166,6 +1175,7 @@ export function MasterPanelManager({ unitId, canManage, canCreateWo, canCreatePr
       ) : null}
       {isAddingAdditional ? (
         <MasterPanelCreateForm records={flatRows} initialCategory={expandedPanel?.componentName ?? expandedComponent?.componentName ?? ""}
+          initialSection={expandedPanel?.panelName} lockContext={Boolean(expandedPanel || expandedComponent || createParentId)}
           initialParentId={createParentId} isSaving={isSubmitting} error={error}
           onClose={() => setIsAddingAdditional(false)} onSubmit={handleAdditionalSubmit} />
       ) : null}

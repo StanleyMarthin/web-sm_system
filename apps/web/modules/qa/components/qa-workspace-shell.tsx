@@ -8,13 +8,14 @@ import type {
 } from "@smsystem/contracts/qa";
 import type { ColDef, ICellRendererParams, RowClickedEvent } from "ag-grid-community";
 import { CheckCircle2, ClipboardList, XCircle } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
+import { gridPageParams, useCompleteGridRows } from "@/shared/datagrid/complete-grid-rows";
 import { DataGridStatusBadge } from "@/shared/datagrid/status-badge";
 import { SearchableSelect } from "@/shared/ui/compact";
 import { useDataGridState } from "@/shared/datagrid/use-data-grid-state";
-import { updateQaInspection } from "@/shared/api/qa/qa";
+import { fetchQaPortal, updateQaInspection } from "@/shared/api/qa/qa";
 import { QaInspectionForm } from "./forms/qa-inspection-form";
 
 const GRID_SCROLL_LIMIT = 100;
@@ -104,14 +105,17 @@ function filterValue(state: QaGridQuery, field: string) {
 }
 
 export function QaWorkspaceShell({
-  rows,
-  meta,
+  rows: pageRows,
+  meta: pageMeta,
   state,
   references,
   canEdit,
 }: QaWorkspaceShellProps) {
   const router = useRouter();
   const gridState = useDataGridState(state);
+  const fetchPage = useCallback((page: number) => fetchQaPortal("", gridPageParams(state, page)), [state]);
+  const complete = useCompleteGridRows({ rows: pageRows, meta: pageMeta, query: state, rowKey: "qcId", fetchPage });
+  const { rows, meta } = complete;
   const [selectedHistoryKey, setSelectedHistoryKey] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -251,6 +255,8 @@ export function QaWorkspaceShell({
           </div>
         </div>
         <SmsAgGrid<QaHistoryRow>
+          key={complete.key}
+          filterRows={complete.filterRows}
           heightClassName="h-[calc(100svh-280px)] min-h-[28rem]"
           rowData={groupedRows}
           columnDefs={columns}

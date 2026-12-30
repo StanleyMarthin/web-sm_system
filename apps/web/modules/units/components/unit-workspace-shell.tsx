@@ -1,7 +1,6 @@
 "use client";
 
 import type { UnitBoardRow, UnitWorkspace } from "@smsystem/contracts/unit";
-import type { UnitBomWorkspace } from "@smsystem/contracts/unit-bom";
 import type { UnitPanelCollection } from "@smsystem/contracts/unit-panel";
 import type { CountdownBoardRow } from "@smsystem/contracts/countdown";
 import type { GridQueryState } from "@smsystem/contracts/grid";
@@ -17,7 +16,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { BomTrackerTab } from "@/modules/units/components/bom-tracker-tab";
+import { resolveUnitTab, type UnitTab } from "../unit-navigation";
 import { CountdownBoardShell } from "@/modules/countdown/components/countdown-board-shell";
 import { MasterPanelManager } from "@/modules/units/components/master-panel-manager";
 import { UnitCatalogTab } from "@/modules/units/components/unit-catalog-tab";
@@ -28,17 +27,17 @@ import { humanizeCodeLabel } from "@/shared/format/humanize";
 interface UnitWorkspaceShellProps {
   unit: UnitBoardRow;
   workspace: UnitWorkspace;
-  bom: UnitBomWorkspace | null;
   masterPanels: UnitPanelCollection | null;
-  canManagePhotos: boolean;
-  canDownloadPhotos: boolean;
   canManageUnit: boolean;
   canManagePanels: boolean;
+  canCreateCountdown?: boolean;
+  canCreatePanels?: boolean;
   canCreateWo: boolean;
   canCreatePr: boolean;
   canCreateVendor: boolean;
   canUseCatalog: boolean;
   canManageCatalog: boolean;
+  canCreateCatalog?: boolean;
   countdownBoard: {
     rows: CountdownBoardRow[];
     references: {
@@ -50,6 +49,11 @@ interface UnitWorkspaceShellProps {
       taskCategories?: Array<{ label: string; value: string }>;
     };
     canManage: boolean;
+    canCreate?: boolean;
+    canUpdate?: boolean;
+    canDelete?: boolean;
+    canImport?: boolean;
+    canExport?: boolean;
     meta: { page: number; limit: number; total: number; totalPages: number; hasNext: boolean; hasPrev: boolean };
     state: GridQueryState;
   } | null;
@@ -87,7 +91,7 @@ type DivisionStat = {
   completionRate: number;
 };
 
-type UnitWorkspaceTab = "summary" | "catalog" | "parts-panels" | "master-panel" | "countdown";
+type UnitWorkspaceTab = UnitTab;
 
 const UNIT_STATUS_CONFIG: Record<UnitStatusKey, { label: string; cls: string }> = {
   TOP_URGENT: {
@@ -128,11 +132,6 @@ function gridHref(
 
   const query = params.toString();
   return query ? `${path}?${query}` : path;
-}
-
-function resolveTab(value: string | null): UnitWorkspaceTab {
-  if (value === "catalog" || value === "parts-panels" || value === "master-panel" || value === "countdown") return value;
-  return "summary";
 }
 
 function clampPercent(value: number): number {
@@ -440,21 +439,21 @@ function SectionTitle({
 export function UnitWorkspaceShell({
   unit,
   workspace,
-  bom,
   masterPanels,
-  canManagePhotos,
-  canDownloadPhotos,
   canManageUnit,
   canManagePanels,
+  canCreateCountdown = false,
+  canCreatePanels = false,
   canCreateWo,
   canCreatePr,
   canCreateVendor,
   canUseCatalog,
   canManageCatalog,
+  canCreateCatalog = false,
   countdownBoard,
 }: UnitWorkspaceShellProps) {
   const searchParams = useSearchParams();
-  const requestedTab = resolveTab(searchParams.get("tab"));
+  const requestedTab = resolveUnitTab(searchParams.get("tab")) ?? "summary";
   const activeTab = requestedTab === "catalog" && !canUseCatalog ? "summary" : requestedTab;
   const unitDetails = unit as UnitBoardRowExtended;
   const workspaceDetails = workspace as UnitWorkspaceExtended;
@@ -816,16 +815,7 @@ export function UnitWorkspaceShell({
           </section>
         </div>
       ) : activeTab === "catalog" ? (
-        <UnitCatalogTab unitId={unit.unitId} unitName={unit.unitName} canManageCatalog={canManageCatalog} />
-      ) : activeTab === "parts-panels" ? (
-        <BomTrackerTab
-          carId={unit.unitId}
-          unitName={unit.unitName}
-          bom={bom}
-          canManagePhotos={canManagePhotos}
-          canDownloadPhotos={canDownloadPhotos}
-          canManagePanels={canManagePanels}
-        />
+        <UnitCatalogTab unitId={unit.unitId} unitName={unit.unitName} canManageCatalog={canManageCatalog} canCreateCatalog={canCreateCatalog} />
       ) : activeTab === "countdown" ? (
         countdownBoard ? (
           <CountdownBoardShell
@@ -835,6 +825,11 @@ export function UnitWorkspaceShell({
               units: [{ value: unit.unitId, label: unit.unitName }],
             }}
             canManage={countdownBoard.canManage}
+            canCreate={countdownBoard.canCreate ?? false}
+            canUpdate={countdownBoard.canUpdate ?? false}
+            canDelete={countdownBoard.canDelete ?? false}
+            canImport={countdownBoard.canImport ?? false}
+            canExport={countdownBoard.canExport ?? false}
             meta={countdownBoard.meta}
             state={countdownBoard.state}
           />
@@ -848,6 +843,8 @@ export function UnitWorkspaceShell({
           key={`${unit.unitId}:master-panel:${masterPanels?.tree.length ?? "client"}`}
           unitId={unit.unitId}
           canManage={canManagePanels}
+          canCreatePanel={canCreatePanels}
+          canCreateCountdown={canCreateCountdown}
           canCreateWo={canCreateWo}
           canCreatePr={canCreatePr}
           canCreateVendor={canCreateVendor}

@@ -25,6 +25,8 @@ docs/migrations
 .agents
 .codex
 .dev
+.private
+.tools
 .aws
 .tours
 .agent

@@ -20,7 +20,14 @@ export const permissionCodes = {
   unitCatalogView: "UNIT_CATALOG_VIEW",
   unitCatalogSurvey: "UNIT_CATALOG_SURVEY",
   unitCatalogManage: "UNIT_CATALOG_MANAGE",
-  unitCatalogCreateJobdesc: "UNIT_CATALOG_CREATE_JOBDESC",
+  unitCatalogCreate: "UNIT_CATALOG_CREATE",
+  countdownCreate: "COUNTDOWN_CREATE",
+  countdownUpdate: "COUNTDOWN_UPDATE",
+  countdownDelete: "COUNTDOWN_DELETE",
+  countdownImport: "COUNTDOWN_IMPORT",
+  countdownExport: "COUNTDOWN_EXPORT",
+  countdownReduceTarget: "COUNTDOWN_REDUCE_TARGET",
+  countdownApproveRevisionFinal: "COUNTDOWN_APPROVE_REVISION_FINAL",
   countdownSubmitApproval: "COUNTDOWN_SUBMIT_APPROVAL",
   countdownMarkQcReady: "COUNTDOWN_MARK_QC_READY",
   countdownRequestRevision: "COUNTDOWN_REQUEST_REVISION",
@@ -61,6 +68,7 @@ export const permissionCodes = {
   warehouseView: "WAREHOUSE_VIEW",
   warehouseRequest: "WAREHOUSE_REQUEST",
   warehouseApprove: "WAREHOUSE_APPROVE",
+  warehousePolicyManage: "WAREHOUSE_POLICY_MANAGE",
   warehouseReady: "WAREHOUSE_READY",
   warehouseIssue: "WAREHOUSE_ISSUE",
   warehouseReturn: "WAREHOUSE_RETURN",
@@ -71,6 +79,22 @@ export const permissionCodes = {
   warehouseStockOpnameCreate: "WAREHOUSE_STOCK_OPNAME_CREATE",
   warehouseStockAdjustmentView: "WAREHOUSE_STOCK_ADJUSTMENT_VIEW",
   warehouseStockAdjustmentCreate: "WAREHOUSE_STOCK_ADJUSTMENT_CREATE",
+  warehouseRequestViewOwn: "WAREHOUSE_REQUEST_VIEW_OWN",
+  inventoryView: "INVENTORY_VIEW",
+  inventoryPost: "INVENTORY_POST",
+  inventoryAdjust: "INVENTORY_ADJUST",
+  purchaseView: "PURCHASE_VIEW",
+  purchaseAccept: "PURCHASE_ACCEPT",
+  purchaseManage: "PURCHASE_MANAGE",
+  purchaseAssign: "PURCHASE_ASSIGN",
+  purchaseSource: "PURCHASE_SOURCE",
+  purchaseOrder: "PURCHASE_ORDER",
+  purchaseApprove: "PURCHASE_APPROVE",
+  purchaseReceive: "PURCHASE_RECEIVE",
+  purchaseHandover: "PURCHASE_HANDOVER",
+  purchaseReturn: "PURCHASE_RETURN",
+  purchaseVendorManage: "PURCHASE_VENDOR_MANAGE",
+  purchaseWovManage: "PURCHASE_WOV_MANAGE",
   galleryView: "GALLERY_VIEW",
   galleryDownload: "GALLERY_DOWNLOAD",
   galleryPhotoManage: "GALLERY_PHOTO_MANAGE",
@@ -91,6 +115,15 @@ export const permissionCatalog = Object.values(permissionCodes);
 
 const permissionMetaCatalog: Record<string, PermissionMeta> = {
   [permissionCodes.profileView]: { platforms: ["WEB", "MOBILE"], audience: "SHARED" },
+  ...Object.fromEntries([permissionCodes.unitCatalogCreate, permissionCodes.countdownUpdate, permissionCodes.countdownDelete, permissionCodes.countdownImport, permissionCodes.countdownExport, permissionCodes.countdownReduceTarget, permissionCodes.countdownApproveRevisionFinal].map(code => [code, { platforms: ["WEB", "MOBILE"], audience: "SHARED" } satisfies PermissionMeta])),
+  ...Object.fromEntries([
+    permissionCodes.warehouseRequestViewOwn, permissionCodes.warehousePolicyManage, permissionCodes.inventoryView,
+    permissionCodes.inventoryPost, permissionCodes.inventoryAdjust, permissionCodes.purchaseView, permissionCodes.purchaseAccept,
+    permissionCodes.purchaseManage, permissionCodes.purchaseAssign, permissionCodes.purchaseSource,
+    permissionCodes.purchaseOrder, permissionCodes.purchaseApprove, permissionCodes.purchaseReceive,
+    permissionCodes.purchaseHandover, permissionCodes.purchaseReturn,
+    permissionCodes.purchaseVendorManage, permissionCodes.purchaseWovManage,
+  ].map(code => [code, { platforms: ["WEB", "MOBILE"], audience: "SHARED" } satisfies PermissionMeta])),
   [permissionCodes.listNotifications]: {
     platforms: ["WEB", "MOBILE"],
     audience: "SHARED",
@@ -129,7 +162,7 @@ const permissionMetaCatalog: Record<string, PermissionMeta> = {
     platforms: ["WEB"],
     audience: "WEB",
   },
-  [permissionCodes.unitCatalogCreateJobdesc]: {
+  [permissionCodes.countdownCreate]: {
     platforms: ["WEB", "MOBILE"],
     audience: "SHARED",
   },
@@ -150,13 +183,13 @@ const permissionMetaCatalog: Record<string, PermissionMeta> = {
   [permissionCodes.reviewTask]: { platforms: ["WEB", "MOBILE"], audience: "SHARED" },
   [permissionCodes.taskAssign]: { platforms: ["MOBILE"], audience: "MOBILE" },
   [permissionCodes.taskView]: { platforms: ["WEB", "MOBILE"], audience: "SHARED" },
-  [permissionCodes.taskSubmit]: { platforms: ["MOBILE"], audience: "MOBILE" },
+  [permissionCodes.taskSubmit]: { platforms: ["WEB", "MOBILE"], audience: "SHARED" },
   [permissionCodes.taskCheckpoint]: {
-    platforms: ["MOBILE"],
-    audience: "MOBILE",
+    platforms: ["WEB", "MOBILE"],
+    audience: "SHARED",
   },
-  [permissionCodes.taskPending]: { platforms: ["MOBILE"], audience: "MOBILE" },
-  [permissionCodes.taskBreak]: { platforms: ["MOBILE"], audience: "MOBILE" },
+  [permissionCodes.taskPending]: { platforms: ["WEB", "MOBILE"], audience: "SHARED" },
+  [permissionCodes.taskBreak]: { platforms: ["WEB", "MOBILE"], audience: "SHARED" },
   [permissionCodes.taskExecute]: { platforms: ["WEB", "MOBILE"], audience: "SHARED" },
   [permissionCodes.uploadTicket]: { platforms: ["MOBILE"], audience: "MOBILE" },
   [permissionCodes.woCreate]: { platforms: ["WEB", "MOBILE"], audience: "SHARED" },
@@ -281,4 +314,15 @@ export function canManageRoleMatrix(roleName: string, permissions: readonly stri
 
 export function canCorrectJobActual(roleName: string, permissions: readonly string[]): boolean {
   return roleName.trim().toLowerCase() === "mis" && hasPermission(permissions, permissionCodes.taskCheckpoint);
+}
+
+export type BusinessRole = "KD" | "KP" | "QA" | "PM" | "WAREHOUSE_HEAD" | null;
+export function businessRole(name: unknown): BusinessRole {
+  const role = String(name ?? "").trim().toUpperCase().replace(/[ -]+/gu, "_");
+  if (["KD", "KETUA_DIVISI", "KEPALA_DIVISI"].includes(role)) return "KD";
+  if (["KP", "KEPALA_PRODUKSI"].includes(role)) return "KP";
+  if (["QA", "ADV", "ADVISOR", "QUALITY_ASSURANCE"].includes(role)) return "QA";
+  if (["PM", "MP", "MANAGER_PRODUKSI", "MANAGER_OPERATIONAL", "MANAGER_OPERASIONAL"].includes(role)) return "PM";
+  if (["KEPALA_GUDANG", "WAREHOUSE_HEAD", "HEAD_GUDANG"].includes(role)) return "WAREHOUSE_HEAD";
+  return null;
 }

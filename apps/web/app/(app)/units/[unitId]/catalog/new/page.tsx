@@ -14,18 +14,15 @@ async function UnitCatalogNewPageContent({ params }: UnitCatalogNewPageProps) {
   const { unitId } = await params;
   const requestHeaders = await headers();
   const cookieHeader = requestHeaders.get("cookie") ?? "";
-  const [{ payload, status }, { user }] = await Promise.all([
-    fetchUnitDetail(cookieHeader, unitId),
-    fetchCurrentUser(cookieHeader),
-  ]);
-
-  if (status === 401 || !user) {
-    redirect("/login");
+  const { user } = await fetchCurrentUser(cookieHeader);
+  if (!user) redirect("/login");
+  if (!user.permissions.includes(permissionCodes.unitCatalogCreate)) redirect("/forbidden");
+  if (!user.permissions.includes(permissionCodes.unitDetailView)) {
+    return <UnitCatalogCreatePage unitId={unitId} unitName="Unit terpilih" />;
   }
-
-  if (status === 403 || !user.permissions.includes(permissionCodes.unitCatalogManage)) {
-    redirect("/forbidden");
-  }
+  const { payload, status } = await fetchUnitDetail(cookieHeader, unitId);
+  if (status === 401) redirect("/login");
+  if (status === 403) redirect("/forbidden");
 
   if (!payload) {
     return (

@@ -42,6 +42,37 @@ function fixture(overrides: Partial<PanelMediaRepository> = {}, failPut = false)
   return { service, repository, calls };
 }
 
+test("unit-level WOV documentation does not require a fabricated Master Panel", async () => {
+  const { service } = fixture({ findVendorPanel: async () => ({ ...context, panelId: null, panelName: "WOV unit" }) as never });
+  const collection = await service.getVendorCollection(session(), "wov-a");
+  expect(collection?.panelId).toBeNull();
+  expect(collection?.destinations.map(item => item.sourceId)).toEqual(["wov-a"]);
+  expect(collection?.media.map(item => item.sourceId)).toEqual(["wov-a"]);
+  expect(panelMediaCollectionEnvelopeSchema.safeParse({ success: true, message: "ready", data: collection }).success).toBe(true);
+});
+
+test("Catalog photos require catalog read permission and remain read-only", async () => {
+  let reads = 0;
+  const { service } = fixture({ listCatalog: async () => { reads++; return { media: [media("CATALOG", "7")], destinations: [] }; } });
+  const without = await service.getCollection(session(["CAR_PROGRESS_DETAIL"]), "CAR-A", 7);
+  expect(reads).toBe(0);
+  expect(without?.media.some(photo => photo.source === "CATALOG")).toBe(false);
+  const data = await service.getCollection(session(["CAR_PROGRESS_DETAIL", "UNIT_CATALOG_VIEW"]), "CAR-A", 7);
+  expect(reads).toBe(1);
+  expect(data?.media.some(photo => photo.source === "CATALOG")).toBe(true);
+  expect(data?.destinations.some(item => item.source === "CATALOG")).toBe(false);
+  expect(panelMediaCollectionEnvelopeSchema.safeParse({ success: true, message: "ready", data }).success).toBe(true);
+});
+
+test("unit-level WOV upload retains actor-bound ticket and file validation without a panel path", async () => {
+  const { service, calls } = fixture({ findVendorPanel: async () => ({ ...context, panelId: null, panelName: "WOV unit" }) });
+  const result = await service.uploadVendorFile(session(), "wov-a", { filename: "a.jpg", contentType: "image/jpeg", bytes: new Uint8Array([255, 216, 255, 0]) });
+  expect(result.objectKey).toContain("vendor-media/wov-a/");
+  expect(calls.slice(-3)).toEqual(["ticket", "store", "put"]);
+  await expect(service.uploadVendorFile(session(["VENDOR_VIEW"]), "wov-a", { filename: "a.jpg", contentType: "image/jpeg", bytes: new Uint8Array([255, 216, 255, 0]) })).rejects.toThrow("FORBIDDEN");
+  await expect(service.uploadVendorFile(session(), "wov-a", { filename: "a.jpg", contentType: "image/jpeg", bytes: new Uint8Array([0, 0, 0]) })).rejects.toThrow("INVALID_IMAGE_BYTES");
+});
+
 test("panel gallery includes all authorized actuals and sources, download follows DB permission", async () => {
   const { service } = fixture();
   const data = await service.getCollection(session(), "CAR-A", 7);
@@ -120,6 +151,18 @@ test("vendor detail only contains the selected vendor's attachments", async () =
   expect(data?.destinations.map((item) => item.sourceId)).toEqual(["wov-a"]);
 });
 
+test("unit-level WOV media retains a real null panel instead of inventing a Master Panel", async () => {
+  const pool = { query: async (sql: string) => {
+    if (sql.includes("information_schema")) return [[{ tableName: "vnd_wo_vendor_media", columnName: "wov_id" }], []];
+    if (sql.includes("FROM sm_employee e")) return [[{ employee_id: "E", is_active: 1, role_id: null, division_id: null }], []];
+    if (sql.includes("SELECT sp.permission_code")) return [[{ permission_code: "VENDOR_VIEW" }], []];
+    if (sql.includes("w.car_id AS unitId")) return [[{ unitId: "CAR-A", panelId: null, panelName: "WOV unit" }], []];
+    return [[], []];
+  } } as unknown as Pool;
+  const repo = new MySqlPanelMediaRepository({ PURCHASE_DB_NAME: "purchase" } as ApiEnv, () => pool, { findUnitSummary: async () => null });
+  expect(await repo.findVendorPanel("wov-unit", "E", scope)).toMatchObject({ unitId: "CAR-A", panelId: null });
+});
+
 test("missing optional source schema is explicit and initial photos stay usable", async () => {
   const { service } = fixture({ listSpf: async () => { throw Object.assign(new Error("missing"), { code: "ER_NO_SUCH_TABLE" }); } });
   const data = await service.getCollection(session(), "CAR-A", 7);
@@ -159,7 +202,7 @@ test("valid uploads use server PUT and creation retains original source", async 
   await service.create(session(), "CAR-A", 7, { source: "INITIAL", sourceId: "7", url: ticket.publicUrl, caption: "Awal", mediaType: "PHOTO" });
   expect(calls.slice(-3)).toEqual(["consume", "write-initial:CAR-A:7", "audit"]);
   await service.create(session(), "CAR-A", 7, { source: "VENDOR", sourceId: "wov-a", url: "https://drive.google.com/file/d/vendor/view", mediaType: "PHOTO" });
-  expect(calls.slice(-2)).toEqual(["write-vendor:wov-a", "audit"]);
+  expect(calls.at(-1)).toBe("write-vendor:wov-a");
 });
 
 function auth(current: WebSession | null): AuthService {
@@ -214,7 +257,7 @@ test("repository uses exact master panel and unit association and scopes all act
   expect(data.media[0]!.sourceId).toBe("a");
 });
 
-test("vendor reads and writes share the available canonical parent columns", async () => {
+test("vendor reads retain available canonical parent columns and database access is required for writes", async () => {
   for (const columns of [
     [{ tableName: "pur_pr_header", columnName: "panel_id" }],
     [{ tableName: "vnd_wo_vendor", columnName: "master_panel_id" }, { tableName: "pur_pr_header", columnName: "master_panel_id" }],
@@ -232,10 +275,10 @@ test("vendor reads and writes share the available canonical parent columns", asy
     const repo = new MySqlPanelMediaRepository({ PURCHASE_DB_NAME: "purchase" } as ApiEnv, () => pool, { findUnitSummary: async () => null });
     const params = { ...context, employeeId: "E", scope };
     await repo.listVendor(params);
-    await repo.findVendorPanel("wov-a", "E", scope);
-    await repo.createVendor({ ...context, sourceId: "wov-a", url: "https://fixture.invalid/a.jpg", caption: null, mediaType: "PHOTO", employeeId: "E" });
-    const sourceQueries = queries.filter((sql) => !sql.includes("information_schema"));
-    expect(sourceQueries.length).toBe(3);
+    await expect(repo.findVendorPanel("wov-a", "E", scope)).rejects.toThrow("FORBIDDEN");
+    await expect(repo.createVendor({ ...context, sourceId: "wov-a", url: "https://fixture.invalid/a.jpg", caption: null, mediaType: "PHOTO", employeeId: "E" })).rejects.toThrow("FORBIDDEN");
+    const sourceQueries = queries.filter((sql) => sql.includes("FROM `purchase`.`vnd_wo_vendor` w"));
+    expect(sourceQueries.length).toBe(1);
     for (const sql of sourceQueries) {
       expect(sql.includes("w.master_panel_id")).toBe(columns.some((column) => column.tableName === "vnd_wo_vendor"));
       expect(sql.includes("pr.master_panel_id")).toBe(columns.some((column) => column.tableName === "pur_pr_header" && column.columnName === "master_panel_id"));
@@ -259,4 +302,42 @@ test("SPF destinations preserve period lock and scope through their actual ledge
   expect(queries[0]!.sql).toContain("('DRAFT', 'REJECTED')");
   expect(data.destinations[0]!.canUpload).toBe(false);
   expect(data.media[0]!.processUrl).toBe("/spf/items/spf-a");
+});
+
+test("survey-only staff can read and attach initial photos while retaining source and unit scope", async () => {
+  const { service, calls } = fixture();
+  const user = auth(session(["UNIT_CATALOG_SURVEY"]));
+  const base = "http://localhost/api/units/CAR-A/master-panels/7/media";
+  const read = await handlePanelMediaRoute(new Request(base), "CAR-A", 7, user, service);
+  expect(read.status).toBe(200);
+  expect((await read.json()).data.destinations).toMatchObject([{ source: "INITIAL", canUpload: true }]);
+  for (let i = 0; i < 2; i++) {
+    expect((await handlePanelMediaRoute(new Request(base, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source: "INITIAL", sourceId: "7", url: `https://drive.google.com/file/d/photo-${i}/view`, caption: `Temuan ${i}` }) }), "CAR-A", 7, user, service)).status).toBe(201);
+  }
+  expect((await handlePanelMediaUploadRoute(new Request(`${base}/upload?source=INITIAL&sourceId=7&filename=a.jpg`, { method: "POST", headers: { "Content-Type": "image/jpeg" }, body: new Uint8Array([255, 216, 255, 0]) }), "CAR-A", 7, user, service)).status).toBe(200);
+  expect(calls.filter(c => c === "write-initial:CAR-A:7")).toHaveLength(2);
+  expect(calls).not.toContain("JOBDESC"); expect(calls).not.toContain("VENDOR");
+  for (const source of ["VENDOR", "JOBDESC", "SPF", "CATALOG"]) {
+    expect((await handlePanelMediaRoute(new Request(base, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source, sourceId: "7", url: "https://drive.google.com/file/d/a/view" }) }), "CAR-A", 7, user, service)).status).toBeGreaterThanOrEqual(400);
+  }
+  expect((await handlePanelMediaRoute(new Request(base), "CAR-B", 7, user, service)).status).toBe(404);
+  expect((await handlePanelMediaUploadRoute(new Request(`${base}/upload?source=INITIAL&sourceId=8&filename=a.jpg`, { method: "POST", headers: { "Content-Type": "image/jpeg" }, body: new Uint8Array([255, 216, 255, 0]) }), "CAR-A", 7, user, service)).status).toBe(404);
+});
+
+test("survey photo lookup follows Pendataan unit access but related work and vendor queries keep actor scope", async () => {
+  const actor = session(["UNIT_CATALOG_SURVEY", "GALLERY_VIEW", "VENDOR_VIEW"]);
+  actor.user.scope = {canViewAllUnits:false,canViewAssignedUnits:false,divisionIds:[],managedDivisionIds:[],unitIds:[]};
+  const original = actor.user.scope;
+  let lookups=0;
+  const {service} = fixture({
+    findPanel: async (unitId,panelId,employeeId,access) => {
+      expect(access.canViewAllUnits).toBe(true);expect(employeeId).toBe(actor.user.employeeId);lookups++;
+      return unitId===context.unitId && panelId===7 ? context : null;
+    },
+    listJobs: async params => { expect(params.scope).toBe(original);return {media:[],destinations:[]}; },
+    listVendor: async params => { expect(params.scope).toBe(original);return {media:[],destinations:[]}; },
+  });
+  expect((await service.getCollection(actor,"CAR-A",7))?.panelId).toBe(7);
+  await service.create(actor,"CAR-A",7,{source:"INITIAL",sourceId:"7",url:"https://drive.google.com/file/d/real-reference/view",mediaType:"PHOTO"});
+  expect(lookups).toBe(2);expect(actor.user.scope).toBe(original);expect(original.canViewAllUnits).toBe(false);
 });

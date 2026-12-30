@@ -56,7 +56,7 @@ describe("weekly employee hours app routing", () => {
     const app = setup();
     const response = await app.fetch(request("?date=2026-11-18"));
     expect(response.status).toBe(200);
-    expect(workHoursEnvelopeSchema.parse(await response.json()).data.employees[0]?.employeeName).toBe("Pekerja fixture");
+    expect(workHoursEnvelopeSchema.parse(await response.json()).data.employees[0]?.employeeName).toBe("PEKERJA FIXTURE");
     expect(app.calls).toEqual([{ action: "read", actor: user.employeeId, value: "2026-11-18" }]);
   });
 

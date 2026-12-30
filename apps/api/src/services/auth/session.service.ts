@@ -21,7 +21,10 @@ import {
 import { getRedisClient } from "@/redis/client";
 import { normalizeReservedAuthUser } from "@/services/rbac/reserved-role";
 
+export type SessionPlatform = "web" | "mobile";
+
 export interface WebSession {
+  platform?: SessionPlatform;
   sessionId: string;
   sessionKey: string;
   employeeId: string;
@@ -41,6 +44,7 @@ export interface SessionRevocation {
 }
 
 interface CreateSessionInput {
+  platform?: SessionPlatform;
   user: AuthUser;
   refreshToken: string;
   mobileSessionKey: string;
@@ -53,10 +57,10 @@ export interface SessionStore {
   createSession(input: CreateSessionInput): Promise<WebSession>;
   getSessionFromRequest(request: Request): Promise<WebSession | null>;
   getSessionRevocationFromRequest?(request: Request): Promise<SessionRevocation | null>;
-  getActiveSessionByEmployeeId(employeeId: string): Promise<WebSession | null>;
+  getActiveSessionByEmployeeId(employeeId: string, platform?: SessionPlatform): Promise<WebSession | null>;
   updateSessionUser?(sessionKey: string, user: AuthUser): Promise<void>;
   deleteSessionByKey(sessionKey: string): Promise<void>;
-  deleteActiveSessionByEmployeeId(employeeId: string, revocation?: SessionRevocation): Promise<void>;
+  deleteActiveSessionByEmployeeId(employeeId: string, revocation?: SessionRevocation, platform?: SessionPlatform): Promise<void>;
   buildLoginCookies(session: WebSession): string[];
   buildLogoutCookies(): string[];
 }
@@ -84,8 +88,8 @@ function encodeSessionCookieValue(sessionKey: string, env: ApiEnv): string {
 }
 
 function decodeSignedSessionCookieValue(value: string, env: ApiEnv): string | null {
-  const [version, encodedSessionKey, signature] = value.split(".");
-  if (version !== "v1" || !encodedSessionKey || !signature) {
+  const [version, encodedSessionKey, signature, extra] = value.split(".");
+  if (version !== "v1" || !encodedSessionKey || !signature || extra !== undefined) {
     return null;
   }
 
@@ -95,6 +99,12 @@ function decodeSignedSessionCookieValue(value: string, env: ApiEnv): string | nu
 
 function getSessionCookieValue(request: Request, env: ApiEnv): string | null {
   const cookieValue = getCookie(request, "sm_session");
+  const authorization = request.headers.get("authorization");
+  if (authorization !== null) {
+    if (cookieValue) return null;
+    const bearer = /^Bearer (v1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/u.exec(authorization);
+    return bearer ? decodeSignedSessionCookieValue(bearer[1], env) : null;
+  }
   return cookieValue ? decodeSignedSessionCookieValue(cookieValue, env) : null;
 }
 
@@ -172,11 +182,13 @@ export class RedisSessionStore implements SessionStore {
   }
 
   async createSession(input: CreateSessionInput): Promise<WebSession> {
+    const platform = input.platform ?? "web";
     const normalizedUser = normalizeReservedAuthUser(input.user);
     const sessionId = randomUUID();
-    const sessionKey = `session:${input.user.employeeId}:${sessionId}`;
+    const sessionKey = `session:${normalizedUser.employeeId}:${sessionId}`;
     const createdAt = new Date().toISOString();
     const session: WebSession = {
+      platform,
       sessionId,
       sessionKey,
       employeeId: normalizedUser.employeeId,
@@ -194,21 +206,37 @@ export class RedisSessionStore implements SessionStore {
     };
 
     const client = await this.clientFactory();
-    const activeSessionKey = `session-active:${input.user.employeeId}`;
-    await Promise.all([
-      client.set(sessionKey, JSON.stringify(storedSession), {
-        expiration: {
-          type: "EX",
-          value: this.env.SESSION_TTL_SECONDS,
-        },
-      }),
-      client.set(activeSessionKey, sessionKey, {
-        expiration: {
-          type: "EX",
-          value: this.env.SESSION_TTL_SECONDS,
-        },
-      }),
-    ]);
+    const activePointer = `session-active:${normalizedUser.employeeId}:${platform}`;
+    const previousSessionKey = await client.get(activePointer);
+    if (previousSessionKey && previousSessionKey !== sessionKey) {
+      await client.del(previousSessionKey);
+    }
+
+    // Migrate one pre-platform session without removing the other new platform.
+    const legacyPointer = `session-active:${normalizedUser.employeeId}`;
+    if (!previousSessionKey) {
+      const legacySessionKey = await client.get(legacyPointer);
+      if (legacySessionKey) {
+        const legacyRaw = await client.get(legacySessionKey);
+        let legacyPlatform: SessionPlatform | undefined;
+        try {
+          legacyPlatform = (JSON.parse(legacyRaw ?? "{}").platform as SessionPlatform | undefined);
+        } catch {
+          legacyPlatform = undefined;
+        }
+        if (!legacyPlatform || legacyPlatform === platform) {
+          await client.del(legacySessionKey);
+          await client.del(legacyPointer);
+        }
+      }
+    }
+
+    await client.set(sessionKey, JSON.stringify(storedSession), {
+      expiration: { type: "EX", value: this.env.SESSION_TTL_SECONDS },
+    });
+    await client.set(activePointer, sessionKey, {
+      expiration: { type: "EX", value: this.env.SESSION_TTL_SECONDS },
+    });
 
     return session;
   }
@@ -219,7 +247,9 @@ export class RedisSessionStore implements SessionStore {
       return null;
     }
 
-    const deviceId = getCookie(request, "sm_device_id");
+    const bearer = /^Bearer\s+/u.test(request.headers.get("authorization") ?? "");
+    const requestPlatform: SessionPlatform = bearer ? "mobile" : "web";
+    const deviceId = bearer ? request.headers.get("x-sm-device-id") : getCookie(request, "sm_device_id");
     const client = await this.clientFactory();
     const rawSession = await client.get(sessionKey);
     if (!rawSession) {
@@ -231,12 +261,23 @@ export class RedisSessionStore implements SessionStore {
       return null;
     }
 
+    const sessionPlatform = session.platform ?? (session.deviceId.startsWith("web-") ? "web" : "mobile");
+    if (sessionPlatform !== requestPlatform) return null;
+    const activeKey = await client.get(`session-active:${session.employeeId}:${sessionPlatform}`);
+    const legacyKey = await client.get(`session-active:${session.employeeId}`);
+    // A legacy pointer is only a migration fallback; it must not keep an older
+    // session alive after a platform-specific session has replaced it.
+    if (activeKey ? activeKey !== sessionKey : legacyKey !== sessionKey) return null;
+
     if (!deviceId || session.deviceId !== deviceId) {
       return null;
     }
 
+    if (bearer && session.user.roleProfile?.mobileEnabled === false) return null;
+
     return {
       ...session,
+      platform: sessionPlatform,
       refreshToken: decryptRefreshToken(session.refreshToken, this.env),
       user: normalizeReservedAuthUser(session.user),
     };
@@ -262,9 +303,9 @@ export class RedisSessionStore implements SessionStore {
     return revocation;
   }
 
-  async getActiveSessionByEmployeeId(employeeId: string): Promise<WebSession | null> {
+  async getActiveSessionByEmployeeId(employeeId: string, platform: SessionPlatform = "web"): Promise<WebSession | null> {
     const client = await this.clientFactory();
-    const activeSessionKey = `session-active:${employeeId}`;
+    const activeSessionKey = `session-active:${employeeId}:${platform}`;
     const sessionKey = await client.get(activeSessionKey);
     if (!sessionKey) {
       return null;
@@ -272,18 +313,20 @@ export class RedisSessionStore implements SessionStore {
 
     const rawSession = await client.get(sessionKey);
     if (!rawSession) {
-      await client.del(activeSessionKey);
+      await this.deletePointer(activeSessionKey, sessionKey);
       return null;
     }
 
     const session = JSON.parse(rawSession) as WebSession;
-    if (!session?.sessionKey || session.employeeId !== employeeId) {
-      await client.del(activeSessionKey);
+    const storedPlatform = session?.platform ?? (session?.deviceId?.startsWith("web-") ? "web" : "mobile");
+    if (!session?.sessionKey || session.employeeId !== employeeId || storedPlatform !== platform) {
+      await this.deletePointer(activeSessionKey, sessionKey);
       return null;
     }
 
     return {
       ...session,
+      platform,
       refreshToken: decryptRefreshToken(session.refreshToken, this.env),
       user: normalizeReservedAuthUser(session.user),
     };
@@ -339,30 +382,35 @@ export class RedisSessionStore implements SessionStore {
 
     const session = JSON.parse(rawSession) as Partial<WebSession>;
     if (session.employeeId) {
-      const activeSessionKey = `session-active:${session.employeeId}`;
-      const activeSession = await client.get(activeSessionKey);
-      if (activeSession === sessionKey) {
-        await client.del(activeSessionKey);
-      }
+      const activeSessionKey = session.platform
+        ? `session-active:${session.employeeId}:${session.platform}` : `session-active:${session.employeeId}`;
+      await this.deletePointer(activeSessionKey, sessionKey);
     }
   }
 
-  async deleteActiveSessionByEmployeeId(employeeId: string, revocation?: SessionRevocation): Promise<void> {
+  private async deletePointer(pointer: string, expected: string): Promise<void> {
     const client = await this.clientFactory();
-    const activeSessionKey = `session-active:${employeeId}`;
-    const sessionKey = await client.get(activeSessionKey);
-    if (sessionKey) {
-      if (revocation) {
-        await client.set(getRevokedSessionKey(sessionKey), JSON.stringify(revocation), {
-          expiration: {
-            type: "EX",
-            value: this.env.SESSION_TTL_SECONDS,
-          },
-        });
-      }
-      await client.del(sessionKey);
+    if (await client.get(pointer) === expected) {
+      await client.del(pointer);
     }
-    await client.del(activeSessionKey);
+  }
+
+  async deleteActiveSessionByEmployeeId(employeeId: string, revocation?: SessionRevocation, platform?: SessionPlatform): Promise<void> {
+    const client = await this.clientFactory();
+    const pointers = platform ? [`session-active:${employeeId}:${platform}`]
+      : [`session-active:${employeeId}:web`, `session-active:${employeeId}:mobile`, `session-active:${employeeId}`];
+    for (const pointer of pointers) {
+      const current = await client.get(pointer);
+      if (current) {
+        if (revocation) {
+          await client.set(`session-revoked:${current}`, JSON.stringify(revocation), {
+            expiration: { type: "EX", value: this.env.SESSION_TTL_SECONDS },
+          });
+        }
+        await client.del(current);
+        await client.del(pointer);
+      }
+    }
   }
 
   buildLoginCookies(session: WebSession): string[] {

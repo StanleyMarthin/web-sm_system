@@ -14,7 +14,7 @@ const UNIT_GRID_SORT_FIELDS = [
   "status",
 ] as const;
 
-const UNIT_GRID_FILTER_FIELDS = ["riskLevel", "status"] as const;
+const UNIT_GRID_FILTER_FIELDS = ["riskLevel", "status", "unitType"] as const;
 
 export type UnitGridSortField = (typeof UNIT_GRID_SORT_FIELDS)[number];
 export type UnitGridFilterField = (typeof UNIT_GRID_FILTER_FIELDS)[number];

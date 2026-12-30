@@ -6,7 +6,7 @@ import type {
   ReportType,
 } from "@smsystem/contracts/reports";
 import type { Pool, RowDataPacket } from "mysql2/promise";
-import { getApiEnv } from "@/config/env";
+import { getApiEnv, type ApiEnv } from "@/config/env";
 import { qualifyTable } from "@/db/identifier";
 import { getMySqlPool } from "@/db/mysql";
 
@@ -145,9 +145,8 @@ export class MySqlReportsRepository implements ReportsRepository {
   private readonly purchaseDb: string;
   private readonly warehouseDb: string;
 
-  constructor() {
-    const env = getApiEnv();
-    this.pool = getMySqlPool(env);
+  constructor(pool?: Pool, env: ApiEnv = getApiEnv()) {
+    this.pool = pool ?? getMySqlPool(env);
     this.coreDb = env.CORE_DB_NAME;
     this.purchaseDb = env.PURCHASE_DB_NAME;
     this.warehouseDb = env.WAREHOUSE_DB_NAME;
@@ -384,7 +383,7 @@ export class MySqlReportsRepository implements ReportsRepository {
       END
     `;
     const queryParams: unknown[] = [];
-    const conditions: string[] = [];
+    const conditions: string[] = ["c.unit_type = 'PHYSICAL'"];
     const scopeClause = this.buildScopeClause(params.scope, params.employeeId, queryParams, {
       car: "c.id",
     });
@@ -698,7 +697,7 @@ export class MySqlReportsRepository implements ReportsRepository {
 
   private async listDivisionKpi(params: ReportDataParams): Promise<ReportDataset> {
     const queryParams: unknown[] = [];
-    const conditions: string[] = [];
+    const conditions: string[] = ["c.unit_type = 'PHYSICAL'"];
     const scopeClause = this.buildScopeClause(params.scope, params.employeeId, queryParams, {
       car: "sdm.car_id",
       division: "sdm.division_id",

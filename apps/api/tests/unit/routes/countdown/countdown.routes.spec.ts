@@ -12,7 +12,7 @@ import {
 const session = {
   user: {
     employeeId: "EMP-1",
-    permissions: [permissionCodes.viewCountdown],
+    permissions: [permissionCodes.viewCountdown, permissionCodes.countdownExport],
     scope: { canViewAllUnits: false, canViewAssignedUnits: false, divisionIds: [7], unitIds: ["UNIT-1"] },
   },
 } as WebSession;
@@ -37,12 +37,12 @@ describe("GET /api/countdown/download", () => {
   it("passes filters and returns an xlsx attachment", async () => {
     let received: unknown;
     const response = await handleCountdownDownloadRoute(
-      new Request("http://web.test/api/countdown/download?unitId=UNIT-1&divisionId=7&status=PROSES"),
+      new Request("http://web.test/api/countdown/download?unitId=UNIT-1&divisionId=7&status=PROSES&taskCategory=WO"),
       auth(),
       { download: async (_session: unknown, query: unknown) => { received = query; return new Uint8Array([1, 2, 3]); } } as never,
     );
 
-    expect(received).toEqual({ unitId: "UNIT-1", divisionId: "7", status: "PROSES" });
+    expect(received).toEqual({ unitId: "UNIT-1", divisionId: "7", status: "PROSES", taskCategory: "WO" });
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     expect(response.headers.get("content-disposition")).toBe('attachment; filename="countdown-UNIT-1.xlsx"');
@@ -57,6 +57,14 @@ describe("GET /api/countdown/download", () => {
       { download: async () => { called = true; return new Uint8Array(); } } as never,
     );
 
+    expect(response.status).toBe(400);
+    expect(called).toBe(false);
+  });
+  it("rejects an unknown origin before exporting", async () => {
+    let called = false;
+    const response = await handleCountdownDownloadRoute(
+      new Request("http://web.test/api/countdown/download?unitId=UNIT-1&taskCategory=OTHER"), auth(),
+      { download: async () => { called = true; return new Uint8Array(); } } as never);
     expect(response.status).toBe(400);
     expect(called).toBe(false);
   });
@@ -101,7 +109,7 @@ describe("POST /api/countdown/import", () => {
     ...session,
     user: {
       ...session.user,
-      permissions: [permissionCodes.updatePlan],
+      permissions: [permissionCodes.countdownImport],
       scope: { ...session.user.scope, canViewAllUnits: true },
     },
   } as WebSession;

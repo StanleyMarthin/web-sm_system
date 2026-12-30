@@ -292,6 +292,10 @@ describe("job plan routes", () => {
     expect(listResponse.status).toBe(200);
     const listBody = await listResponse.json();
     expect(listBody.data[0].planId).toBe("PLAN-1");
+    expect(listBody.data[0].panelName).toBe("DASHBOARD");
+    expect(listBody.data[0].masterJobName).toBe("PASANG");
+    expect(listBody.data[0].instructionText).toBe("PASANG KE UNIT");
+    expect(listBody.data[0].status).toBe("PENDING_MP");
 
   });
 

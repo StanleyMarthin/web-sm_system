@@ -18,6 +18,7 @@ import type {
 } from "@/shared/datagrid/types";
 import { SearchableSelect } from "@/shared/ui/compact";
 import { useDataGridState } from "@/shared/datagrid/use-data-grid-state";
+import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
 
 interface SmartDataGridProps {
   title: string;
@@ -63,6 +64,7 @@ interface SmartDataGridProps {
   getRowAriaLabel?: (row: SmartDataGridRow) => string;
   showControls?: boolean;
   showHeader?: boolean;
+  renderMode?: "table" | "ag-grid";
 }
 
 const inputCls =
@@ -187,9 +189,9 @@ export function SmartDataGrid({
   getRowAriaLabel,
   showControls = true,
   showHeader = true,
+  renderMode = "table",
 }: SmartDataGridProps) {
   const gridState = useDataGridState(state);
-  void sortOptions;
   const [bulkModeOpen, setBulkModeOpen] = useState(false);
   const [bulkInput, setBulkInput] = useState("");
   const [showFilterRow, setShowFilterRow] = useState(false);
@@ -438,6 +440,11 @@ export function SmartDataGrid({
           </button>
         </div>
 
+        {renderMode === "ag-grid" ? <div className="mt-2 flex flex-wrap gap-2">
+          {sortOptions.length ? <><SearchableSelect value={state.sortBy} onChange={value => gridState.setSort(value, state.sortDirection)} options={sortOptions} placeholder="Urutkan data" /><select aria-label="Arah urutan data" value={state.sortDirection} onChange={event => gridState.setSort(state.sortBy, event.target.value === "asc" ? "asc" : "desc")} className={inputCls}><option value="asc">Menaik</option><option value="desc">Menurun</option></select></> : null}
+          {showFilterRow ? filters.map(filter => <div key={filter.field} className="min-w-36"><SearchableSelect value={state.filters.find(item => item.field === filter.field)?.value ?? ""} onChange={value => gridState.setFilter(filter.field, value)} options={filter.options} placeholder={filter.label} /></div>) : null}
+        </div> : null}
+
         {/* Meta info */}
         <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-muted-foreground dark:text-foreground/45">
           <span>Total {meta.total} data</span>
@@ -525,7 +532,28 @@ export function SmartDataGrid({
       {topContent ? topContent : null}
 
       {/* ── Table ── */}
-      <div className={["overflow-auto", viewportClassName ?? ""].join(" ").trim()}>
+      {renderMode === "ag-grid" ? <SmsAgGrid<SmartDataGridRow>
+        rowData={rows}
+        columnDefs={columns.map(column => ({
+          colId: column.key, headerName: column.hideHeader ? "" : column.label,
+          valueGetter: params => params.data?.[column.key] ?? null,
+          cellRenderer: (params: { data?: SmartDataGridRow; value: SmartDataGridCellValue }) => params.data ? column.renderCell ? column.renderCell(params.value, params.data) : renderCellValue(column, params.value) : null,
+          pinned: column.sticky ? "left" : undefined,
+          minWidth: column.key === "actions" ? 260 : 130, flex: 1, sortable: false, filter: false,
+          wrapText: true, autoHeight: true,
+          cellClass: column.align === "right" ? "text-right" : column.align === "center" ? "text-center" : undefined,
+        }))}
+        getRowId={params => String(params.data[rowKeyField])}
+        onRowClicked={event => { if (event.data && !isInteractiveTarget(event.event?.target ?? null)) onRowClick?.(event.data); }}
+        onCellKeyDown={event => {
+          if (onRowClick && event.data && event.event instanceof KeyboardEvent && ["Enter", " "].includes(event.event.key) && !isInteractiveTarget(event.event.target)) {
+            event.event.preventDefault(); onRowClick(event.data);
+          }
+        }}
+        rowHeight={56}
+        heightClassName="h-[32rem]"
+        emptyMessage={emptyMessage}
+      /> : <div className={["overflow-auto", viewportClassName ?? ""].join(" ").trim()}>
         <table className="min-w-full border-separate border-spacing-0">
           <thead>
             <tr>
@@ -689,7 +717,7 @@ export function SmartDataGrid({
             )}
           </tbody>
         </table>
-      </div>
+      </div>}
 
       {/* ── Pagination ── */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border p-3 dark:border-white/[0.05]">

@@ -30,8 +30,11 @@ export interface UnitPanelRecordShape {
   progressPercent: number;
   location?: string | null;
   notes?: string | null;
+  notesVersion?: string;
+  surveyVersion?: string;
   totalJobdesc?: number;
   totalHours?: number;
+  totalActualHours?: number;
   remainingHours?: number;
   sourceGeneralId: number | null;
   parentId: number | null;
@@ -69,8 +72,11 @@ export const unitPanelRecordSchema: z.ZodType<UnitPanelRecordShape> = z.lazy(() 
     progressPercent: z.number().min(0).max(100),
     location: z.string().nullable().optional(),
     notes: z.string().nullable().optional(),
+    notesVersion: z.string().optional(),
+    surveyVersion: z.string().optional(),
     totalJobdesc: z.number().nonnegative().optional(),
     totalHours: z.number().nonnegative().optional(),
+    totalActualHours: z.number().nonnegative().optional(),
     remainingHours: z.number().nonnegative().optional(),
     sourceGeneralId: z.number().int().positive().nullable(),
     parentId: z.number().int().positive().nullable(),
@@ -80,7 +86,7 @@ export const unitPanelRecordSchema: z.ZodType<UnitPanelRecordShape> = z.lazy(() 
     category: z.string().nullable(),
     isActive: z.boolean(),
     sortOrder: z.number().int(),
-    qty: z.number().positive(),
+    qty: z.number().nonnegative(),
     defaultLocationType: unitPanelLocationTypeSchema,
     defaultStockStatus: unitPanelStockStatusSchema,
     defaultConditionType: unitPanelConditionTypeSchema,
@@ -197,6 +203,26 @@ export const unitPanelDetailSchema = z.object({
   summary: unitPanelOperationalSummarySchema,
   activities: z.array(unitPanelActivitySchema),
   countdownReferences: unitPanelCountdownReferencesSchema,
+  materials: z.array(z.object({
+    id: z.string(), countdownId: z.string(), itemName: z.string(), uom: z.string(),
+    consumedQuantity: z.string(), reversedQuantity: z.string().nullable(), netQuantity: z.string().nullable(),
+    employeeName: z.string(), usageDate: z.string(),
+  })).optional(),
+  inventory: z.object({
+    historyAvailable: z.boolean().optional(),
+    positions: z.array(z.object({
+      id: z.string(), quantity: z.string(), uom: z.string(),
+      location: z.string().nullable(), custodian: z.string().nullable(), condition: z.string().nullable(),
+    })),
+    history: z.array(z.object({
+      id: z.string(), type: z.string(), occurredAt: z.string(), recordedAt: z.string(),
+      quantity: z.string(), uom: z.string(), actor: z.string().nullable(),
+      fromLocation: z.string().nullable(), toLocation: z.string().nullable(),
+      fromCustodian: z.string().nullable(), toCustodian: z.string().nullable(),
+      reversalOf: z.string().nullable(),
+    })),
+  }).optional(),
+  warnings: z.array(z.string()).optional(),
 });
 
 export const unitPanelGeneralCollectionSchema = z.object({
@@ -204,6 +230,8 @@ export const unitPanelGeneralCollectionSchema = z.object({
 });
 
 export const createUnitPanelRequestSchema = z.object({
+  operationKey:z.string().trim().min(1).max(100).optional(),
+  businessEventKey:z.string().trim().min(1).max(160).optional(),
   sourceGeneralId: z.number().int().positive().nullable().optional(),
   parentId: z.number().int().positive().nullable().optional().default(null),
   section: z.string().trim().min(1).max(50),
@@ -221,7 +249,7 @@ export const createUnitPanelRequestSchema = z.object({
   defaultStockStatus: unitPanelStockStatusSchema.default("INSTALLED"),
   defaultConditionType: unitPanelConditionTypeSchema.default("BEKAS"),
   isActive: z.boolean().optional().default(true),
-});
+}).refine(input=>Boolean(input.operationKey)===Boolean(input.businessEventKey),"Identitas pengiriman harus lengkap.");
 
 export const updateUnitPanelRequestSchema = z.object({
   parentId: z.number().int().positive().nullable().optional(),
@@ -241,6 +269,16 @@ export const updateUnitPanelRequestSchema = z.object({
   defaultConditionType: unitPanelConditionTypeSchema.default("BEKAS"),
   isActive: z.boolean().optional().default(true),
 });
+
+export const updateUnitPanelSurveyRequestSchema = z.object({
+  notes: z.string().trim().max(2_000).nullable(),
+  expectedNotesVersion: z.string().regex(/^[a-f0-9]{64}$/u),
+  expectedSurveyVersion: z.string().regex(/^[a-f0-9]{64}$/u).optional(),
+  partNumber: z.string().trim().max(100).nullable().optional(),
+  qty: z.number().nonnegative().max(100_000).optional(),
+  initialCondition: z.string().trim().max(50).nullable().optional(),
+  currentStatus: z.string().trim().max(50).nullable().optional(),
+}).strict();
 
 export const renameUnitPanelCategoryRequestSchema = z.object({
   fromCategory: z.string().trim().min(1).max(100),
@@ -303,4 +341,5 @@ export type UnitPanelCountdownReferences = z.infer<typeof unitPanelCountdownRefe
 export type UnitPanelGeneralCollection = z.infer<typeof unitPanelGeneralCollectionSchema>;
 export type CreateUnitPanelRequest = z.infer<typeof createUnitPanelRequestSchema>;
 export type UpdateUnitPanelRequest = z.infer<typeof updateUnitPanelRequestSchema>;
+export type UpdateUnitPanelSurveyRequest = z.infer<typeof updateUnitPanelSurveyRequestSchema>;
 export type RenameUnitPanelCategoryRequest = z.infer<typeof renameUnitPanelCategoryRequestSchema>;

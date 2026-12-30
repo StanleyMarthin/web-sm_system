@@ -45,6 +45,12 @@ export async function enforceCsrfProtection(
 
   const url = new URL(request.url);
   const origin = request.headers.get("origin");
+  if (!origin && ["/auth/login", "/auth/refresh"].includes(url.pathname) && !request.headers.has("cookie")) return null;
+  if (!origin && request.headers.has("authorization") && !getCookie(request, "sm_session")) {
+    const session = await authService.getCurrentSession(request);
+    if (session) return null;
+    return errorResponse(request, "Sesi native tidak valid.", 401, "INVALID_SESSION");
+  }
   if (!origin && process.env.NODE_ENV !== "production") {
     return null;
   }

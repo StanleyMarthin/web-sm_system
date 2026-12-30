@@ -100,6 +100,8 @@ function createStubGalleryService(): GalleryService {
             afterCount: 0,
             defectCount: 0,
             submittedToLedger: false,
+            canUploadPhotos: true,
+            recordSource: "ACTUAL" as const,
           },
         ],
         meta: {
@@ -152,6 +154,8 @@ function createStubGalleryService(): GalleryService {
           actualStatus: "onprogress" as const,
           countdownStatus: "PROSES",
           submittedToLedger: false,
+          canUploadPhotos: true,
+          recordSource: "ACTUAL" as const,
         },
         photos: [
           {
@@ -333,5 +337,72 @@ describe("gallery routes", () => {
     );
 
     expect(response.status).toBe(403);
+  });
+
+  test("maps runtime read-only and unavailable errors and decodes runtime photo ids", async () => {
+    const service = createStubGalleryService();
+    let seenActualId: string | null = null;
+    service.getPhotos = async (_session, actualId) => {
+      seenActualId = actualId;
+      return {
+        actual: {
+          actualId,
+          planId: "PLAN-1",
+          countdownId: "COUNT-1",
+          workDate: "2026-12-07",
+          carId: "CAR-1",
+          unitName: "Unit 1",
+          divisionName: "Mekanik",
+          panelName: "Panel",
+          partName: "Part",
+          jobName: "Job",
+          jobDescription: "Desc",
+          employeeName: "Budi",
+          actualStatus: "onprogress",
+          countdownStatus: "PROSES",
+          submittedToLedger: false,
+          canUploadPhotos: false,
+          recordSource: "RUNTIME",
+        },
+        photos: [],
+      };
+    };
+    service.createPhoto = async () => {
+      throw new Error("RUNTIME_PHOTO_READ_ONLY");
+    };
+    service.listGallery = async () => {
+      throw new Error("GALLERY_RUNTIME_UNAVAILABLE");
+    };
+
+    const handler = createApiFetchHandler({
+      authService: createStubAuthService(sampleSession),
+      galleryService: service,
+    });
+
+    const detailResponse = await handler(
+      new Request("http://localhost/api/gallery/runtime%3APLAN-1/photos"),
+    );
+    expect(detailResponse.status).toBe(200);
+    expect(seenActualId).toBe("runtime:PLAN-1");
+
+    const createResponse = await handler(
+      new Request("http://localhost/api/gallery/photos", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          actualId: "runtime:PLAN-1",
+          photoType: "AFTER",
+          photoUrl: "https://drive.google.com/file/d/abc/view",
+        }),
+      }),
+    );
+    expect(createResponse.status).toBe(409);
+    expect((await createResponse.json()).errorCode).toBe("RUNTIME_PHOTO_READ_ONLY");
+
+    const listResponse = await handler(
+      new Request("http://localhost/api/gallery?date=2026-12-07"),
+    );
+    expect(listResponse.status).toBe(503);
+    expect((await listResponse.json()).errorCode).toBe("GALLERY_RUNTIME_UNAVAILABLE");
   });
 });

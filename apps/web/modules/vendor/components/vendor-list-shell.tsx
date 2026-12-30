@@ -4,14 +4,19 @@ import type {
   VendorGridQuery,
   VendorGridReference,
   VendorRecord,
+  CreateVendorRequest,
+  VendorContextReferences,
 } from "@smsystem/contracts/vendor";
 import type { GridFilter } from "@smsystem/contracts/grid";
-import { RefreshCcw, SendToBack, TriangleAlert } from "lucide-react";
+import { RefreshCcw, SendToBack } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState, useTransition } from "react";
-import { createVendor } from "@/shared/api/vendor/vendor";
+import { useCallback, useRef, useState, useTransition } from "react";
+import { createVendor, fetchVendorContextReferences, fetchVendorGrid } from "@/shared/api/vendor/vendor";
+import { useCommandIntent } from "@/shared/hooks/use-command-intent";
 import { SmartDataGrid } from "@/shared/datagrid/smart-data-grid";
+import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
+import { gridPageParams, useCompleteGridRows } from "@/shared/datagrid/complete-grid-rows";
 import type {
   SmartDataGridColumn,
   SmartDataGridFilterDefinition,
@@ -46,10 +51,13 @@ interface VendorItemState {
   uom: string;
   goodsConditionOut: string;
   estimatedCost: string;
+  masterPanelId: string;
+  countdownId: string;
 }
 
 interface VendorCreateFormState {
   carId: string;
+  targetDivisionId: string;
   vendorName: string;
   targetDateReturn: string;
   remarks: string;
@@ -59,6 +67,7 @@ interface VendorCreateFormState {
 function emptyForm(): VendorCreateFormState {
   return {
     carId: "",
+    targetDivisionId: "",
     vendorName: "",
     targetDateReturn: "",
     remarks: "",
@@ -69,9 +78,23 @@ function emptyForm(): VendorCreateFormState {
         uom: "pcs",
         goodsConditionOut: "",
         estimatedCost: "",
+        masterPanelId: "",
+        countdownId: "",
       },
     ],
   };
+}
+
+export function buildVendorCreateItems(items: VendorItemState[]): CreateVendorRequest["items"] {
+  return items.map(item=>({
+    itemName: item.itemName.trim(),
+    quantity: item.quantity ? Number(item.quantity) : null,
+    uom: item.uom.trim() || null,
+    goodsConditionOut: item.goodsConditionOut.trim() || null,
+    estimatedCost: item.estimatedCost ? Number(item.estimatedCost) : null,
+    ...(item.masterPanelId ? {masterPanelId:Number(item.masterPanelId)} : {}),
+    ...(item.countdownId ? {countdownId:item.countdownId} : {}),
+  }));
 }
 
 function SummaryCard({
@@ -97,7 +120,6 @@ const sortOptions: SmartDataGridSortOption[] = [
   { label: "Nomor WOV", value: "wovNumber" },
   { label: "Unit", value: "unitName" },
   { label: "Vendor", value: "vendorName" },
-  { label: "Persetujuan", value: "accTracking" },
   { label: "Status", value: "status" },
   { label: "Target Kembali", value: "targetDateReturn" },
   { label: "Aging", value: "agingDays" },
@@ -113,7 +135,7 @@ const savedViews: SmartDataGridSavedView[] = [
   },
   {
     id: "approval",
-    label: "Persetujuan",
+    label: "Belum disetujui",
     sortBy: "createdAt",
     sortDirection: "desc",
     filters: [
@@ -157,7 +179,6 @@ const columns: SmartDataGridColumn[] = [
   { key: "unitName", label: "Unit" },
   { key: "vendorName", label: "Vendor" },
   { key: "itemName", label: "Item" },
-  { key: "accTracking", label: "Approval", kind: "status" },
   { key: "status", label: "Status", kind: "status" },
   { key: "targetDateReturn", label: "Target Return" },
   { key: "qcStatus", label: "QC", kind: "status" },
@@ -173,12 +194,32 @@ export function VendorListShell({
   summary,
   canCreate,
 }: VendorListShellProps) {
+  const fetchPage = useCallback((page: number) => fetchVendorGrid("", gridPageParams(state, page)), [state]);
+  const snapshot = useCompleteGridRows({ rows, meta, query: state, fetchPage, rowKey: "wovId" });
+  const criticalRows = snapshot.rows.filter(row => row.isCritical);
   const router = useRouter();
+  const commandIntent = useCommandIntent();
   const [isPending, startTransition] = useTransition();
   const [form, setForm] = useState<VendorCreateFormState>(emptyForm());
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
+  const [context, setContext] = useState<VendorContextReferences>({panels:[],countdowns:[]});
+  const [isLoadingContext,setIsLoadingContext] = useState(false);
+  const [contextError,setContextError] = useState<string|null>(null);
+  const contextRequest = useRef(0);
+
+  async function changeUnit(carId:string) {
+    const request=++contextRequest.current;
+    setForm(current=>({...current,carId,items:current.carId===carId?current.items:current.items.map(item=>({...item,masterPanelId:"",countdownId:""}))}));
+    setContext({panels:[],countdowns:[]});setContextError(null);setIsLoadingContext(Boolean(carId));
+    if(!carId)return;
+    const result=await fetchVendorContextReferences(carId);
+    if(request!==contextRequest.current)return;
+    setIsLoadingContext(false);
+    if(!result.payload){setContextError(result.status===403?"Anda tidak memiliki akses ke panel dan Countdown unit ini.":"Panel dan Countdown belum berhasil dimuat. Coba lagi.");return;}
+    setContext(result.payload);
+  }
 
   const filters: SmartDataGridFilterDefinition[] = [
     {
@@ -188,8 +229,8 @@ export function VendorListShell({
     },
     {
       field: "accTracking",
-      label: "Persetujuan",
-      options: references.approvalStages,
+      label: "Hasil persetujuan",
+      options: references.approvalStages.filter(stage => stage.value === "APPROVED"),
     },
     {
       field: "vendorName",
@@ -205,11 +246,14 @@ export function VendorListShell({
 
     try {
       const result = await createVendor({
+        operationKey: commandIntent.key(form),
+        businessEventKey: commandIntent.key(form),
         carId: form.carId,
+        targetDivisionId: Number(form.targetDivisionId),
         coreId: null,
         prId: null,
         vendorId: null,
-        vendorName: form.vendorName.trim(),
+        vendorName: form.vendorName.trim() || null,
         picVendor: null,
         itemName: null,
         quantity: null,
@@ -218,13 +262,7 @@ export function VendorListShell({
         targetDateReturn: form.targetDateReturn || null,
         estimatedCost: null,
         remarks: form.remarks.trim() || null,
-        items: form.items.map((item) => ({
-          itemName: item.itemName.trim(),
-          quantity: item.quantity ? Number(item.quantity) : null,
-          uom: item.uom.trim() || null,
-          goodsConditionOut: item.goodsConditionOut.trim() || null,
-          estimatedCost: item.estimatedCost ? Number(item.estimatedCost) : null,
-        })),
+        items: buildVendorCreateItems(form.items),
       });
 
       if (!result.success) {
@@ -232,10 +270,14 @@ export function VendorListShell({
         return;
       }
 
-      setMessage("Vendor WO berhasil dibuat.");
+      setMessage("Rekomendasi WOV tersimpan. Pengajuan resmi dilakukan melalui detail WOV.");
+      commandIntent.reset();
       setForm(emptyForm());
+      setContext({panels:[],countdowns:[]});
       router.push(`/vendor/${result.result.wovId}`);
       router.refresh();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Rekomendasi WOV belum berhasil disimpan.");
     } finally {
       setIsCreating(false);
     }
@@ -245,9 +287,9 @@ export function VendorListShell({
     <div className="space-y-6">
       <section className="grid gap-4 xl:grid-cols-[repeat(4,minmax(0,1fr))]">
         <SummaryCard
-          label="Menunggu Persetujuan"
+          label="Belum disetujui"
           value={String(summary.pendingApproval)}
-          helper="Header WOV yang masih menunggu approval lane berikutnya."
+          helper="Buka detail WOV untuk memeriksa pengajuan dan tahap approval saat ini."
         />
         <SummaryCard
           label="WOV Aktif"
@@ -307,47 +349,30 @@ export function VendorListShell({
             <p className="text-[11px] uppercase tracking-[0.18em] text-destructive/75">
               Overdue Snapshot
             </p>
-            {rows.filter((row) => row.isCritical).length === 0 ? (
+            {criticalRows.length === 0 ? (
               <p className="mt-3 text-sm text-foreground/35">Belum ada WOV urgent di scope aktif.</p>
             ) : (
-              <div className="mt-4 space-y-3">
-                {rows
-                  .filter((row) => row.isCritical)
-                  .slice(0, 4)
-                  .map((row) => (
-                    <Link
-                      key={row.wovId}
-                      href={`/vendor/${row.wovId}`}
-                      className="block rounded-2xl border border-destructive/15 bg-black/20 px-4 py-3 transition-colors hover:border-destructive/30"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div>
-                          <p className="font-mono text-[12px] text-app-accent-ink">{row.wovNumber}</p>
-                          <p className="mt-1 text-sm text-foreground">{row.vendorName}</p>
-                          <p className="mt-1 text-xs uppercase tracking-[0.14em] text-foreground/35">
-                            {row.status} · target {row.targetDateReturn ?? "-"}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2 text-sm text-destructive">
-                          <TriangleAlert className="h-4 w-4" />
-                          {row.riskScore}
-                        </div>
-                      </div>
-                    </Link>
-                  ))}
-              </div>
+              <SmsAgGrid<VendorRecord> key={snapshot.key} filterRows={snapshot.filterRows} rowData={criticalRows} columnDefs={[
+                { field: "wovNumber", headerName: "WOV", minWidth: 160, flex: 1, cellRenderer: ({ data }: { data?: VendorRecord }) => data ? <Link href={`/vendor/${encodeURIComponent(data.wovId)}`} className="text-app-accent-ink underline">{data.wovNumber}</Link> : null },
+                { field: "vendorName", headerName: "Vendor", minWidth: 140, flex: 1 },
+                { field: "status", headerName: "Status", minWidth: 120 },
+                { field: "targetDateReturn", headerName: "Target kembali", minWidth: 140 },
+                { field: "riskScore", headerName: "Risiko", width: 100 },
+              ]} getRowId={params => params.data.wovId} heightClassName="mt-4 h-64" />
             )}
           </div>
 
           <div className="rounded-3xl border border-white/[0.06] bg-white/[0.025] p-4">
             <p className="text-[11px] uppercase tracking-[0.18em] text-app-accent-ink/70">
-              Create Vendor WO
+              Rekomendasi WOV
             </p>
+            <p className="mt-2 text-xs text-muted-foreground">Simpan kebutuhan terlebih dahulu. KD atau KP mengajukan dokumen resmi dari halaman detail.</p>
             <div className="mt-3 grid gap-3">
               <select
                 value={form.carId}
-                onChange={(event) => setForm((current) => ({ ...current, carId: event.target.value }))}
-                disabled={!canCreate}
+                onChange={(event) => void changeUnit(event.target.value)}
+                disabled={!canCreate || isCreating}
+                aria-label="Unit kebutuhan WOV"
                 className="h-11 rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 text-sm text-foreground outline-none focus:border-primary/30 disabled:opacity-40"
               >
                 <option value="">Pilih Unit</option>
@@ -358,11 +383,26 @@ export function VendorListShell({
                 ))}
               </select>
 
+              {isLoadingContext?<p role="status" className="text-xs text-muted-foreground">Memuat panel dan Countdown...</p>:null}
+              {contextError?<div role="alert" className="space-y-1 text-xs text-destructive"><p>{contextError}</p><button type="button" onClick={()=>void changeUnit(form.carId)} disabled={!canCreate||isCreating} className="min-h-11 underline">Muat ulang panel dan Countdown</button></div>:null}
+
+              <select
+                value={form.targetDivisionId}
+                onChange={event => setForm(current => ({ ...current, targetDivisionId: event.target.value }))}
+                disabled={!canCreate || isCreating}
+                aria-label="Divisi tujuan kebutuhan WOV"
+                className="h-11 rounded-2xl border border-border bg-card px-3 text-sm text-foreground outline-none focus:border-primary/30 disabled:opacity-40"
+              >
+                <option value="">Pilih divisi tujuan kebutuhan</option>
+                {references.divisions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+              </select>
+
               <input
                 value={form.vendorName}
                 onChange={(event) => setForm((current) => ({ ...current, vendorName: event.target.value }))}
                 disabled={!canCreate}
-                placeholder="Nama Vendor"
+                placeholder="Rekomendasi vendor (opsional)"
+                aria-label="Rekomendasi vendor (opsional)"
                 className="h-11 rounded-2xl border border-white/[0.06] bg-white/[0.03] px-3 text-sm text-foreground outline-none placeholder:text-foreground/20 focus:border-primary/30 disabled:opacity-40"
               />
 
@@ -394,8 +434,9 @@ export function VendorListShell({
                     type="button"
                     onClick={() => setForm((current) => ({
                       ...current,
-                      items: [...current.items, { itemName: "", quantity: "1", uom: "pcs", goodsConditionOut: "", estimatedCost: "" }]
+                      items: [...current.items, { itemName: "", quantity: "1", uom: "pcs", goodsConditionOut: "", estimatedCost: "", masterPanelId: "", countdownId: "" }]
                     }))}
+                    disabled={!canCreate || isCreating}
                     className="text-xs text-app-accent-ink hover:text-app-accent-ink font-semibold transition-colors"
                   >
                     + Tambah Item Vendor
@@ -435,6 +476,25 @@ export function VendorListShell({
                         placeholder="Item / Pekerjaan Vendor"
                         className="w-full h-10 rounded-xl border border-white/[0.06] bg-white/[0.03] px-3 text-xs text-foreground outline-none placeholder:text-foreground/20 focus:border-primary/30"
                       />
+
+                      <label className="block text-xs text-muted-foreground">
+                        Panel / part (opsional)
+                        <select aria-label={`Panel / part item ${index+1} (opsional)`} value={item.masterPanelId} disabled={!canCreate||isCreating||!form.carId||isLoadingContext||Boolean(contextError)}
+                          onChange={event=>setForm(current=>({...current,items:current.items.map((row,i)=>i===index?{...row,masterPanelId:event.target.value,countdownId:""}:row)}))}
+                          className="mt-1 h-11 min-w-0 w-full rounded-xl border border-border bg-card px-3 text-xs text-foreground outline-none focus:border-primary/30 disabled:opacity-40">
+                          <option value="">Tidak dipilih</option>
+                          {context.panels.map(option=><option key={option.value} value={option.value}>{option.label}</option>)}
+                        </select>
+                      </label>
+                      <label className="block text-xs text-muted-foreground">
+                        Countdown (opsional)
+                        <select aria-label={`Countdown item ${index+1} (opsional)`} value={item.countdownId} disabled={!canCreate||isCreating||!form.carId||isLoadingContext||Boolean(contextError)}
+                          onChange={event=>{const value=event.target.value,job=context.countdowns.find(option=>option.value===value);setForm(current=>({...current,items:current.items.map((row,i)=>i===index?{...row,countdownId:value,masterPanelId:job?.masterPanelId==null?row.masterPanelId:String(job.masterPanelId)}:row)}));}}
+                          className="mt-1 h-11 min-w-0 w-full rounded-xl border border-border bg-card px-3 text-xs text-foreground outline-none focus:border-primary/30 disabled:opacity-40">
+                          <option value="">Tidak dipilih</option>
+                          {context.countdowns.filter(option=>!item.masterPanelId||String(option.masterPanelId)===item.masterPanelId).map(option=><option key={option.value} value={option.value}>{option.label}</option>)}
+                        </select>
+                      </label>
 
                       <div className="grid gap-2 grid-cols-2">
                         <input
@@ -517,7 +577,7 @@ export function VendorListShell({
                   !canCreate ||
                   isCreating ||
                   !form.carId ||
-                  !form.vendorName.trim() ||
+                  !form.targetDivisionId ||
                   !form.targetDateReturn ||
                   form.items.some((it) => !it.itemName.trim() || !it.quantity.trim() || !it.uom.trim())
                 }
@@ -526,7 +586,7 @@ export function VendorListShell({
                 }}
                 className="rounded-2xl bg-primary px-4 py-3 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary disabled:opacity-40"
               >
-                {isCreating ? "Menyimpan..." : "Buat Vendor WO"}
+                {isCreating ? "Menyimpan..." : "Simpan rekomendasi WOV"}
               </button>
             </div>
           </div>
@@ -534,9 +594,11 @@ export function VendorListShell({
       </section>
 
       <SmartDataGrid
+        renderMode="ag-grid"
+        rowKeyField="wovId"
         viewportClassName="max-h-[calc(100svh-260px)]"
         title="Vendor WO List"
-        description="Server-side SmartDataGrid untuk monitoring WOV, approval, aging, dan status receive."
+        description="Pantau pekerjaan vendor dan penerimaan. Buka detail untuk status approval saat ini."
         columns={columns}
         rows={rows as unknown as Array<Record<string, string | number | boolean | null>>}
         meta={meta}

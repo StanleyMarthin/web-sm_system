@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool, RowDataPacket } from "mysql2/promise";
 import { getApiEnv, type ApiEnv } from "@/config/env";
 import { getMySqlPool } from "@/db/mysql";
+import { sanitizeValue } from "@/observability/logger";
 
 export interface AuditLogEntry {
   actorId: string | null;
@@ -72,7 +73,12 @@ export class MySqlAuditRepository implements AuditRepository {
 
   async insert(entry: AuditLogEntry): Promise<void> {
     const pool = this.poolFactory(this.env);
-    const tableName = getAuditTableName(this.env.AUDIT_DB_NAME);
+    return insertAuditLog(pool, this.env.DB_NAME, this.env.AUDIT_DB_NAME, entry);
+  }
+}
+
+export async function insertAuditLog(pool: Pick<Pool, "execute">, sourceDb: string, auditDb: string, entry: AuditLogEntry): Promise<void> {
+    const tableName = getAuditTableName(auditDb);
 
     await pool.execute(
       `
@@ -92,19 +98,18 @@ export class MySqlAuditRepository implements AuditRepository {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       [
-        this.env.DB_NAME,
+        sourceDb,
         entry.module,
         entry.recordId ?? randomUUID(),
         toLegacyAuditAction(entry.action),
         entry.actorId,
         entry.actorName,
         null,
-        entry.oldValue ? JSON.stringify(entry.oldValue) : null,
-        entry.newValue ? JSON.stringify(entry.newValue) : null,
+        entry.oldValue ? JSON.stringify(sanitizeValue(entry.oldValue,0,20)) : null,
+        entry.newValue ? JSON.stringify(sanitizeValue(entry.newValue,0,20)) : null,
         entry.action,
         entry.ipAddress ?? null,
         entry.userAgent ?? null,
       ],
     );
-  }
 }

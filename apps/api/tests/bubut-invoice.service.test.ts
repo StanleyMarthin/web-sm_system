@@ -4,7 +4,10 @@ import type {
 } from "@smsystem/contracts/bubut-invoice";
 import { describe, expect, test } from "bun:test";
 import type { BubutInvoiceRepository, BubutInvoiceSource } from "@/repositories/bubut-invoice/bubut-invoice.repo";
-import { handleBubutInvoiceWorkHistoryRoute } from "@/routes/bubut-invoice/bubut-invoice.routes";
+import {
+  handleBubutInvoiceReleaseRoute,
+  handleBubutInvoiceWorkHistoryRoute,
+} from "@/routes/bubut-invoice/bubut-invoice.routes";
 import type { AuthService } from "@/services/auth/auth.service";
 import { DefaultBubutInvoiceService } from "@/services/bubut-invoice/bubut-invoice.service";
 import type { AuditService } from "@/services/audit/audit.service";
@@ -77,6 +80,8 @@ class InMemoryBubutInvoiceRepository implements BubutInvoiceRepository {
   ];
   pictureRows: Awaited<ReturnType<BubutInvoiceRepository["findPicturesByWo"]>> = [];
   inserted: BubutInvoiceSnapshot[] = [];
+  existingInvoice: BubutInvoiceSnapshot | null = null;
+  updatedCalls = 0;
 
   async findCompletedBubutWorkOrders() {
     return {
@@ -153,7 +158,7 @@ class InMemoryBubutInvoiceRepository implements BubutInvoiceRepository {
   }
 
   async findInvoiceById() {
-    return null;
+    return this.existingInvoice;
   }
 
   async cancelInvoice() {
@@ -167,6 +172,7 @@ class InMemoryBubutInvoiceRepository implements BubutInvoiceRepository {
   async markPrinted() {}
 
   async updateInvoice() {
+    this.updatedCalls += 1;
     return true;
   }
 }
@@ -359,6 +365,143 @@ describe("DefaultBubutInvoiceService", () => {
       { url: "https://cdn.local/after.jpg", caption: "AFTER", source: "LEDGER" },
     ]);
   });
+
+  test("rejects release when consumed material is unpriced even with manual overrides", async () => {
+    const repository = new InMemoryBubutInvoiceRepository();
+    repository.materialRows = [
+      {
+        materialName: "PLAT BESI",
+        qty: 2,
+        unit: "pcs",
+        price: 0,
+        total: 0,
+        warehouseTransactionId: "TRX-UNPRICED",
+        stockCardId: null,
+        hasPrice: false,
+      },
+    ];
+    const service = new DefaultBubutInvoiceService(repository, silentAudit);
+
+    let errorMessage = "";
+    try {
+      await service.releaseInvoice(session, {
+        sourceWoId: "WO-1",
+        invoiceType: "CUSTOMER",
+        salesInvoiceDate: "2026-05-29",
+        poNo: null,
+        poDate: null,
+        roundingStep: 1000,
+        notes: null,
+        beforePictureUrls: [],
+        afterPictureUrls: [],
+        materialOverrides: [{ materialName: "PLAT BESI", qty: 2, price: 15000 }],
+      });
+    } catch (error) {
+      errorMessage = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(errorMessage).toBe("BUBUT_INVOICE_UNPRICED_MATERIAL");
+    expect(repository.inserted.length).toBe(0);
+  });
+
+  test("rejects update when consumed material is unpriced even with manual overrides", async () => {
+    const repository = new InMemoryBubutInvoiceRepository();
+    const service = new DefaultBubutInvoiceService(repository, silentAudit);
+    repository.existingInvoice = await service.buildInvoicePreview(session, {
+      sourceWoId: "WO-1",
+      invoiceType: "CUSTOMER",
+      salesInvoiceDate: "2026-05-29",
+    });
+    repository.materialRows = [
+      {
+        materialName: "PLAT BESI",
+        qty: 2,
+        unit: "pcs",
+        price: 0,
+        total: 0,
+        warehouseTransactionId: "TRX-UNPRICED",
+        stockCardId: null,
+        hasPrice: false,
+      },
+    ];
+
+    let errorMessage = "";
+    try {
+      await service.updateInvoice(session, 10, {
+        salesInvoiceDate: "2026-05-30",
+        poNo: null,
+        poDate: null,
+        roundingStep: 1000,
+        notes: null,
+        beforePictureUrls: [],
+        afterPictureUrls: [],
+        materialOverrides: [{ materialName: "PLAT BESI", qty: 2, price: 15000 }],
+      });
+    } catch (error) {
+      errorMessage = error instanceof Error ? error.message : String(error);
+    }
+
+    expect(errorMessage).toBe("BUBUT_INVOICE_UNPRICED_MATERIAL");
+    expect(repository.updatedCalls).toBe(0);
+  });
+
+  test("keeps preview readable when consumed material is unpriced", async () => {
+    const repository = new InMemoryBubutInvoiceRepository();
+    repository.materialRows = [
+      {
+        materialName: "PLAT BESI",
+        qty: 2,
+        unit: "pcs",
+        price: 0,
+        total: 0,
+        warehouseTransactionId: "TRX-UNPRICED",
+        stockCardId: null,
+        hasPrice: false,
+      },
+    ];
+    const service = new DefaultBubutInvoiceService(repository, silentAudit);
+
+    const preview = await service.buildInvoicePreview(session, {
+      sourceWoId: "WO-1",
+      invoiceType: "CUSTOMER",
+      salesInvoiceDate: "2026-05-29",
+    });
+
+    expect(preview.materials[0]?.materialName).toBe("PLAT BESI");
+    expect(preview.totals.materialTotal).toBe(0);
+  });
+
+  test("allows release when consumed material has explicit stored zero price", async () => {
+    const repository = new InMemoryBubutInvoiceRepository();
+    repository.materialRows = [
+      {
+        materialName: "PLAT BESI",
+        qty: 2,
+        unit: "pcs",
+        price: 0,
+        total: 0,
+        warehouseTransactionId: "TRX-ZERO",
+        stockCardId: null,
+        hasPrice: true,
+      },
+    ];
+    const service = new DefaultBubutInvoiceService(repository, silentAudit);
+
+    const result = await service.releaseInvoice(session, {
+      sourceWoId: "WO-1",
+      invoiceType: "CUSTOMER",
+      salesInvoiceDate: "2026-05-29",
+      poNo: null,
+      poDate: null,
+      roundingStep: 1000,
+      notes: null,
+      beforePictureUrls: [],
+      afterPictureUrls: [],
+    });
+
+    expect(result.invoiceId).toBe(10);
+    expect(repository.inserted.length).toBe(1);
+  });
 });
 
 describe("bubut invoice work-history route", () => {
@@ -393,5 +536,42 @@ describe("bubut invoice work-history route", () => {
     );
 
     expect(response.status).toBe(404);
+  });
+});
+
+describe("bubut invoice release route", () => {
+  test("maps unpriced consumed material to 409", async () => {
+    const repository = new InMemoryBubutInvoiceRepository();
+    repository.materialRows = [
+      {
+        materialName: "PLAT BESI",
+        qty: 2,
+        unit: "pcs",
+        price: 0,
+        total: 0,
+        warehouseTransactionId: "TRX-UNPRICED",
+        stockCardId: null,
+        hasPrice: false,
+      },
+    ];
+
+    const response = await handleBubutInvoiceReleaseRoute(
+      new Request("http://localhost/api/bubut-invoices/release", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          sourceWoId: "WO-1",
+          invoiceType: "CUSTOMER",
+          salesInvoiceDate: "2026-05-29",
+        }),
+      }),
+      createStubAuthService(session),
+      new DefaultBubutInvoiceService(repository, silentAudit),
+    );
+
+    expect(response.status).toBe(409);
+    const payload = (await response.json()) as { errorCode?: string };
+    expect(payload.errorCode).toBe("BUBUT_INVOICE_UNPRICED_MATERIAL");
+    expect(repository.inserted.length).toBe(0);
   });
 });

@@ -3,13 +3,19 @@ import { z } from "zod";
 export const GRID_LIMIT_OPTIONS = [10, 25, 50, 100] as const;
 
 export const gridSortDirectionSchema = z.enum(["asc", "desc"]);
-export const gridFilterOperatorSchema = z.enum(["eq", "contains", "gt", "gte", "lt", "lte"]);
+export const gridFilterOperatorSchema = z.enum(["eq", "contains", "gt", "gte", "lt", "lte", "in", "notIn"]);
 
 export const gridFilterSchema = z.object({
   field: z.string().trim().min(1).max(50),
   operator: gridFilterOperatorSchema,
-  value: z.string().trim().min(1).max(100),
-});
+  value: z.string().trim().min(1).max(48_000),
+}).refine(filter => {
+  if (filter.operator !== "in" && filter.operator !== "notIn") return filter.value.length <= 100;
+  try {
+    const values: unknown = JSON.parse(filter.value);
+    return Array.isArray(values) && values.length <= 1000 && values.every(value => typeof value === "string" && value.length <= 1000);
+  } catch { return false; }
+}, { message: "Pilihan nilai filter tidak valid." });
 
 export const gridQueryStateSchema = z.object({
   page: z.number().int().min(1).default(1),

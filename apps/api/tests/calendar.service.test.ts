@@ -211,6 +211,41 @@ class InMemoryEtaCache {
 }
 
 describe("DefaultCalendarService", () => {
+  test("delivery risk does not exhaust the bounded database pool for a large vehicle list", async () => {
+    const repository = new InMemoryCalendarRepository();
+    const snapshot = (await repository.listDeliveryRiskRows())[0]!;
+    repository.listDeliveryRiskRows = async () => Array.from({ length: 142 }, (_, index) => ({ ...snapshot, carId: `CAR-${index}`, unitName: `Car ${index}` }));
+    const configs = await repository.listWeeklyConfigs();
+    let pending = 0;
+    let maximum = 0;
+    let configReads = 0;
+    repository.listWeeklyConfigs = async () => {
+      configReads += 1;
+      pending += 1;
+      maximum = Math.max(maximum, pending);
+      try {
+        if (pending > 5) throw new Error("Queue limit reached.");
+        await new Promise(resolve => setTimeout(resolve, 0));
+        return configs;
+      } finally { pending -= 1; }
+    };
+    const service = new DefaultCalendarService(repository, new InMemoryEtaCache(), {
+      list: async () => [],
+      upsert: async () => { throw new Error("Delivery risk must not write calendar overrides"); },
+    });
+    const result = await service.listDeliveryRisk(sampleSession, { page: 1, limit: 10, search: "", sortBy: "unitName", sortDirection: "asc", view: null, filters: [] }, "2026-05-18");
+    expect(result.data).toHaveLength(10);
+    expect(result.meta.total).toBe(142);
+    expect(result.data.every(row => row.riskLevel === "YELLOW")).toBe(true);
+    expect(maximum).toBeLessThanOrEqual(5);
+    expect(configReads).toBeLessThanOrEqual(5);
+    const readsBeforeEmpty = configReads;
+    repository.listDeliveryRiskRows = async () => [];
+    const empty = await service.listDeliveryRisk(sampleSession, { page: 1, limit: 10, search: "", sortBy: "unitName", sortDirection: "asc", view: null, filters: [] }, "2026-05-18");
+    expect(empty.data).toEqual([]);
+    expect(configReads).toBe(readsBeforeEmpty);
+  });
+
   test("calculates working day entries with configured hours", async () => {
     const service = new DefaultCalendarService(
       new InMemoryCalendarRepository(),

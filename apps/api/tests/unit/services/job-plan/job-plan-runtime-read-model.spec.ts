@@ -30,14 +30,64 @@ describe("runtime read pagination", () => {
     const fetcher = (async (url: string) => {
       requestedUser = new URL(url).searchParams.get("userId");
       return Response.json({ statusCode: 200, success: true, message: "OK", data: {
-        items: [{ ...item(1), available_actions: ["monitor", "validate"] },
+        items: [{ ...item(1), approval_stage_code: "KP", approval_stage_label: "Review KP", available_actions: ["monitor", "validate"] },
           { ...item(2), available_actions: [], availableActions: ["approve"] }], count: 2,
       } });
     }) as typeof fetch;
     const rows = await new HttpJobPlanRuntimeReadModel(fetcher, "http://runtime").listByCoreIds("REVIEWER-1", ["CORE-1"]);
     expect(requestedUser).toBe("REVIEWER-1");
+    expect(rows[0]?.approval_stage_code).toBe("KP");
+    expect(rows[0]?.approval_stage_label).toBe("Review KP");
     expect(rows[0]?.available_actions).toEqual(["monitor", "validate"]);
     expect(rows[1]?.available_actions).toEqual([]);
   });
 
+  it("paginates listByDate, returns empty on 403, and throws on 500", async () => {
+    const calls: string[] = [];
+    const fetcher = (async (url: string) => {
+      calls.push(url);
+      const parsed = new URL(url);
+      const page = parsed.searchParams.get("page");
+      const items = page === "1" ? Array.from({ length: 200 }, (_, i) => item(i)) : [item(200)];
+      return Response.json({ statusCode: 200, success: true, message: "OK", data: { items, count: items.length } });
+    }) as typeof fetch;
+
+    const rows = await new HttpJobPlanRuntimeReadModel(fetcher, "http://runtime").listByDate("EMP-1", "2026-12-07");
+    expect(rows.length).toBe(201);
+    expect(calls[0]).toContain("view=execution");
+    expect(calls[0]).toContain("date=2026-12-07");
+
+    const forbidden = (async () => new Response(null, { status: 403 })) as typeof fetch;
+    expect(await new HttpJobPlanRuntimeReadModel(forbidden, "http://runtime").listByDate("EMP-1", "2026-12-07")).toEqual([]);
+
+    const unavailable = (async () => new Response(null, { status: 500 })) as typeof fetch;
+    let listError = "";
+    try {
+      await new HttpJobPlanRuntimeReadModel(unavailable, "http://runtime").listByDate("EMP-1", "2026-12-07");
+    } catch (error) {
+      listError = error instanceof Error ? error.message : String(error);
+    }
+    expect(listError).toBe("JOB_PLAN_RUNTIME_READ_MODEL_UNAVAILABLE");
+  });
+
+  it("reads single plan detail via getByPlanId, returns null on 403/404, and throws on 500", async () => {
+    const ok = (async () => Response.json({ statusCode: 200, success: true, message: "OK", data: item(7) })) as typeof fetch;
+    const found = await new HttpJobPlanRuntimeReadModel(ok, "http://runtime").getByPlanId("EMP-1", "PLAN-7");
+    expect(found?.plan_id).toBe("PLAN-7");
+
+    const missing = (async () => new Response(null, { status: 404 })) as typeof fetch;
+    expect(await new HttpJobPlanRuntimeReadModel(missing, "http://runtime").getByPlanId("EMP-1", "PLAN-7")).toBe(null);
+
+    const forbidden = (async () => new Response(null, { status: 403 })) as typeof fetch;
+    expect(await new HttpJobPlanRuntimeReadModel(forbidden, "http://runtime").getByPlanId("EMP-1", "PLAN-7")).toBe(null);
+
+    const unavailable = (async () => new Response(null, { status: 502 })) as typeof fetch;
+    let detailError = "";
+    try {
+      await new HttpJobPlanRuntimeReadModel(unavailable, "http://runtime").getByPlanId("EMP-1", "PLAN-7");
+    } catch (error) {
+      detailError = error instanceof Error ? error.message : String(error);
+    }
+    expect(detailError).toBe("JOB_PLAN_RUNTIME_READ_MODEL_UNAVAILABLE");
+  });
 });

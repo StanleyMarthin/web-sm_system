@@ -17,6 +17,7 @@ import type { AuditService } from "@/services/audit/audit.service";
 import { DefaultAuditService } from "@/services/audit/audit.service";
 import { MySqlAuditRepository } from "@/repositories/audit/audit.repo";
 import { addRowsWorksheet, writeWorkbookBuffer } from "@/services/shared/excel";
+import { uppercaseOperationalData } from "@/lib/operational-display";
 
 function buildMeta(page: number, limit: number, total: number) {
   const totalPages = Math.max(1, Math.ceil(total / limit));
@@ -154,6 +155,7 @@ export class DefaultReportsService implements ReportsService {
     });
     const definition = buildReportDefinition(type, dataset.filterOptions);
     const dateSuffix = new Date().toISOString().slice(0, 10);
+    const rows = uppercaseOperationalData(dataset.rows);
     await this.auditService.log({
       actorId: session.user.employeeId,
       actorName: session.user.fullName,
@@ -172,7 +174,7 @@ export class DefaultReportsService implements ReportsService {
       return {
         fileName: `${type}-${dateSuffix}.csv`,
         contentType: "text/csv; charset=utf-8",
-        body: buildCsv(definition.columns, dataset.rows),
+        body: buildCsv(definition.columns, rows),
       };
     }
 
@@ -180,7 +182,7 @@ export class DefaultReportsService implements ReportsService {
       fileName: `${type}-${dateSuffix}.xlsx`,
       contentType:
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      body: await buildWorkbook(definition, dataset.summary, dataset.rows),
+      body: await buildWorkbook(definition, uppercaseOperationalData(dataset.summary), rows),
     };
   }
 }

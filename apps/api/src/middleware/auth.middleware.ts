@@ -30,7 +30,11 @@ export async function requireSession(
     };
   }
 
-  if (session.user.roleProfile?.webEnabled === false) {
+  const native = request.headers.has("authorization");
+  if (native && session.user.roleProfile?.mobileEnabled === false) {
+    return { response: errorResponse(request, "Role ini tidak diaktifkan untuk Mobile.", 403, "MOBILE_ACCESS_DISABLED") };
+  }
+  if (!native && session.user.roleProfile?.webEnabled === false) {
     return { response: errorResponse(request, "Role ini tidak diaktifkan untuk Web.", 403, "WEB_ACCESS_DISABLED") };
   }
 

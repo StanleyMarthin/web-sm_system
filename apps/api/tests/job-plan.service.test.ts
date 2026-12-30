@@ -12,6 +12,7 @@ import type { AuditService } from "@/services/audit/audit.service";
 import type { JobPlanRepository } from "@/repositories/job-plan/job-plan.repo";
 import type { WebSession } from "@/services/auth/session.service";
 import type { RedisClientType } from "redis";
+import { loadWorkbookFromBuffer } from "@/services/shared/excel";
 
 const sampleUser: AuthUser = {
   employeeId: "SM-03.004",
@@ -119,6 +120,33 @@ function createRedisStub(initialDrafts: JobPlanDraftRecord[] = []): () => Promis
 }
 
 describe("DefaultJobPlanService", () => {
+  test("uses the operational display in CSV, workbook, PDF and image exports without mutating source rows", async () => {
+    const row = {
+      taskDate: "2026-12-16", assignedUserName: "Jaka", unitName: "Pagoda", divisionName: "Interior",
+      panelName: "Busa", jobName: "Pasang", jobDescription: "Cek busa", targetHours: 2,
+      remainingHours: 3, startTime: "08:00", finishTime: "10:00", progressPercent: 20, status: "PLAN",
+      note: "Lihat https://drive.test/aBc", isOvertime: false,
+    } as JobPlanRecord;
+    const service = new DefaultJobPlanService(new InMemoryJobPlanRepository(), { async log() {} }, createRedisStub());
+    service.list = async () => ({ data: [row] }) as never;
+    const query = sanitizeJobPlanGridQuery(new URLSearchParams({ date: "2026-12-16" }));
+    for (const format of ["csv", "xlsx", "pdf", "image"] as const) {
+      const exported = await service.exportFile(sampleSession, query, format);
+      if (format === "xlsx") {
+        const workbook = await loadWorkbookFromBuffer(exported.body as Uint8Array);
+        const cells = workbook.worksheets[0]!.getRow(2);
+        expect(cells.getCell(3).value).toBe("JAKA");
+        expect(cells.getCell(15).value).toBe("LIHAT https://drive.test/aBc");
+      } else {
+        const text = typeof exported.body === "string" ? exported.body : new TextDecoder().decode(exported.body);
+        expect(text).toContain("JAKA");
+        expect(text).toContain("PAGODA");
+      }
+    }
+    expect(row.assignedUserName).toBe("Jaka");
+    expect(row.note).toBe("Lihat https://drive.test/aBc");
+  });
+
   test("replan loads an exact scoped Countdown even outside the initial reference page", async () => {
     const repository = new InMemoryJobPlanRepository();
     const original = repository.listReferences.bind(repository);

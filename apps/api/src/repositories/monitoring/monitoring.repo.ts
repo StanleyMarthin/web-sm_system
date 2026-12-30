@@ -253,30 +253,29 @@ function buildMonitoringBaseSql(): string {
       p.id AS planId,
       p.core_id AS coreId,
       c.id AS carId,
-      COALESCE(c.unit_name, NULLIF(cd.section_name, ''), p.jobdescription, cd.id) AS unitName,
+      COALESCE(c.unit_name, NULLIF(cd.work_description, ''), p.jobdescription, cd.id) AS unitName,
       c.customer_name AS customerName,
       cd.division_id AS divisionId,
       d.name AS divisionName,
       p.assigned_user_id AS employeeId,
       e.full_name AS employeeName,
       DATE_FORMAT(p.task_date, '%Y-%m-%d') AS taskDate,
-      COALESCE(mp.panel_name, mp.name_part, cd.section_name, p.jobdescription) AS panelName,
-      COALESCE(mjt.job_name, wo.job_detail, cd.section_name, p.jobdescription, cd.task_category) AS masterJobName,
+      CASE WHEN mjt.is_teknis = 0 THEN COALESCE(NULLIF(TRIM(mp.name_part), ''), NULLIF(TRIM(mp.alias_name), ''), NULLIF(TRIM(mp.panel_name), ''), NULLIF(TRIM(cd.temuan_awal), ''))
+           ELSE COALESCE(NULLIF(TRIM(mp.name_part), ''), NULLIF(TRIM(mp.alias_name), ''), NULLIF(TRIM(mp.panel_name), '')) END AS panelName,
+      COALESCE(mjt.job_name, wo.job_detail, cd.work_description, p.jobdescription, cd.task_category) AS masterJobName,
       COALESCE(
         NULLIF(TRIM(p.jobdescription), ''),
-        NULLIF(TRIM(actual.dailyNotes), ''),
         wo.job_detail,
         mjt.job_name,
-        cd.section_name,
+        cd.work_description,
         cd.task_category,
         '-'
       ) AS jobDescription,
       COALESCE(
         NULLIF(TRIM(p.jobdescription), ''),
-        NULLIF(TRIM(actual.dailyNotes), ''),
         wo.job_detail,
         mjt.job_name,
-        cd.section_name,
+        cd.work_description,
         cd.task_category,
         ''
       ) AS instructionText,
@@ -470,11 +469,11 @@ function buildFilterClauses(
     const value = `%${query.search}%`;
     clauses.push(
       `(
-        COALESCE(c.unit_name, cd.section_name, p.jobdescription, '') LIKE ?
+        COALESCE(c.unit_name, cd.work_description, p.jobdescription, '') LIKE ?
         OR COALESCE(c.customer_name, '') LIKE ?
         OR COALESCE(d.name, '') LIKE ?
         OR COALESCE(e.full_name, '') LIKE ?
-        OR COALESCE(cd.section_name, '') LIKE ?
+        OR COALESCE(cd.work_description, '') LIKE ?
         OR COALESCE(p.jobdescription, '') LIKE ?
       )`,
     );
@@ -519,7 +518,7 @@ function buildFilterClauses(
 function buildOrderBy(sortBy: string, direction: "asc" | "desc"): string {
   const columnMap: Record<string, string> = {
     taskDate: "p.task_date",
-    unitName: "COALESCE(c.unit_name, cd.section_name, p.jobdescription)",
+    unitName: "COALESCE(c.unit_name, cd.work_description, p.jobdescription)",
     divisionName: "d.name",
     employeeName: "e.full_name",
     progressPercent: "progressPercent",
@@ -529,7 +528,7 @@ function buildOrderBy(sortBy: string, direction: "asc" | "desc"): string {
   };
 
   const column = columnMap[sortBy] ?? "p.task_date";
-  return `${column} ${direction.toUpperCase()}, COALESCE(c.unit_name, cd.section_name, p.jobdescription) ASC, p.id ASC`;
+  return `${column} ${direction.toUpperCase()}, COALESCE(c.unit_name, cd.work_description, p.jobdescription) ASC, p.id ASC`;
 }
 
 function mapTaskRow(row: MonitoringTaskRow): MonitoringTaskRecord {
@@ -600,16 +599,16 @@ function mapTaskRow(row: MonitoringTaskRow): MonitoringTaskRecord {
     inputSource: row.actualId ? "LEGACY_ACTUAL" : null,
     manualExecution: null,
     actualId: row.actualId,
-    submittedToLedger: Boolean(row.submittedToLedger),
+    submittedToLedger: Number(row.submittedToLedger) === 1,
     qcStatus: row.qcStatus,
     qcResult: row.qcResult,
     qcNotes: row.qcNotes,
     monitoringStatus: row.monitoringStatus,
     monitoringResult: row.monitoringResult,
-    isOvertime: Boolean(row.isOvertime),
-    isStarted: Boolean(row.isStarted),
-    isSubmitted: Boolean(row.isSubmitted),
-    hasDelayRisk: Boolean(row.hasDelayRisk),
+    isOvertime: Number(row.isOvertime) === 1,
+    isStarted: Number(row.isStarted) === 1,
+    isSubmitted: Number(row.isSubmitted) === 1,
+    hasDelayRisk: Number(row.hasDelayRisk) === 1,
   };
 }
 
@@ -1389,7 +1388,7 @@ export class MySqlMonitoringRepository implements MonitoringRepository {
           p.assigned_user_id AS employeeId,
           e.full_name AS employeeName,
           COALESCE(c.id, cd.id) AS carId,
-          COALESCE(c.unit_name, NULLIF(cd.section_name, ''), p.jobdescription, cd.id) AS unitName,
+          COALESCE(c.unit_name, NULLIF(cd.work_description, ''), p.jobdescription, cd.id) AS unitName,
           COALESCE(p.is_overtime, 0) AS isOvertime,
           ROUND(SUM(COALESCE(actual.durationHours, 0)), 2) AS totalActualHours
         FROM sm_jobdesc_plan p
@@ -1423,7 +1422,7 @@ export class MySqlMonitoringRepository implements MonitoringRepository {
       employeeName: row.employeeName as string | null,
       carId: row.carId as string,
       unitName: row.unitName as string,
-      isOvertime: Boolean(row.isOvertime),
+      isOvertime: Number(row.isOvertime) === 1,
       totalActualHours: Number(row.totalActualHours ?? 0),
     }));
   }
@@ -1444,7 +1443,7 @@ export class MySqlMonitoringRepository implements MonitoringRepository {
       `
         SELECT
           COALESCE(c.id, cd.id) AS carId,
-          COALESCE(c.unit_name, NULLIF(cd.section_name, ''), p.jobdescription, cd.id) AS unitName,
+          COALESCE(c.unit_name, NULLIF(cd.work_description, ''), p.jobdescription, cd.id) AS unitName,
           c.customer_name AS customerName,
           COUNT(*) AS totalTasks,
           ROUND(SUM(COALESCE(TIME_TO_SEC(p.dailyTargetHours) / 3600, 0)), 2) AS totalPlannedHours,
@@ -1521,7 +1520,7 @@ export class MySqlMonitoringRepository implements MonitoringRepository {
         employeeName: emp.employeeName ?? null,
         divisionName: emp.divisionName ?? null,
         taskDate: typeof emp.taskDate === "string" ? emp.taskDate : (emp.taskDate instanceof Date ? emp.taskDate.toISOString().slice(0, 10) : params.date),
-        isOvertime: Boolean(emp.isOvertime),
+        isOvertime: Number(emp.isOvertime) === 1,
         totalActualHours: Number(emp.totalActualHours ?? 0),
         totalPlannedHours: Number(u.totalPlannedHours ?? 0),
         totalRemainingHours: Number(u.totalRemainingHours ?? 0),

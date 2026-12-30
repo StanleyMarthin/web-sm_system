@@ -103,7 +103,7 @@ export async function fetchGalleryGrid(
 export async function fetchGalleryPhotos(cookieHeader: string, actualId: string) {
   try {
     const response = await fetch(
-      `${getApiBaseUrl()}/api/gallery/${actualId}/photos`,
+      `${getApiBaseUrl()}/api/gallery/${encodeURIComponent(actualId)}/photos`,
       buildServerOrBrowserRequestInit(cookieHeader),
     );
 

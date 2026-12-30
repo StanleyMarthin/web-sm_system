@@ -134,6 +134,8 @@ function mapGalleryRow(row: GalleryRowPacket): GalleryRecord {
     afterCount: Math.trunc(toNumber(row.afterCount)),
     defectCount: Math.trunc(toNumber(row.defectCount)),
     submittedToLedger: toBoolean(row.submittedToLedger),
+    canUploadPhotos: !toBoolean(row.submittedToLedger),
+    recordSource: "ACTUAL",
   };
 }
 
@@ -211,7 +213,7 @@ function buildGalleryFilterClauses(query: GalleryQuery, params: unknown[]): stri
         OR c.unit_name LIKE ?
         OR COALESCE(mp.panel_name, '') LIKE ?
         OR COALESCE(mp.name_part, '') LIKE ?
-        OR COALESCE(cd.section_name, '') LIKE ?
+        OR COALESCE(cd.work_description, '') LIKE ?
         OR COALESCE(mjt.job_name, '') LIKE ?
         OR COALESCE(p.jobdescription, '') LIKE ?
         OR COALESCE(e.full_name, '') LIKE ?
@@ -241,7 +243,7 @@ function buildGalleryFilterClauses(query: GalleryQuery, params: unknown[]): stri
   }
 
   if (query.part) {
-    clauses.push("COALESCE(cd.section_name, '') LIKE ?");
+    clauses.push("COALESCE(NULLIF(mp.name_part, ''), mp.panel_name, '') LIKE ?");
     params.push(`%${query.part}%`);
   }
 
@@ -262,7 +264,7 @@ function buildOrderBy(sortBy: GalleryQuery["sortBy"], direction: GalleryQuery["s
     workDate: "COALESCE(DATE(a.start_time), p.task_date, DATE(a.created_at))",
     unitName: "c.unit_name",
     panelName: "COALESCE(mp.panel_name, mp.name_part, '-')",
-    partName: "COALESCE(cd.section_name, '-')",
+    partName: "COALESCE(NULLIF(mp.name_part, ''), mp.panel_name, '-')",
     jobName: "COALESCE(mjt.job_name, '-')",
     jobDescription: "COALESCE(p.jobdescription, '-')",
     employeeName: "COALESCE(e.full_name, '-')",
@@ -293,6 +295,26 @@ export interface GalleryPhotoContext {
   submittedToLedger: boolean;
 }
 
+export interface GalleryPlanContext {
+  planId: string;
+  countdownId: string;
+  workDate: string;
+  carId: string;
+  unitName: string;
+  customerName: string | null;
+  divisionId: number | null;
+  divisionName: string;
+  panelId: number | null;
+  panelName: string;
+  partName: string;
+  jobTypeId: string | null;
+  jobName: string;
+  jobDescription: string;
+  employeeId: string | null;
+  employeeName: string;
+  countdownStatus: string;
+}
+
 export interface GalleryReferences {
   units: Array<{ value: string; label: string }>;
   divisions: Array<{ value: string; label: string }>;
@@ -304,6 +326,9 @@ export interface GalleryRepository {
   listRows(params: GalleryListParams): Promise<{ rows: GalleryRecord[]; total: number }>;
   listReferences(params: ScopeParams & { date: string }): Promise<GalleryReferences>;
   getActualContext(params: ScopeParams & { actualId: string }): Promise<GalleryPhotoContext | null>;
+  listPlanContextsByPlanIds(params: ScopeParams & { planIds: string[] }): Promise<GalleryPlanContext[]>;
+  findActualIdsByPlanIds(planIds: string[]): Promise<Array<{ planId: string; actualId: string }>>;
+  listPhotoUrlsByActualIds(actualIds: string[]): Promise<Array<{ actualId: string; photoType: GalleryPhotoType; photoUrl: string }>>;
   listPhotosByActualId(params: ScopeParams & { actualId: string }): Promise<GalleryPhotoRecord[]>;
   findPhotoById(params: ScopeParams & { photoId: string }): Promise<GalleryPhotoRecord | null>;
   createPhoto(input: {
@@ -393,7 +418,7 @@ export class MySqlGalleryRepository implements GalleryRepository {
           d.name AS divisionName,
           cd.panel_id AS panelId,
           COALESCE(mp.panel_name, mp.name_part, '-') AS panelName,
-          COALESCE(cd.section_name, '-') AS partName,
+          COALESCE(NULLIF(mp.name_part, ''), mp.panel_name, '-') AS partName,
           cd.job_type_id AS jobTypeId,
           COALESCE(mjt.job_name, '-') AS jobName,
           COALESCE(p.jobdescription, '-') AS jobDescription,
@@ -550,7 +575,7 @@ export class MySqlGalleryRepository implements GalleryRepository {
           cd.division_id AS divisionId,
           COALESCE(d.name, '-') AS divisionName,
           COALESCE(mp.panel_name, mp.name_part, '-') AS panelName,
-          COALESCE(cd.section_name, '-') AS partName,
+          COALESCE(NULLIF(mp.name_part, ''), mp.panel_name, '-') AS partName,
           COALESCE(mjt.job_name, '-') AS jobName,
           COALESCE(p.jobdescription, '-') AS jobDescription,
           p.assigned_user_id AS employeeId,
@@ -597,6 +622,110 @@ export class MySqlGalleryRepository implements GalleryRepository {
       countdownStatus: row.countdownStatus ?? "PLAN",
       submittedToLedger: toBoolean(row.submittedToLedger),
     };
+  }
+
+  async listPlanContextsByPlanIds(params: ScopeParams & { planIds: string[] }): Promise<GalleryPlanContext[]> {
+    const uniqueIds = [...new Set(params.planIds.map((id) => id.trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) return [];
+    const pool = this.poolFactory();
+    const queryParams: unknown[] = [...uniqueIds];
+    const whereClauses = [`p.id IN (${uniqueIds.map(() => "?").join(", ")})`];
+    const scopeClause = buildScopeWhereClause(params.scope, params.employeeId, queryParams);
+    if (scopeClause) {
+      whereClauses.push(scopeClause);
+    }
+
+    const [rows] = (await pool.query(
+      `
+        SELECT
+          p.id AS planId,
+          cd.id AS countdownId,
+          DATE_FORMAT(p.task_date, '%Y-%m-%d') AS workDate,
+          c.id AS carId,
+          c.unit_name AS unitName,
+          c.customer_name AS customerName,
+          cd.division_id AS divisionId,
+          d.name AS divisionName,
+          cd.panel_id AS panelId,
+          COALESCE(mp.panel_name, mp.name_part, '-') AS panelName,
+          COALESCE(NULLIF(mp.name_part, ''), mp.panel_name, '-') AS partName,
+          cd.job_type_id AS jobTypeId,
+          COALESCE(mjt.job_name, '-') AS jobName,
+          COALESCE(p.jobdescription, '-') AS jobDescription,
+          p.assigned_user_id AS employeeId,
+          COALESCE(e.full_name, '-') AS employeeName,
+          COALESCE(cd.status, 'PLAN') AS countdownStatus
+        FROM ${this.tables.plan} p
+        JOIN ${this.tables.countdown} cd ON cd.id = p.core_id
+        JOIN ${this.tables.cars} c ON c.id = cd.car_id
+        LEFT JOIN ${this.tables.divisions} d ON d.id = cd.division_id
+        LEFT JOIN ${this.tables.panels} mp ON mp.id = cd.panel_id
+        LEFT JOIN ${this.tables.jobTypes} mjt ON mjt.id = cd.job_type_id
+        LEFT JOIN ${this.tables.employees} e ON e.employee_id = p.assigned_user_id
+        WHERE ${whereClauses.join(" AND ")}
+      `,
+      queryParams,
+    )) as [Array<RowDataPacket & GalleryPlanContext>, unknown];
+
+    return rows.map((row) => ({
+      planId: row.planId,
+      countdownId: row.countdownId,
+      workDate: row.workDate,
+      carId: row.carId,
+      unitName: row.unitName ?? row.carId,
+      customerName: row.customerName ?? null,
+      divisionId: row.divisionId ?? null,
+      divisionName: row.divisionName ?? "-",
+      panelId: row.panelId ?? null,
+      panelName: row.panelName ?? "-",
+      partName: row.partName ?? "-",
+      jobTypeId: row.jobTypeId ?? null,
+      jobName: row.jobName ?? "-",
+      jobDescription: row.jobDescription ?? "-",
+      employeeId: row.employeeId ?? null,
+      employeeName: row.employeeName ?? "-",
+      countdownStatus: row.countdownStatus ?? "PLAN",
+    }));
+  }
+
+  async findActualIdsByPlanIds(planIds: string[]) {
+    const uniqueIds = [...new Set(planIds.map((id) => id.trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) return [];
+    const [rows] = (await this.poolFactory().query(
+      `SELECT a.plandaily_id AS planId, a.id AS actualId
+         FROM ${this.tables.actual} a
+        WHERE a.plandaily_id IN (${uniqueIds.map(() => "?").join(", ")})
+        ORDER BY a.created_at DESC, a.id DESC`,
+      uniqueIds,
+    )) as [Array<RowDataPacket & { planId: string; actualId: string }>, unknown];
+    const seen = new Set<string>();
+    const result: Array<{ planId: string; actualId: string }> = [];
+    for (const row of rows) {
+      if (seen.has(row.planId)) continue;
+      seen.add(row.planId);
+      result.push({ planId: row.planId, actualId: row.actualId });
+    }
+    return result;
+  }
+
+  async listPhotoUrlsByActualIds(actualIds: string[]) {
+    if (actualIds.length === 0) return [];
+    const placeholders = actualIds.map(() => "?").join(", ");
+    const [rows] = (await this.poolFactory().query(
+      `SELECT tp.actual_id AS actualId, tp.photo_type AS photoType, tp.photo_url AS photoUrl
+         FROM ${this.tables.tempPhotos} tp WHERE tp.actual_id IN (${placeholders})
+       UNION ALL
+       SELECT wl.actual_id AS actualId, lp.photo_type AS photoType, lp.photo_url AS photoUrl
+         FROM ${this.tables.ledgerPhotos} lp
+         JOIN ${this.tables.ledger} wl ON wl.id = lp.ledger_id
+        WHERE wl.actual_id IN (${placeholders})`,
+      [...actualIds, ...actualIds],
+    )) as [Array<RowDataPacket & { actualId: string; photoType: string; photoUrl: string }>, unknown];
+    return rows.map((row) => ({
+      actualId: row.actualId,
+      photoType: galleryPhotoTypeSchema.parse(String(row.photoType).trim().toUpperCase()),
+      photoUrl: row.photoUrl,
+    }));
   }
 
   async listPhotosByActualId(params: ScopeParams & { actualId: string }) {

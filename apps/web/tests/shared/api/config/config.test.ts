@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { getApiBaseUrl, resolveApiBaseUrl } from "@/shared/api/config/config";
+import { getApiBaseUrl, getProxiedImageUrl, resolveApiBaseUrl } from "@/shared/api/config/config";
 
 const originalApiBaseUrl = process.env.NEXT_PUBLIC_API_BASE_URL;
 const originalLegacyApiUrl = process.env.NEXT_PUBLIC_API_URL;
@@ -67,5 +67,16 @@ describe("api config", () => {
     process.env.API_PORT = "3203";
 
     expect(getApiBaseUrl()).toBe("http://127.0.0.1:3203");
+  });
+
+  it("uses the configured container upstream for server rendering while browser URLs remain public",()=>{
+    mutableEnv.NODE_ENV="production";
+    process.env.API_HOST="api";
+    process.env.API_PORT="3001";
+    process.env.NEXT_PUBLIC_API_BASE_URL="https://system.example.com";
+    expect(getApiBaseUrl()).toBe("http://api:3001");
+    expect(getProxiedImageUrl("https://pub-example.r2.dev/test.png")).toContain("https://system.example.com/api/proxy/image?");
+    expect(resolveApiBaseUrl("https://system.example.com","system.example.com")).toBe("https://system.example.com");
+    expect(resolveApiBaseUrl("https://system.example.com","127.0.0.1")).toBe("http://127.0.0.1:3203");
   });
 });

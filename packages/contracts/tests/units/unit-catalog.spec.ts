@@ -10,6 +10,15 @@ import {
 } from "../../src/units/unit-catalog";
 
 describe("unit catalog contracts", () => {
+  it("accepts catalog location states separately from usable condition", () => {
+    for (const availabilityStatus of ["AVAILABLE", "NOT_AVAILABLE", "INSTALLED", "REMOVED", "STORED"] as const) {
+      const survey = updateCatalogSurveyRequestSchema.parse({ availabilityStatus, conditionStatus: "GOOD" });
+      expect(survey.availabilityStatus).toBe(availabilityStatus);
+      expect(survey.conditionStatus).toBe("GOOD");
+      expect(catalogWorkspaceItemSchema.parse({ id: 1, availabilityStatus }).availabilityStatus).toBe(availabilityStatus);
+    }
+    expect(updateCatalogSurveyRequestSchema.safeParse({ availabilityStatus: "ANYTHING", conditionStatus: "GOOD" }).success).toBe(false);
+  });
   it("allows partial unit catalog item data", () => {
     const payload = saveCatalogWorkspaceRequestSchema.parse({
       items: [

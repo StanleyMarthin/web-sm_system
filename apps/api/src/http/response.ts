@@ -1,4 +1,25 @@
 import { getApiEnv, type ApiEnv } from "@/config/env";
+import { uppercaseOperationalData } from "@/lib/operational-display";
+
+export async function withOperationalDisplay(request: Request, response: Response): Promise<Response> {
+  const path = new URL(request.url).pathname;
+  if (!response.ok || !response.headers.get("content-type")?.includes("application/json")
+    || response.headers.has("content-encoding")
+    || /^(?:\/api)?\/(?:auth|roles|permissions)(?:\/|$)/u.test(path)) return response;
+
+  let body: unknown;
+  try {
+    body = await response.clone().json();
+  } catch {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.delete("etag");
+  return new Response(JSON.stringify(uppercaseOperationalData(body)), {
+    status: response.status, statusText: response.statusText, headers,
+  });
+}
 
 interface CorsEnv {
   NODE_ENV: string;

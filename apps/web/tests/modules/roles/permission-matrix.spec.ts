@@ -1,9 +1,25 @@
 import { describe, expect, test } from "bun:test";
-import { describeHistoryChange, permissionAction, permissionChanges, permissionLabel } from "../../../modules/roles/permission-matrix";
+import { describeHistoryChange, filterPermissions, permissionAction, permissionChanges, permissionLabel } from "../../../modules/roles/permission-matrix";
 import { permissionCatalog } from "@smsystem/permissions";
 import { permissionPresentation } from "../../../modules/roles/permission-registry";
 
 describe("permission matrix presentation", () => {
+  const permissions = [
+    { id: 1, permissionCode: "view_all_units", description: null, moduleName: "shared", platforms: ["WEB", "MOBILE"] as ("WEB" | "MOBILE")[] },
+    { id: 2, permissionCode: "TASK_SUBMIT", description: null, moduleName: "tasks", platforms: ["MOBILE"] as ("WEB" | "MOBILE")[] },
+    { id: 3, permissionCode: "NEW_DATABASE_PERMISSION", description: "Izin dari database", moduleName: "new_module" },
+  ];
+
+  test("shows the complete database catalog by default, including scope and unfamiliar codes", () => {
+    expect(filterPermissions(permissions).map((item) => item.id).sort()).toEqual([1, 2, 3]);
+  });
+
+  test("platform filters retain permissions without optional platform metadata", () => {
+    expect(filterPermissions(permissions, "WEB").map((item) => item.id).sort()).toEqual([1, 3]);
+    expect(filterPermissions(permissions, "MOBILE").map((item) => item.id).sort()).toEqual([1, 2, 3]);
+    expect(permissions).toHaveLength(3);
+  });
+
   test("groups action names with different separators", () => {
     expect(permissionAction("PR_VIEW")).toBe("View");
     expect(permissionAction("bubut_invoice.cancel")).toBe("Other");
@@ -13,6 +29,10 @@ describe("permission matrix presentation", () => {
 
   test("labels the QA approval correctly", () => {
     expect(permissionLabel({ id: 1, permissionCode: "APPROVE_WO_ADVISOR", description: "Advisor", moduleName: "WO" })).toBe("Approve WO - tahap QA");
+  });
+
+  test("places the existing Countdown creation permission in the Countdown module", () => {
+    expect(permissionPresentation("COUNTDOWN_CREATE")).toEqual(["Countdown", "Create", "Buat Countdown"]);
   });
 
   test("reports additions and removals independently of order", () => {

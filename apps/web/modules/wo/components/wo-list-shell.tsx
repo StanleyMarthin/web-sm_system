@@ -1,4 +1,5 @@
 "use client";
+import { useCommandIntent } from "@/shared/hooks/use-command-intent";
 
 import type {
   WoGridQuery,
@@ -223,6 +224,7 @@ export function WoListShell({
   const searchParams = useSearchParams();
   const [isPending, startTransition] = useTransition();
   const [form, setForm] = useState<WoFormState>(emptyForm());
+  const commandIntent = useCommandIntent();
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
@@ -276,6 +278,7 @@ export function WoListShell({
 
     try {
       const result = await createWo({
+        operationKey: commandIntent.key(form),
         carId: form.carId,
         toDivisionId: Number(form.toDivisionId),
         requestDate: form.requestDate,
@@ -306,6 +309,7 @@ export function WoListShell({
       }
 
       setMessage("WO berhasil dibuat.");
+      commandIntent.reset();
       setForm(emptyForm());
       router.push(`/wo/${result.result.woId}`);
       router.refresh();
@@ -829,6 +833,8 @@ export function WoListShell({
       </section>
 
       <SmartDataGrid
+        renderMode="ag-grid"
+        rowKeyField="woId"
         viewportClassName="max-h-[calc(100svh-260px)]"
         title="WO Register"
         description="Server-side register untuk WO lintas divisi, approval status, aging, dan linked countdown."

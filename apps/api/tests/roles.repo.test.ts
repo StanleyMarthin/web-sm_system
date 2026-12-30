@@ -3,6 +3,16 @@ import type { Pool } from "mysql2/promise";
 import { MySqlRolesRepository } from "@/repositories/roles/roles.repo";
 
 describe("MySqlRolesRepository", () => {
+  test("returns all database permission rows, including scope, mobile and unfamiliar codes", async () => {
+    const rows = ["view_all_units", "TASK_ASSIGN", "LIST_LOGS"].map((permissionCode, index) => ({
+      id: index + 1, permissionCode, description: null, moduleName: "catalog",
+    }));
+    const repository = new MySqlRolesRepository(() => ({ query: async () => [rows, undefined] }) as unknown as Pool);
+    const permissions = await repository.listPermissions();
+    expect(permissions.map((permission) => permission.permissionCode)).toEqual(rows.map((row) => row.permissionCode));
+    expect(permissions.find((permission) => permission.permissionCode === "LIST_LOGS")?.platforms).toEqual(["WEB", "MOBILE"]);
+  });
+
   test("falls back when sys_role_scope_presets is not available yet", async () => {
     let queryCount = 0;
 

@@ -2,6 +2,16 @@ import { describe, expect, it } from "bun:test";
 import { CountdownRepository } from "../../../../src/repositories/countdown/countdown.repo";
 import { sanitizeCountdownGridQuery } from "@/services/countdown/query";
 
+it("binds the selected origin to the download query alongside unit scope", async () => {
+  let statement = ""; let bindings: unknown[] = [];
+  const repository = new CountdownRepository(() => ({ query: async (sql: string, params: unknown[]) => {
+    statement = sql; bindings = params; return [[]];
+  } }) as never);
+  await repository.findCountdownDownload({ employeeId: "QA", scope: { canViewAllUnits: true, canViewAssignedUnits: false, divisionIds: [], managedDivisionIds: [], unitIds: [] }, query: { unitId: "U", taskCategory: "WO" } });
+  expect(statement).toContain("cd.task_category = ?");
+  expect(bindings).toEqual(["WO", "U"]);
+});
+
 describe("CountdownRepository detail documentation", () => {
   it("loads work photos in one scoped query and groups them by actual", async () => {
     const statements: Array<{ sql: string; params: unknown[] }> = [];
@@ -26,10 +36,11 @@ describe("CountdownRepository detail documentation", () => {
             detailId: "DETAIL-1", actualId: "ACTUAL-1", entryType: "ACTUAL",
             employeeId: "EMP-1", employeeName: "Teknisi", employeeRole: "PIC",
             workDate: "2026-08-10", startTime: "08:00", finishTime: "10:00",
-            billedHours: null, progressPercent: 25, taskStatus: "PROSES",
+            billedHours: null, rawDurationHours: 1.5, progressPercent: 25, taskStatus: "PROSES",
             dailyNotes: "Membersihkan dudukan kondensor.",
           }]];
         }
+        if (sql.includes("FROM sm_jobdesc_countdown_revisions cr")) return [[]];
         return [[{
           actualId: "ACTUAL-1", photoId: "PHOTO-1", type: "AFTER", url: "/work/after.jpg",
           caption: "Hasil", uploader: "Teknisi", time: "2026-08-10 10:00:00",
@@ -49,12 +60,14 @@ describe("CountdownRepository detail documentation", () => {
     expect(result?.details[0]?.actualId).toBe("ACTUAL-1");
     expect(result?.details[0]?.dailyNotes).toBe("Membersihkan dudukan kondensor.");
     expect(result?.details[0]?.billedHours).toBe(null);
+    expect(result?.details[0]?.rawDurationHours).toBe(1.5);
     expect(result?.details[0]?.photos).toEqual([{
       photoId: "PHOTO-1", type: "AFTER", url: "/work/after.jpg",
       caption: "Hasil", uploader: "Teknisi", time: "2026-08-10 10:00:00",
     }]);
-    expect(statements.length).toBe(3);
+    expect(statements.length).toBe(5);
     expect(statements[1]?.sql).toContain("actual.daily_notes");
+    expect(statements[1]?.sql).toContain("COALESCE(actual.duration_hours, detail.raw_duration_hours) AS rawDurationHours");
     expect(statements[2]?.sql).toContain("sm_work_photos_temp");
     expect(statements[2]?.sql).toContain("sm_work_ledger_photos");
     expect(statements[2]?.params).toEqual(["CD-1", "CD-1"]);
@@ -62,6 +75,33 @@ describe("CountdownRepository detail documentation", () => {
 });
 
 describe("CountdownRepository revision decision", () => {
+  it("queues monitoring extension while time remains without changing the target", async () => {
+    const statements: Array<{sql: string; params: unknown[]}> = [];
+    const connection = {
+      beginTransaction: async () => undefined, commit: async () => undefined,
+      rollback: async () => undefined, release: () => undefined,
+      query: async (sql: string) => {
+        if (sql.includes("SELECT id FROM sm_jobdesc_plan")) return [[{id: "PLAN-1"}]];
+        return [[{countdownId: "CD-1", carId: "UNIT-1", divisionId: 12,
+          status: "PROSES", extensionRequestStatus: null, targetHours: 8,
+          targetHoursInitial: 8, totalActualHours: 1, remainingHours: 7}]];
+      },
+      execute: async (sql: string, params: unknown[] = []) => {
+        statements.push({sql, params}); return [{}];
+      },
+    };
+    const repository = new CountdownRepository(() => ({getConnection: async () => connection}) as never);
+    const result = await repository.requestCountdownRevision({
+      employeeId: "KD-1",
+      scope: {canViewAllUnits: true, canViewAssignedUnits: false, divisionIds: [], managedDivisionIds: [], unitIds: []},
+      countdownId: "CD-1", input: {requestedHours: 2, requestedDeadline: "2026-12-20",
+        reason: "Tambahan lingkup pekerjaan", sourceType: "MONITORING", referenceId: "PLAN-1"},
+    });
+    expect(result.status).toBe("REQUESTED");
+    expect(statements.some(({sql}) => sql.includes("INSERT INTO sm_jobdesc_countdown_revisions"))).toBe(true);
+    expect(statements.some(({sql}) => /UPDATE\s+sm_jobdesc_countdown\s/iu.test(sql))).toBe(false);
+  });
+
   it("allows a child team to request revision on its centralized parent countdown", async () => {
     const statements: string[] = [];
     const connection = {
@@ -233,7 +273,8 @@ describe("CountdownRepository revision decision", () => {
 
     expect(result.status).toBe("MO_REVIEW");
     expect(statements.some((sql) => sql.includes("LIMIT 1 FOR UPDATE"))).toBe(true);
-    expect(statements.some((sql) => sql.includes("UPDATE sm_jobdesc_countdown_revisions") || sql.includes("INSERT INTO sm_jobdesc_countdown_revisions"))).toBe(false);
+    expect(statements.some((sql) => sql.includes("UPDATE sm_jobdesc_countdown_revisions"))).toBe(false);
+    expect(statements.some((sql) => sql.includes("INSERT INTO sm_jobdesc_countdown_revisions"))).toBe(true);
   });
 
   it("forwards KP approval to MO when the unit budget row is missing", async () => {
@@ -265,7 +306,8 @@ describe("CountdownRepository revision decision", () => {
     });
 
     expect(result.status).toBe("MO_REVIEW");
-    expect(statements.some((sql) => sql.includes("UPDATE sm_jobdesc_countdown_revisions") || sql.includes("INSERT INTO sm_jobdesc_countdown_revisions"))).toBe(false);
+    expect(statements.some((sql) => sql.includes("UPDATE sm_jobdesc_countdown_revisions"))).toBe(false);
+    expect(statements.some((sql) => sql.includes("INSERT INTO sm_jobdesc_countdown_revisions"))).toBe(true);
   });
 
   it("does not approve an MO revision when its unit budget row is missing", async () => {
@@ -332,7 +374,7 @@ describe("CountdownRepository revision decision", () => {
     expect(message).toBe("COUNTDOWN_REVISION_ALREADY_REQUESTED");
   });
 
-  it("rejects KP approval when the actor is not the active assigned KP", async () => {
+  it("allows a reviewer within division scope without requiring the assigned KP identity", async () => {
     const connection = {
       beginTransaction: async () => undefined,
       commit: async () => undefined,
@@ -359,7 +401,7 @@ describe("CountdownRepository revision decision", () => {
     } catch (error) {
       message = (error as Error).message;
     }
-    expect(message).toBe("COUNTDOWN_REVISION_FORBIDDEN");
+    expect(message).toBe("");
   });
 });
 
@@ -381,7 +423,7 @@ describe("CountdownRepository update mapping", () => {
     const queryRows = async (sql: string) => {
       if (sql.includes("FOR UPDATE")) {
         return [[{
-          targetHours: 8,
+          targetHours: 6,
           targetHoursInitial: 8,
           deadlineDate: "2026-09-30",
           picPlan: null,
@@ -392,6 +434,7 @@ describe("CountdownRepository update mapping", () => {
       if (sql.includes("COALESCE(parent_id, id)")) return [[{ workDivisionId: 10 }]];
       if (sql.includes("FROM sm_jobdesc_countdown_detail")) return [[]];
       if (sql.includes("sm_work_photos_temp")) return [[]];
+      if (sql.includes("AS revisionId")) return [[]];
       return [[detailRow]];
     };
     const connection = {
@@ -451,14 +494,37 @@ describe("CountdownRepository update mapping", () => {
     ]) {
       expect(update.sql).toContain(`${column} = ?`);
     }
-    expect(update.params[3]).toBe(null);
-    expect(update.params[4]).toBe(null);
-    expect(update.params[7]).toBe(null);
-    expect(update.params[15]).toBe(null);
-    expect(update.params[19]).toBe(null);
-    expect(update.params[20]).toBe("catatan dari form");
-    expect(update.params[21]).toBe("CD-1");
+    const assignments = [...update.sql.matchAll(/(\w+) = \?/gu)].map(match => match[1]);
+    const bound = Object.fromEntries(assignments.map((column, index) => [column, update.params[index]]));
+    expect(bound).toMatchObject({ finding_id: null, work_description: null, panel_id: 457,
+      temuan_awal: null, keterangan: "catatan dari form", id: "CD-1", target_hours_initial: 8, target_hours: 6, remaining_hours: 6 });
+
   });
+
+  it("requires the revision workflow to change the initial target", async () => {
+    let writes = 0;
+    const connection = {
+      beginTransaction: async () => undefined, commit: async () => undefined,
+      rollback: async () => undefined, release: () => undefined,
+      query: async (sql: string) => {
+        if (sql.includes("FOR UPDATE")) return [[{ targetHours: 6, targetHoursInitial: 8 }]];
+        if (sql.includes("FROM cars")) return [[{ id: "UNIT-1" }]];
+        if (sql.includes("COALESCE(parent_id, id)")) return [[{ workDivisionId: 10 }]];
+        return [[{ countdownId: "CD-1", carId: "UNIT-1", divisionId: 10 }]];
+      },
+      execute: async () => { writes++; return [{}]; },
+    };
+    const repository = new CountdownRepository(() => ({ getConnection: async () => connection }) as never);
+    let message = "";
+    try {
+      await repository.updateCountdown({ employeeId: "EMP-1", scope: { canViewAllUnits: true, canViewAssignedUnits: false, divisionIds: [], managedDivisionIds: [], unitIds: [] } }, "CD-1", {
+        carId: "UNIT-1", divisionId: 10, sectionName: "Fitting", taskCategory: "MAIN", targetHoursInitial: 9, deadlineDate: "2026-12-20",
+      } as never);
+    } catch (error) { message = (error as Error).message; }
+    expect(message).toBe("COUNTDOWN_REVISION_REQUIRED");
+    expect(writes).toBe(0);
+  });
+
 });
 
 describe("CountdownRepository board filters", () => {

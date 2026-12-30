@@ -203,7 +203,7 @@ export class MySqlPlanningEvaluationRepository implements PlanningEvaluationRepo
           d.id AS divisionId,
           COALESCE(sd.division_name_snapshot, d.name) AS divisionName,
           ROUND(SUM(COALESCE(sd.target_hours_snapshot, 0)), 2) AS hours,
-          COUNT(DISTINCT sd.unit_name_snapshot) AS unitCount
+          COUNT(DISTINCT CASE WHEN c.unit_type='PHYSICAL' THEN sd.unit_name_snapshot END) AS unitCount
         FROM sm_spk_detail sd
         JOIN sm_spk_header sh ON sh.id = sd.spk_id
         LEFT JOIN cars c ON c.unit_name = sd.unit_name_snapshot
@@ -321,8 +321,9 @@ export class MySqlPlanningEvaluationRepository implements PlanningEvaluationRepo
           wl.division_id AS divisionId,
           d.name AS divisionName,
           ROUND(SUM(${actualHoursSql}), 2) AS hours,
-          COUNT(DISTINCT wl.car_id) AS unitCount
+          COUNT(DISTINCT CASE WHEN c.unit_type='PHYSICAL' THEN wl.car_id END) AS unitCount
         FROM sm_work_ledger wl
+        LEFT JOIN cars c ON c.id=wl.car_id
         LEFT JOIN sm_divisi d ON d.id = wl.division_id
         WHERE ${whereClauses.join(" AND ")}
         GROUP BY wl.division_id, d.name

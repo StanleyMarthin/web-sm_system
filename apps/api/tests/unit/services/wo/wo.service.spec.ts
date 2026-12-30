@@ -92,6 +92,12 @@ describe("DefaultWoService target KD queue", () => {
     };
     const service = new DefaultWoService(repository as never, {
       log: async () => undefined,
+    }, {
+      start: async () => { throw new Error("unused"); },
+      findForSubject: async () => { throw new Error("unused"); },
+      decide: async () => { throw new Error("unused"); },
+      statusForSubject: async reference => ({ runKey: "synthetic-run", subject: { ...reference, documentVersion: 1, documentHash: "synthetic-hash" },
+        status: "PENDING" as const, stageCode: reference.subjectId === "LATER" ? "PENDING_ADVISOR_APPROVAL" : "PENDING_TARGET_KD_APPROVAL", decision: null,approvalStages:["PENDING_TARGET_KD_APPROVAL"],canApprove:true }),
     });
 
     const result = await service.list(session(1), {

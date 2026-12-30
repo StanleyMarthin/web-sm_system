@@ -501,9 +501,17 @@ export class DefaultCalendarService implements CalendarService {
       scope: session.user.scope,
     });
 
-    const computed = await Promise.all(
-      snapshots.map((snapshot) => this.buildEtaRecord(snapshot, normalized.asOfDate)),
-    );
+    const computed: UnitEtaRecord[] = [];
+    if (snapshots.length) {
+      const horizonDate = formatIsoDate(addDays(parseIsoDate(normalized.asOfDate), 180));
+      const [configs, overrides] = await Promise.all([
+        this.repository.listWeeklyConfigs(normalized.asOfDate, horizonDate),
+        this.overrideStore.list(normalized.asOfDate, horizonDate),
+      ]);
+      for (const snapshot of snapshots) {
+        computed.push(await this.buildEtaRecord(snapshot, normalized.asOfDate, undefined, { configs, overrides }));
+      }
+    }
 
     let filtered = computed;
     if (normalized.search) {
@@ -575,9 +583,10 @@ export class DefaultCalendarService implements CalendarService {
       allocatedHoursThisWeek: number;
       netCapacityThisWeek: number;
     },
+    calendar?: { configs: WeeklyWorkConfigRecord[]; overrides: CalendarDayOverride[] },
   ): Promise<UnitEtaRecord> {
     const horizonDate = formatIsoDate(addDays(parseIsoDate(asOfDate), 180));
-    const [configs, overrides] = await Promise.all([
+    const [configs, overrides] = calendar ? [calendar.configs, calendar.overrides] : await Promise.all([
       this.repository.listWeeklyConfigs(asOfDate, horizonDate),
       this.overrideStore.list(asOfDate, horizonDate),
     ]);

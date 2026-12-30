@@ -1,0 +1,10 @@
+import {expect,test} from "bun:test";
+import {renderToStaticMarkup} from "react-dom/server";
+import {AppRouterContext} from "next/dist/shared/lib/app-router-context.shared-runtime";
+import type {InventoryWorkspace} from "@smsystem/contracts/inventory";
+import {permissionCodes} from "@smsystem/permissions";
+import {InventoryWorkspaceShell} from "@/modules/warehouse/components/inventory-workspace-shell";
+const workspace:InventoryWorkspace={rows:[],summary:{},asOf:"2026-12-07T01:00:00Z",references:{items:[],positions:[],requestItems:[],loans:[],units:[],parties:[],locations:[],reservations:[],movements:[],counts:[],physicalItems:[]}};
+const render=(permissions:string[])=>renderToStaticMarkup(<AppRouterContext.Provider value={{push(){},replace(){},refresh(){},back(){},forward(){},prefetch:async()=>{}} as never}><InventoryWorkspaceShell section="incidents" workspace={workspace} permissions={permissions}/></AppRouterContext.Provider>);
+test("authorized warehouse staff can start the first incident while the incident list is empty",()=>{expect(render([permissionCodes.inventoryPost])).toContain("Catat insiden");});
+test("read-only warehouse access does not expose incident creation",()=>{expect(render([permissionCodes.warehouseView]).includes("Catat insiden")).toBe(false);});

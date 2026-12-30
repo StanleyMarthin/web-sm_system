@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { assertUnitAcceptsNewWork } from "@/db/unit-work-guard";
 import type { AuthScope } from "@smsystem/contracts/auth";
 import { jobPlanStatusSchema } from "@smsystem/contracts/job-plan";
@@ -62,6 +62,7 @@ interface JobPlanRow extends RowDataPacket {
   panelName: string | null;
   panelSectionName: string | null;
   jobName: string | null;
+  workDescription?: string | null;
   masterJobName: string | null;
   assignedUserId: string;
   assignedUserName: string;
@@ -120,6 +121,8 @@ interface ReferenceRow extends RowDataPacket {
 }
 
 interface CountdownReferenceRow extends RowDataPacket {
+  isTeknis?: unknown;
+  taskCategory?: string | null;
   value: string;
   label: string;
   carId: string;
@@ -168,6 +171,7 @@ interface PanelReferenceRow extends RowDataPacket {
 }
 
 interface JobTypeReferenceRow extends RowDataPacket {
+  isTeknis?: unknown;
   value: string;
   label: string;
   divisionId: number | null;
@@ -191,12 +195,13 @@ interface PicLoadBatchRow extends PicLoadRow {
 interface AdditionalContextRow extends RowDataPacket {
   carId: string;
   unitName: string;
-  panelId: number;
+  panelId: number | null;
   panelName: string | null;
   divisionId: number;
   divisionName: string | null;
   jobTypeId: string;
   jobName: string | null;
+  workDescription?: string | null;
 }
 
 interface ResolvedJobType {
@@ -234,7 +239,7 @@ function mapJobPlanRow(row: JobPlanRow): JobPlanRecord {
     coreId: row.coreId,
     taskDate: row.taskDate,
     unitName: row.unitName,
-    divisionId: row.divisionId,
+    divisionId: row.divisionId == null ? null : Number(row.divisionId),
     divisionName: row.divisionName ?? "",
     panelName: row.panelName,
     panelSectionName: row.panelSectionName,
@@ -254,7 +259,7 @@ function mapJobPlanRow(row: JobPlanRow): JobPlanRecord {
     isPriority: toBoolean(row.isPriority),
     status: jobPlanStatusSchema.parse(row.status),
     jobDescription: row.jobDescription,
-    instructionText: row.note ?? "",
+    instructionText: row.jobDescription ?? "",
     note: row.note,
     availablePlanHours:
       row.availablePlanHours === null ? null : Number(row.availablePlanHours),
@@ -296,6 +301,7 @@ function buildScopeWhereClause(
   params: unknown[],
   countdownAlias = "jc",
   planAlias = "p",
+  includeNontechnicalPic = false,
 ): string {
   if (scope.canViewAllUnits) {
     return "";
@@ -303,6 +309,15 @@ function buildScopeWhereClause(
 
   const clauses: string[] = [`${planAlias}.assigned_user_id = ?`];
   params.push(employeeId);
+  if (includeNontechnicalPic) {
+    clauses.push(`(${countdownAlias}.pic_plan = ? AND EXISTS (
+      SELECT 1 FROM master_job_types self_job_type
+      JOIN sm_employee self_worker ON self_worker.employee_id = ${countdownAlias}.pic_plan
+        AND self_worker.division_id = ${countdownAlias}.division_id AND self_worker.is_active = 1
+      WHERE self_job_type.id = ${countdownAlias}.job_type_id AND self_job_type.is_teknis = 0
+    ))`);
+    params.push(employeeId);
+  }
 
   if (scope.canViewAssignedUnits) {
     clauses.push(
@@ -511,13 +526,13 @@ function buildListSelectSql(): string {
       p.id AS planId,
       p.core_id AS coreId,
       DATE_FORMAT(p.task_date, '%Y-%m-%d') AS taskDate,
-      COALESCE(c.unit_name, jc.car_id, NULLIF(jc.section_name, ''), p.jobdescription, '-') AS unitName,
+      COALESCE(c.unit_name, jc.car_id, NULLIF(jc.work_description, ''), p.jobdescription, '-') AS unitName,
       COALESCE(jc.division_id, NULL) AS divisionId,
       d.name AS divisionName,
-      COALESCE(mp.panel_name, mp.name_part, jc.section_name) AS panelName,
-      jc.section_name AS panelSectionName,
-      COALESCE(mjt.job_name, wo.job_detail, jc.section_name, jc.task_category) AS jobName,
-      COALESCE(mjt.job_name, wo.job_detail, jc.section_name, p.jobdescription, jc.task_category) AS masterJobName,
+      COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
+      mp.panel_name AS panelSectionName,
+      mjt.job_name AS jobName,
+      mjt.job_name AS masterJobName,
       p.assigned_user_id AS assignedUserId,
       COALESCE(e.full_name, p.assigned_user_id) AS assignedUserName,
       ROUND(TIME_TO_SEC(p.dailyTargetHours) / 3600, 2) AS targetHours,
@@ -529,6 +544,7 @@ function buildListSelectSql(): string {
       COALESCE(p.status, 'PLAN') AS status,
       COALESCE(p.jobdescription, '') AS jobDescription,
       p.note AS note,
+      p.jobdescription AS instructionText,
       ROUND(GREATEST(COALESCE(jc.remaining_hours, 0) - COALESCE(planCapacity.reservedPlanHours, 0), 0), 2) AS availablePlanHours,
       ROUND(COALESCE(jc.remaining_hours, 0), 2) AS remainingHours,
       ROUND(COALESCE(jc.actual_progress_percent, 0), 2) AS progressPercent,
@@ -664,8 +680,9 @@ async function getAdditionalContext(
   connection: Pick<PoolConnection, "query">,
   carId: string,
   divisionId: number,
-  panelId: number,
+  panelId: number | null,
   jobTypeId: string,
+  isNonTechnicalJob = false,
 ): Promise<AdditionalContextRow | null> {
   const allowed = await checkAllowedJobTypeForDivision(connection, jobTypeId, divisionId);
   if (!allowed) {
@@ -679,8 +696,8 @@ async function getAdditionalContext(
         COALESCE(c.unit_name, c.id) AS unitName,
         mp.id AS panelId,
         COALESCE(mp.panel_name, mp.name_part) AS panelName,
-        COALESCE(parent_division.id, selected_division.id) AS divisionId,
-        COALESCE(parent_division.name, selected_division.name) AS divisionName,
+        ${isNonTechnicalJob ? "selected_division.id" : "COALESCE(parent_division.id, selected_division.id)"} AS divisionId,
+        ${isNonTechnicalJob ? "selected_division.name" : "COALESCE(parent_division.name, selected_division.name)"} AS divisionName,
         mjt.id AS jobTypeId,
         mjt.job_name AS jobName
       FROM cars c
@@ -688,7 +705,7 @@ async function getAdditionalContext(
         ON selected_division.id = ?
       LEFT JOIN sm_divisi parent_division
         ON parent_division.id = selected_division.parent_id
-      JOIN master_panels mp
+      ${isNonTechnicalJob && panelId === null ? "LEFT JOIN" : "JOIN"} master_panels mp
         ON mp.id = ?
        AND mp.car_id = c.id
       JOIN master_job_types mjt
@@ -797,6 +814,27 @@ async function resolveOrCreateJobType(
   }
 }
 
+async function resolveWorkshop(connection: Pick<PoolConnection, "query">): Promise<string> {
+  const bytes = createHash("sha1")
+    .update(Buffer.from("6ba7b8119dad11d180b400c04fd430c8", "hex"))
+    .update("smsystem:virtual-unit:workshop").digest().subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const id = bytes.toString("hex").replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/u, "$1-$2-$3-$4-$5");
+  await connection.query(
+    "INSERT INTO cars (id, unit_name, unit_type, status) VALUES (?, 'Workshop', 'VIRTUAL', 'PLAN') ON DUPLICATE KEY UPDATE id = id",
+    [id],
+  );
+  const [rows] = await connection.query<Array<RowDataPacket & { id: string; unitName: string; unitType: string }>>(
+    "SELECT id, unit_name AS unitName, unit_type AS unitType FROM cars WHERE id = ? OR UPPER(TRIM(unit_name)) = 'WORKSHOP' FOR UPDATE",
+    [id],
+  );
+  if (rows.length !== 1 || rows[0]?.id !== id || rows[0].unitName !== "Workshop" || rows[0].unitType !== "VIRTUAL") {
+    throw new Error("ADDITIONAL_REFERENCE_INCOMPLETE");
+  }
+  return id;
+}
+
 async function createCountdownInTransaction(
   connection: PoolConnection,
   params: ScopeParams,
@@ -820,6 +858,7 @@ async function createCountdownInTransaction(
   const scoped = await hasScopeAccess(connection, params.scope, params.employeeId, {
     carId: input.carId,
     divisionId: input.divisionId,
+    assignedUserId: input.picPlan,
   });
   if (!scoped) {
     throw new Error("SCOPE_FORBIDDEN");
@@ -840,7 +879,7 @@ async function createCountdownInTransaction(
         ref_taks_id,
         prerequisite_core_id,
         panel_id,
-        section_name,
+        work_description,
         job_type_id,
         target_hours_initial,
         total_actual_hours,
@@ -919,6 +958,22 @@ async function findOpenAdditionalCountdown(
 
   const coreId = rows[0]?.coreId;
   return coreId ? getCountdownContext(connection, coreId, true) : null;
+}
+
+async function findOpenNontechnicalCountdown(
+  connection: Pick<PoolConnection, "query">,
+  input: CreateJobPlanAdditionalCountdownRequest & { carId: string; jobTypeId: string },
+): Promise<CountdownContextRow | null> {
+  const [rows] = await connection.query<Array<RowDataPacket & { coreId: string }>>(
+    `SELECT id AS coreId FROM sm_jobdesc_countdown
+      WHERE car_id = ? AND division_id = ? AND pic_plan = ? AND work_description = ?
+        AND temuan_awal <=> ? AND panel_id <=> ? AND start_date = ? AND job_type_id = ? AND target_hours = ?
+        AND COALESCE(status, 'PLAN') NOT IN ('DONE', 'CANCEL', 'READY_QC', 'QC_READY', 'REJECTED')
+      ORDER BY updated_at DESC, created_at DESC LIMIT 1 FOR UPDATE`,
+    [input.carId, input.divisionId, input.picPlan, input.jobDescription.trim(), input.panelCustomNote ?? null,
+      input.panelId, input.taskDate, input.jobTypeId, input.targetHours],
+  );
+  return rows[0] ? getCountdownContext(connection, rows[0].coreId, true) : null;
 }
 
 export interface JobPlanRepository {
@@ -1112,7 +1167,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
 
     return {
       rows: rows.map(mapJobPlanRow),
-      total: countRows[0]?.total ?? 0,
+      total: Number(countRows[0]?.total ?? 0),
       summary: {
         totalHours: Number(summaryRows[0]?.totalHours ?? 0),
         pendingCount: Number(summaryRows[0]?.pendingCount ?? 0),
@@ -1155,6 +1210,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
       countdownParams,
       "jc",
       "p_scope",
+      true,
     );
     const countdownIdSql = params.countdownIds?.length
       ? `AND jc.id IN (${params.countdownIds.map(() => "?").join(", ")})`
@@ -1390,10 +1446,13 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
         `
           SELECT
             jc.id AS value,
+            mjt.is_teknis AS isTeknis,
+            jc.task_category AS taskCategory,
+            jc.work_description AS workDescription,
             CONCAT(
               COALESCE(c.unit_name, jc.car_id),
               ' · ',
-              COALESCE(mjt.job_name, mp.name_part, mp.panel_name, jc.section_name),
+              COALESCE(NULLIF(mjt.job_name, ''), jc.work_description, jc.id),
               ' · ',
               ROUND(GREATEST(COALESCE(jc.remaining_hours, 0) - COALESCE(planCapacity.reservedPlanHours, 0), 0), 2),
               'j'
@@ -1403,7 +1462,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
             jc.division_id AS divisionId,
             COALESCE(c.unit_name, jc.car_id) AS unitName,
             COALESCE(d.name, '-') AS divisionName,
-            COALESCE(mp.panel_name, mp.name_part, jc.section_name) AS panelName,
+            COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
             mjt.job_name AS jobName,
             cpa.kp_id AS kpId,
             kp.full_name AS kpName,
@@ -1458,6 +1517,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
             ${countdownIdSql}
           GROUP BY
             jc.id,
+            jc.task_category,
             jc.car_id,
             jc.panel_id,
             jc.division_id,
@@ -1466,9 +1526,11 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
             kp.full_name,
             mp.panel_name,
             mp.name_part,
-            jc.section_name,
+            jc.work_description,
+            jc.temuan_awal,
             d.name,
             mjt.job_name,
+            mjt.is_teknis,
             jc.status,
             jc.remaining_hours,
             jc.actual_progress_percent,
@@ -1535,6 +1597,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
         `
           SELECT
             mjt.id AS value,
+            mjt.is_teknis AS isTeknis,
             COALESCE(mjt.job_name, mjt.id) AS label,
             mjt.division_id AS divisionId,
             d.name AS divisionName,
@@ -1593,6 +1656,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
       countdowns: countdownRows.map((row) => ({
         value: row.value,
         label: row.label,
+        taskCategory: row.taskCategory ?? null,
         carId: row.carId,
         divisionId: row.divisionId,
         panelId: row.panelId ?? null,
@@ -1600,6 +1664,8 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
         divisionName: row.divisionName,
         panelName: row.panelName,
         jobName: row.jobName,
+        workDescription: row.workDescription ?? null,
+        isTechnical: row.isTeknis == null ? null : toBoolean(row.isTeknis),
         kpId: row.kpId ?? null,
         kpName: row.kpName ?? null,
         qaIds: row.qaIds ? row.qaIds.split("||").filter(Boolean) : [],
@@ -1640,6 +1706,8 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
         divisionParentName: row.divisionParentName,
         divisionParentCode: row.divisionParentCode,
         jobName: row.jobName,
+        workDescription: row.workDescription ?? null,
+        isTechnical: row.isTeknis == null ? null : toBoolean(row.isTeknis),
       })),
       statuses: [
         { value: "DRAFT", label: "DRAFT" },
@@ -1665,10 +1733,13 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
         `
           SELECT
             jc.id AS value,
+            mjt.is_teknis AS isTeknis,
+            jc.task_category AS taskCategory,
+            jc.work_description AS workDescription,
             CONCAT(
               COALESCE(c.unit_name, jc.car_id),
               ' · ',
-              COALESCE(mjt.job_name, mp.name_part, mp.panel_name, jc.section_name),
+              COALESCE(NULLIF(mjt.job_name, ''), jc.work_description, jc.id),
               ' · ',
               ROUND(COALESCE(jc.remaining_hours, 0), 2),
               'j'
@@ -1678,8 +1749,8 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
             jc.division_id AS divisionId,
             COALESCE(c.unit_name, jc.car_id) AS unitName,
             COALESCE(d.name, '-') AS divisionName,
-            COALESCE(mp.panel_name, mp.name_part, jc.section_name) AS panelName,
-            jc.section_name AS panelSectionName,
+            COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
+            mp.panel_name AS panelSectionName,
             mjt.job_name AS jobName,
             cpa.kp_id AS kpId,
             kp.full_name AS kpName,
@@ -1702,6 +1773,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
           WHERE jc.id IN (${params.countdownIds.map(() => "?").join(", ")})
           GROUP BY
             jc.id,
+            jc.task_category,
             jc.car_id,
             jc.panel_id,
             jc.division_id,
@@ -1709,8 +1781,10 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
             d.name,
             mp.panel_name,
             mp.name_part,
-            jc.section_name,
+            jc.work_description,
+            jc.temuan_awal,
             mjt.job_name,
+            mjt.is_teknis,
             cpa.kp_id,
             kp.full_name,
             jc.target_hours,
@@ -1749,6 +1823,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
       countdowns: new Map(countdownRows.map((row) => [row.value, {
         value: row.value,
         label: row.label,
+        taskCategory: row.taskCategory ?? null,
         carId: row.carId,
         panelId: row.panelId,
         divisionId: row.divisionId,
@@ -1757,6 +1832,8 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
         panelName: row.panelName ?? undefined,
         panelSectionName: (row as CountdownReferenceRow & { panelSectionName?: string | null }).panelSectionName ?? undefined,
         jobName: row.jobName ?? undefined,
+        workDescription: row.workDescription ?? null,
+        isTechnical: row.isTeknis == null ? null : toBoolean(row.isTeknis),
         kpId: row.kpId ?? undefined,
         kpName: row.kpName ?? undefined,
         qaIds: row.qaIds ? row.qaIds.split("||").filter(Boolean) : [],
@@ -1854,7 +1931,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
     }
 
     const countdownParams: unknown[] = [];
-    const scopeSql = buildScopeWhereClause(params.scope, params.employeeId, countdownParams, "jc", "p_scope");
+    const scopeSql = buildScopeWhereClause(params.scope, params.employeeId, countdownParams, "jc", "p_scope", true);
     const scopeJoin = scopeSql ? "LEFT JOIN sm_jobdesc_plan p_scope ON p_scope.core_id = jc.id" : "";
     const commonWhere = `
       COALESCE(jc.status, 'PLAN') NOT IN ('DONE', 'CANCEL', 'READY_QC', 'QC_READY', 'REJECTED')
@@ -1901,6 +1978,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
           panelScopeParams,
           "jc_panel",
           "p_scope_panel",
+          true,
         );
         // Panel visibility follows the car, not a previous job on that panel: a new panel must be
         // pickable before its first countdown exists. Scope stays on the countdown row of the car.
@@ -1961,13 +2039,16 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
         `
           SELECT
             jc.id AS value,
-            COALESCE(mjt.job_name, mp.name_part, mp.panel_name, jc.section_name) AS label,
+            mjt.is_teknis AS isTeknis,
+            jc.task_category AS taskCategory,
+            jc.work_description AS workDescription,
+            COALESCE(NULLIF(mjt.job_name, ''), jc.work_description, jc.id) AS label,
             jc.car_id AS carId,
             jc.panel_id AS panelId,
             jc.division_id AS divisionId,
             COALESCE(c.unit_name, jc.car_id) AS unitName,
             COALESCE(d.name, '-') AS divisionName,
-            COALESCE(mp.panel_name, mp.name_part, jc.section_name) AS panelName,
+            COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
             mjt.job_name AS jobName,
             cpa.kp_id AS kpId,
             kp.full_name AS kpName,
@@ -2008,6 +2089,7 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
             ${divisionSql}
           GROUP BY
             jc.id,
+            jc.task_category,
             jc.car_id,
             jc.panel_id,
             jc.division_id,
@@ -2016,9 +2098,11 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
             kp.full_name,
             mp.panel_name,
             mp.name_part,
-            jc.section_name,
+            jc.work_description,
+            jc.temuan_awal,
             d.name,
             mjt.job_name,
+            mjt.is_teknis,
             jc.status,
             jc.target_hours,
             jc.target_hours_initial,
@@ -2036,11 +2120,14 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
         label: row.label,
         carId: row.carId,
         divisionId: row.divisionId,
+        taskCategory: row.taskCategory ?? null,
         panelId: row.panelId ?? null,
         unitName: row.unitName,
         divisionName: row.divisionName,
         panelName: row.panelName,
         jobName: row.jobName,
+        workDescription: row.workDescription ?? null,
+        isTechnical: row.isTeknis == null ? null : toBoolean(row.isTeknis),
         kpId: row.kpId ?? null,
         kpName: row.kpName ?? null,
         qaIds: row.qaIds ? row.qaIds.split("||").filter(Boolean) : [],
@@ -2166,37 +2253,62 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
 
     try {
       await connection.beginTransaction();
+      let carId = input.carId?.trim() || null;
+      if (!input.isNonTechnicalJob && (!carId || !input.panelId)) {
+        throw new Error("ADDITIONAL_REFERENCE_INCOMPLETE");
+      }
       if (!await hasScopeAccess(connection, params.scope, params.employeeId, {
-        carId: input.carId,
+        carId,
         divisionId: input.divisionId,
+        assignedUserId: input.isNonTechnicalJob ? input.picPlan : null,
       })) {
         throw new Error("SCOPE_FORBIDDEN");
       }
-      await assertUnitAcceptsNewWork(connection, input.carId);
+      if (input.isNonTechnicalJob) {
+        const [workers] = await connection.query<RowDataPacket[]>(
+          `SELECT selected_division.id AS divisionId FROM sm_divisi selected_division
+            JOIN sm_employee e ON e.division_id = selected_division.id
+            WHERE selected_division.id = ? AND e.employee_id = ? AND e.is_active = 1 FOR UPDATE`,
+          [input.divisionId, input.picPlan ?? null],
+        );
+        if (workers.length !== 1) throw new Error("ADDITIONAL_REFERENCE_INCOMPLETE");
+        carId ??= await resolveWorkshop(connection);
+      }
+      if (!carId) throw new Error("ADDITIONAL_REFERENCE_INCOMPLETE");
+      await assertUnitAcceptsNewWork(connection, carId);
+      if (input.isNonTechnicalJob && input.jobTypeId) {
+        await resolveOrCreateJobType(connection, input.divisionId, input.jobTypeId, null, true);
+        if (!await checkAllowedJobTypeForDivision(connection, input.jobTypeId, input.divisionId)) {
+          throw new Error("ADDITIONAL_REFERENCE_INCOMPLETE");
+        }
+      }
       const resolvedJobType = await resolveOrCreateJobType(
         connection,
         input.divisionId,
-        input.jobTypeId,
-        input.jobTypeName,
+        input.isNonTechnicalJob ? null : input.jobTypeId,
+        input.isNonTechnicalJob ? "Aktivitas non-produksi" : input.jobTypeName,
         input.isNonTechnicalJob,
       );
 
       const additional = await getAdditionalContext(
         connection,
-        input.carId,
+        carId,
         input.divisionId,
         input.panelId,
         resolvedJobType.jobTypeId,
+        input.isNonTechnicalJob,
       );
       if (!additional || !additional.divisionId) {
         throw new Error("ADDITIONAL_REFERENCE_INCOMPLETE");
       }
       const divisionId = additional.divisionId;
 
-      const existing = await findOpenAdditionalCountdown(connection, {
+      const existing = input.isNonTechnicalJob ? await findOpenNontechnicalCountdown(connection, {
+        ...input, carId: additional.carId, divisionId, jobTypeId: additional.jobTypeId,
+      }) : await findOpenAdditionalCountdown(connection, {
         carId: additional.carId,
         divisionId,
-        panelId: additional.panelId,
+        panelId: additional.panelId!,
         jobTypeId: additional.jobTypeId,
       });
       if (existing) {
@@ -2214,14 +2326,14 @@ export class MySqlJobPlanRepository implements JobPlanRepository {
         divisionId,
         panelId: additional.panelId,
         taskCategory: "ADDITIONAL",
-        sectionName: input.jobDescription.trim() || `${additional.panelName ?? "Panel"} · ${additional.jobName ?? "Tambahan"}`,
+        sectionName: input.jobDescription.trim(),
         jobTypeId: additional.jobTypeId,
         targetHoursInitial: input.targetHours,
         picPlan: input.picPlan ?? null,
         requiredGrade: input.requiredGrade ?? null,
         startDate: input.taskDate,
         deadlineDate: input.deadlineDate,
-        initialFinding: input.initialFinding ?? null,
+        initialFinding: input.isNonTechnicalJob ? input.panelCustomNote ?? null : input.initialFinding ?? null,
         refTaskId: null,
         note: input.note ?? null,
       });

@@ -286,8 +286,8 @@ export function approveWo(woId: string, input?: WoApproveRequest) {
   return mutateWo(`/api/wo/${woId}/approve`, input);
 }
 
-export function markWoDone(woId: string) {
-  return mutateWo(`/api/wo/${woId}/done`);
+export function markWoDone(woId: string, input: { operationKey: string; expectedDocumentVersion: number }) {
+  return mutateWo(`/api/wo/${woId}/done`, input);
 }
 
 export function rejectWo(woId: string, input: WoRejectRequest) {

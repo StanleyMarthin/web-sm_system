@@ -4,11 +4,15 @@ import { AllCommunityModule, ModuleRegistry, type ColDef, type GridApi } from "a
 import { AgGridReact, type AgGridReactProps } from "ag-grid-react";
 import type { ReactNode, Ref } from "react";
 import { useEffect, useMemo, useRef } from "react";
+import { positionSpreadsheetFilterPopup, spreadsheetColumn, spreadsheetColumns, type SpreadsheetFilterValues } from "./spreadsheet-filter";
 import { getAgGridClipboardData } from "./ag-grid-clipboard";
+import type { SpreadsheetRowsController } from "./complete-grid-rows";
 
 ModuleRegistry.registerModules([AllCommunityModule]);
 
-export function SmsAgGridCore<TRow>({ onGridReady, ...props }: AgGridReactProps<TRow> & { ref?: Ref<AgGridReact<TRow>> }) {
+export function SmsAgGridCore<TRow>({ onGridReady, defaultColDef, columnDefs, getFilterValues, filterRows, popupParent, ...props }: AgGridReactProps<TRow> & { ref?: Ref<AgGridReact<TRow>>; getFilterValues?: SpreadsheetFilterValues; filterRows?: SpreadsheetRowsController }) {
+  const spreadsheetDefault = useMemo(() => defaultColDef ? spreadsheetColumn(defaultColDef, undefined, getFilterValues, filterRows) : undefined, [defaultColDef, getFilterValues, filterRows]);
+  const spreadsheetDefs = useMemo(() => spreadsheetColumns(columnDefs, defaultColDef?.filter, getFilterValues, filterRows), [columnDefs, defaultColDef, getFilterValues, filterRows]);
   const api = useRef<GridApi<TRow> | null>(null);
   const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -33,9 +37,16 @@ export function SmsAgGridCore<TRow>({ onGridReady, ...props }: AgGridReactProps<
   return <div ref={root} className="contents">
     <AgGridReact<TRow>
       {...props}
+      defaultColDef={spreadsheetDefault}
+      columnDefs={spreadsheetDefs}
+      popupParent={popupParent ?? (typeof document === "undefined" ? undefined : document.body)}
+      postProcessPopup={(params) => { positionSpreadsheetFilterPopup(params.ePopup); props.postProcessPopup?.(params); }}
+      theme={props.theme ?? "legacy"}
+      localeText={{ ariaFilterMenuOpen: "Buka filter", ariaLabelColumnFilter: "Filter kolom", ...props.localeText }}
       enableCellTextSelection={props.enableCellTextSelection ?? true}
       ensureDomOrder={props.ensureDomOrder ?? true}
       onGridReady={(event) => { api.current = event.api; onGridReady?.(event); }}
+      onFilterChanged={(event) => { filterRows?.filterChanged(Object.keys(event.api.getFilterModel()).length > 0); props.onFilterChanged?.(event); }}
       onRowClicked={(event) => { if (!window.getSelection()?.toString()) props.onRowClicked?.(event); }}
     />
   </div>;
@@ -56,6 +67,8 @@ export interface SmsAgGridProps<TRow> extends Omit<AgGridReactProps<TRow>, "defa
   headerHeight?: number;
   popupParent?: HTMLElement;
   emptyMessage?: string;
+  getFilterValues?: SpreadsheetFilterValues;
+  filterRows?: SpreadsheetRowsController;
   children?: ReactNode;
 }
 
@@ -70,10 +83,6 @@ export function SmsAgGrid<TRow>({
   children,
   ...props
 }: SmsAgGridProps<TRow>) {
-  const resolvedPopupParent = useMemo(
-    () => popupParent ?? (typeof document === "undefined" ? undefined : document.body),
-    [popupParent],
-  );
   const resolvedDefaultColDef = useMemo<ColDef<TRow>>(
     () => ({
       resizable: true,
@@ -93,7 +102,7 @@ export function SmsAgGrid<TRow>({
         defaultColDef={resolvedDefaultColDef}
         rowHeight={rowHeight}
         headerHeight={headerHeight}
-        popupParent={resolvedPopupParent}
+        popupParent={popupParent}
         suppressMovableColumns={props.suppressMovableColumns ?? true}
         stopEditingWhenCellsLoseFocus={props.stopEditingWhenCellsLoseFocus ?? true}
         overlayNoRowsTemplate={`<span class="text-muted-foreground">${emptyMessage}</span>`}

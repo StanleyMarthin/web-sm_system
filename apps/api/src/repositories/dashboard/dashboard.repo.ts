@@ -11,7 +11,7 @@ import type {
   DashboardUrgentIssueItem,
 } from "@smsystem/contracts/dashboard";
 import type { Pool, RowDataPacket } from "mysql2/promise";
-import { getApiEnv } from "@/config/env";
+import { getApiEnv, type ApiEnv } from "@/config/env";
 import { qualifyTable } from "@/db/identifier";
 import { getMySqlPool } from "@/db/mysql";
 import {
@@ -234,14 +234,15 @@ export function buildDivisionAggregateSourceSql(countdown: string, divisionSumma
 
 export class MySqlDashboardRepository implements DashboardRepository {
   private readonly pool: Pool;
-  private readonly env = getApiEnv();
+  private readonly env: ApiEnv;
   private readonly monitoringRepository: MonitoringRepository;
   private readonly weeklyPlanningTempStore: WeeklyPlanningTempStore;
 
-  constructor() {
-    this.pool = getMySqlPool(this.env);
-    this.monitoringRepository = new MySqlMonitoringRepository();
-    this.weeklyPlanningTempStore = new RedisWeeklyPlanningTempStore();
+  constructor(pool?: Pool, env: ApiEnv = getApiEnv(), monitoringRepository?: MonitoringRepository, weeklyPlanningTempStore?: WeeklyPlanningTempStore) {
+    this.env = env;
+    this.pool = pool ?? getMySqlPool(this.env);
+    this.monitoringRepository = monitoringRepository ?? new MySqlMonitoringRepository();
+    this.weeklyPlanningTempStore = weeklyPlanningTempStore ?? new RedisWeeklyPlanningTempStore();
   }
 
   private get tables() {
@@ -249,6 +250,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
       assignments: qualifyTable(this.env.CORE_DB_NAME, "car_project_assignment"),
       cars: qualifyTable(this.env.CORE_DB_NAME, "cars"),
       countdown: qualifyTable(this.env.CORE_DB_NAME, "sm_jobdesc_countdown"),
+      masterPanels: qualifyTable(this.env.CORE_DB_NAME, "master_panels"),
       divisions: qualifyTable(this.env.CORE_DB_NAME, "sm_divisi"),
       issues: qualifyTable(this.env.CORE_DB_NAME, "sm_issue_log"),
       ledger: qualifyTable(this.env.CORE_DB_NAME, "sm_work_ledger"),
@@ -270,7 +272,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
       division: "cd.division_id",
     });
 
-    const unitWhere = ["COALESCE(UPPER(cd.status), 'PLAN') <> 'DONE'"];
+    const unitWhere = ["COALESCE(UPPER(cd.status), 'PLAN') <> 'DONE'", "c.unit_type = 'PHYSICAL'"];
     if (unitScope) {
       unitWhere.push(unitScope);
     }
@@ -483,6 +485,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
       "cd.deadline_date IS NOT NULL",
       "cd.deadline_date < ?",
       "COALESCE(UPPER(cd.status), 'PLAN') <> 'DONE'",
+      "c.unit_type = 'PHYSICAL'",
     ];
     if (scopeClause) {
       whereClauses.push(scopeClause);
@@ -503,13 +506,14 @@ export class MySqlDashboardRepository implements DashboardRepository {
           cd.car_id AS carId,
           c.unit_name AS unitName,
           d.name AS divisionName,
-          COALESCE(NULLIF(TRIM(cd.section_name), ''), '-') AS panelName,
+          COALESCE(NULLIF(TRIM(mp.name_part), ''), NULLIF(TRIM(mp.panel_name), ''), '-') AS panelName,
           DATE_FORMAT(cd.deadline_date, '%Y-%m-%d') AS deadlineDate,
           GREATEST(DATEDIFF(?, cd.deadline_date), 0) AS overdueDays,
           ROUND(COALESCE(cd.remaining_hours, 0), 2) AS remainingHours
         FROM ${this.tables.countdown} cd
         JOIN ${this.tables.cars} c ON c.id = cd.car_id
         LEFT JOIN ${this.tables.divisions} d ON d.id = cd.division_id
+        LEFT JOIN ${this.tables.masterPanels} mp ON mp.id = cd.panel_id
         WHERE ${whereClauses.join(" AND ")}
         ORDER BY overdueDays DESC, remainingHours DESC, cd.deadline_date ASC
         LIMIT 5
@@ -631,7 +635,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
 
       let empCarCond = "";
       if (params.unitId) {
-        empCarCond = "AND wl.car_id = ?";
+        empCarCond = "wl.car_id = ?";
         empQueryParams.push(params.unitId);
       }
 
@@ -718,7 +722,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
 
       let carCond = "";
       if (params.unitId) {
-        carCond = "AND wl.car_id = ?";
+        carCond = "wl.car_id = ?";
         queryParams.push(params.unitId);
       }
 
@@ -728,7 +732,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
         car: "wl.car_id",
       });
 
-      const whereClauses = [dateCond];
+      const whereClauses = [dateCond, "c.unit_type = 'PHYSICAL'"];
       if (carCond) whereClauses.push(carCond);
       if (scopeClause) {
         whereClauses.push(scopeClause);
@@ -823,7 +827,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
       division: "source.divisionId",
     });
 
-    const whereClauses = ["COALESCE(source.plannedPanels, 0) > 0"];
+    const whereClauses = ["COALESCE(source.plannedPanels, 0) > 0", "c.unit_type = 'PHYSICAL'"];
     if (scopeClause) {
       whereClauses.push(scopeClause);
     }
@@ -847,6 +851,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
           SUM(COALESCE(source.plannedPanels, 0)) AS plannedPanels,
           ROUND(SUM(COALESCE(source.actualHours, 0)), 2) AS actualHours
         FROM (${buildDivisionAggregateSourceSql(this.tables.countdown, this.tables.divisionSummary)}) source
+        JOIN ${this.tables.cars} c ON c.id = source.carId
         LEFT JOIN ${this.tables.divisions} d ON d.id = source.divisionId
         WHERE ${whereClauses.join(" AND ")}
         GROUP BY source.divisionId, d.name
@@ -906,7 +911,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
 
         if (params.scope.divisionIds.length > 0) {
           scopeClauses.push(
-            `req.division_id IN (${params.scope.divisionIds.map(() => "?").join(", ")})`,
+            `COALESCE(h.request_division_id, req.division_id) IN (${params.scope.divisionIds.map(() => "?").join(", ")})`,
           );
           queryParams.push(...params.scope.divisionIds);
         }
@@ -939,6 +944,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
       const whereClauses = [
         "COALESCE(h.acc_tracking, 'PENDING_ADV') <> 'APPROVED'",
         "COALESCE(h.status, 'OPEN') NOT IN ('REJECTED', 'CANCELLED')",
+        "h.submitted_by IS NOT NULL",
       ];
       if (scopeClauses.length > 0) {
         whereClauses.push(`(${scopeClauses.join(" OR ")})`);
@@ -946,6 +952,10 @@ export class MySqlDashboardRepository implements DashboardRepository {
       if (params.unitId) {
         whereClauses.push("h.car_id = ?");
         queryParams.push(params.unitId);
+      }
+      if (params.divisionId) {
+        whereClauses.push("COALESCE(h.request_division_id, req.division_id) = ?");
+        queryParams.push(Number(params.divisionId));
       }
 
       const [rows] = await this.pool.query<CountRow[]>(
@@ -977,7 +987,7 @@ export class MySqlDashboardRepository implements DashboardRepository {
 
         if (params.scope.divisionIds.length > 0) {
           scopeClauses.push(
-            `req.division_id IN (${params.scope.divisionIds.map(() => "?").join(", ")})`,
+            `COALESCE(w.request_division_id, req.division_id) IN (${params.scope.divisionIds.map(() => "?").join(", ")})`,
           );
           queryParams.push(...params.scope.divisionIds);
         }
@@ -1009,7 +1019,8 @@ export class MySqlDashboardRepository implements DashboardRepository {
 
       const whereClauses = [
         "COALESCE(w.acc_tracking, 'PENDING_ADV') <> 'APPROVED'",
-        "COALESCE(w.status, 'OPEN') NOT IN ('CANCELLED')",
+        "COALESCE(w.status, 'OPEN') NOT IN ('REJECTED', 'CANCELLED')",
+        "w.submitted_by IS NOT NULL",
       ];
       if (scopeClauses.length > 0) {
         whereClauses.push(`(${scopeClauses.join(" OR ")})`);
@@ -1017,6 +1028,10 @@ export class MySqlDashboardRepository implements DashboardRepository {
       if (params.unitId) {
         whereClauses.push("w.car_id = ?");
         queryParams.push(params.unitId);
+      }
+      if (params.divisionId) {
+        whereClauses.push("COALESCE(w.request_division_id, req.division_id) = ?");
+        queryParams.push(Number(params.divisionId));
       }
 
       const [rows] = await this.pool.query<CountRow[]>(

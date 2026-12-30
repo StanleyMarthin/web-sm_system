@@ -8,7 +8,7 @@ export const catalogComponentCodeSchema = z.enum([
   "INTERIOR",
 ]);
 
-export const availabilityStatusSchema = z.enum(["UNKNOWN", "AVAILABLE", "NOT_AVAILABLE"]);
+export const availabilityStatusSchema = z.enum(["UNKNOWN", "AVAILABLE", "NOT_AVAILABLE", "INSTALLED", "REMOVED", "STORED"]);
 export const conditionStatusSchema = z.enum(["UNKNOWN", "GOOD", "RESTORE", "NOT_USABLE"]);
 export const catalogActionTypeSchema = z.enum(["UNDECIDED", "NO_ACTION", "JOBDESC", "JOBDESC_ORDER"]);
 export const taskCategorySchema = z.enum(["MAIN", "ADDITIONAL"]);
@@ -123,6 +123,19 @@ export const catalogOverviewSchema = z.object({
   panels: z.array(catalogPanelSummarySchema),
 });
 
+export const catalogSurveyRowSchema = z.object({
+  id: z.string(),
+  catalogItemId: z.number().int().positive().nullable(),
+  masterPanelId: z.number().int().positive().nullable(),
+  componentName: z.string(),
+  panelName: z.string(),
+  itemName: z.string(),
+  partNumber: z.string().nullable(),
+  notes: z.string().nullable(),
+  photos: z.array(z.object({ url: z.string(), caption: z.string().nullable() })),
+});
+export type CatalogSurveyRow = z.infer<typeof catalogSurveyRowSchema>;
+
 export const catalogWorkspaceSchema = z.object({
   carId: z.string(),
   panel: catalogPanelSchema,
@@ -202,12 +215,14 @@ export const catalogPanelImageRequestSchema = catalogMediaRequestSchema.extend({
 });
 
 export const createAdditionalCatalogItemRequestSchema = z.object({
+  operationKey:z.string().trim().min(1).max(100).optional(),
+  businessEventKey:z.string().trim().min(1).max(160).optional(),
   componentName: nullableText(100),
   panelName: nullableText(150),
   itemName: z.string().trim().min(1).max(150),
   partNumber: nullableText(100),
   deskription: z.string().trim().max(2_000).nullable().optional().default(null),
-});
+}).refine(input=>Boolean(input.operationKey)===Boolean(input.businessEventKey),"Identitas pengiriman harus lengkap.");
 
 export const panelJobdescInputSchema = z.object({
   divisionId: z.number().int().positive(),

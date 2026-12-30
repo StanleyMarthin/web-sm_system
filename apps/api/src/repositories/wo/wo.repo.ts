@@ -1,7 +1,9 @@
+import { currentBusinessActor } from "@/services/rbac/business-role";
 import { randomUUID } from "node:crypto";
 import type { AuthScope } from "@smsystem/contracts/auth";
 import type {
   WoApproveRequest,
+  WoCommandIdentity,
   WoCreateRequest,
   WoGridQuery,
   WoGridReference,
@@ -13,6 +15,10 @@ import type {
 import { permissionCodes } from "@smsystem/permissions";
 import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { getMySqlPool } from "@/db/mysql";
+import type { ApprovalActor, ApprovalPolicy, ApprovalSubjectAdapter } from "@/services/approval/approval.service";
+import { getApiEnv } from "@/config/env";
+import { documentHash, runBusinessTransaction, type TransactionEnv } from "@/services/transactions/business-transaction";
+import { formatQuantity, parseQuantity } from "@/services/transactions/decimal";
 
 const WO_KD_STATUSES = new Set<WoStatus | string>([
   "OPEN",
@@ -37,6 +43,7 @@ interface WoMutationParams extends ScopeParams {
 }
 
 interface WoRow extends RowDataPacket {
+  documentVersion: number;
   woId: string;
   woNumber: string;
   carId: string | null;
@@ -166,6 +173,7 @@ function mapWoRow(row: WoRow): WoRecord {
 
   return {
     woId: row.woId,
+    documentVersion: Number(row.documentVersion),
     woNumber: row.woNumber,
     carId: row.carId,
     unitName: row.unitName ?? "-",
@@ -209,6 +217,7 @@ function buildWoSelectSql(): string {
   return `
     SELECT
       w.id AS woId,
+      w.document_version AS documentVersion,
       w.wo_number AS woNumber,
       w.car_id AS carId,
       COALESCE(c.unit_name, w.car_id) AS unitName,
@@ -513,8 +522,9 @@ export interface WoRepository {
   create(
     params: { actorId: string; fromDivisionId: number },
     input: WoCreateRequest,
-  ): Promise<{ woId: string }>;
-  update(woId: string, input: WoCreateRequest): Promise<{ woId: string }>;
+  ): Promise<{ woId: string; woIds?: string[] }>;
+  update(woId: string, input: WoCreateRequest, actor?: ApprovalActor): Promise<{ woId: string; woIds?: string[] }>;
+  markDone?(woId: string, identity: WoCommandIdentity, actor: ApprovalActor): Promise<void>;
   findById(params: WoMutationParams): Promise<WoRecord | null>;
   updateStatus(
     woId: string,
@@ -531,11 +541,22 @@ export interface WoRepository {
       input: WoApproveRequest;
     },
   ): Promise<{ status: WoStatus; linkedCountdownId: string | null } | null>;
+  getApprovalAdapter?(): ApprovalSubjectAdapter;
   findLinkedCountdowns(woId: string): Promise<WoLinkedCountdown[]>;
 }
 
 export class MySqlWoRepository implements WoRepository {
-  constructor(private readonly poolFactory: () => Pool = getMySqlPool) {}
+  constructor(private readonly poolFactory: () => Pool = getMySqlPool, private readonly transactionEnv?: TransactionEnv) {}
+
+  private command<T>(actorId: string, input: WoCommandIdentity, type: string, request: unknown,
+    action: (connection: PoolConnection) => Promise<T>, eventKey?: string): Promise<T> {
+    if (!input.operationKey) throw new Error("WO_COMMAND_IDENTITY_REQUIRED");
+    const businessEventKey = eventKey ?? `wo:create:${actorId}:${input.operationKey}`;
+    if (input.businessEventKey && input.businessEventKey !== businessEventKey) throw new Error("OPERATION_CONFLICT");
+    return runBusinessTransaction(this.poolFactory(), this.transactionEnv ?? getApiEnv(), {
+      operationKey: input.operationKey, businessEventKey, operationType: type, actorId, request,
+    }, action);
+  }
 
   private async runListQuery(
     params: ScopeParams,
@@ -798,13 +819,9 @@ export class MySqlWoRepository implements WoRepository {
   async create(
     params: { actorId: string; fromDivisionId: number },
     input: WoCreateRequest,
-  ): Promise<{ woId: string }> {
-    const pool = this.poolFactory();
-    const connection = await pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
-
+  ): Promise<{ woId: string; woIds?: string[] }> {
+    const { operationKey: _operationKey, businessEventKey: _businessEventKey, ...document } = input;
+    return this.command(params.actorId, input, "wo.create", { document: JSON.parse(JSON.stringify(document)), fromDivisionId: params.fromDivisionId }, async connection => {
       let masterPanelSnapshot: MasterPanelSnapshotRow | null = null;
       if (input.masterPanelId !== undefined && input.masterPanelId !== null) {
         const [masterPanelRows] = (await connection.query(
@@ -842,28 +859,27 @@ export class MySqlWoRepository implements WoRepository {
               },
             ];
 
+      if (createItems.some(item => item.addPanelToMaster)) throw new Error("WO_MASTER_PANEL_CREATE_DISABLED");
+
       const createdIds: string[] = [];
 
       for (const item of createItems) {
         const woId = randomUUID();
-        const [sequenceRows] = (await connection.query(
-          `
-            SELECT COUNT(*) AS total
-            FROM sm_jobdesc_wo
-            WHERE MONTH(request_date) = MONTH(?)
-              AND YEAR(request_date) = YEAR(?)
-          `,
-          [input.requestDate, input.requestDate],
-        )) as [CountRow[], unknown];
-        const sequence = String(
-          toNumber(sequenceRows[0]?.total, 0) + 1,
-        ).padStart(3, "0");
         const requestDate = new Date(`${input.requestDate}T00:00:00.000Z`);
         const month = String(requestDate.getUTCMonth() + 1).padStart(2, "0");
         const year = String(requestDate.getUTCFullYear());
+        const sequenceKey = `WO:${year}-${month}`;
+        await connection.execute(`INSERT INTO sm_document_sequences(sequence_key,next_value)
+          SELECT ?,COALESCE(MAX(CAST(SUBSTRING_INDEX(SUBSTRING_INDEX(wo_number,'/',2),'/',-1) AS UNSIGNED)),0)+1
+          FROM sm_jobdesc_wo WHERE MONTH(request_date)=? AND YEAR(request_date)=?
+          ON DUPLICATE KEY UPDATE sequence_key=sequence_key`, [sequenceKey, Number(month), Number(year)]);
+        const [sequenceRows] = await connection.query<RowDataPacket[]>("SELECT next_value FROM sm_document_sequences WHERE sequence_key=? FOR UPDATE", [sequenceKey]);
+        const sequence = String(sequenceRows[0]!.next_value).padStart(3,"0");
+        await connection.execute("UPDATE sm_document_sequences SET next_value=next_value+1 WHERE sequence_key=?", [sequenceKey]);
         const woNumber = `WO/${sequence}/${month}/${year}`;
 
         const panelDisplay =
+          item.sectionName?.trim() ||
           item.panelName?.trim() ||
           input.panelName?.trim() ||
           masterPanelSnapshot?.panelName ||
@@ -893,8 +909,9 @@ export class MySqlWoRepository implements WoRepository {
               notes,
               issue_note,
               media_url,
-              media_type
-            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'PENDING_TARGET_KD_APPROVAL', 0, ?, ?, ?, ?)
+              media_type,
+              created_by
+            ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, 'PENDING_TARGET_KD_APPROVAL', 0, ?, ?, ?, ?, ?)
           `,
           [
             woId,
@@ -912,33 +929,30 @@ export class MySqlWoRepository implements WoRepository {
             item.issueNote ?? input.issueNote ?? null,
             item.mediaUrl ?? input.mediaUrl ?? null,
             item.mediaType ?? input.mediaType ?? null,
+            params.actorId,
           ],
         );
 
         createdIds.push(woId);
       }
 
-      await connection.commit();
-      return { woId: createdIds[0] || randomUUID() };
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+      return { woId: createdIds[0]!, woIds: createdIds };
+    });
   }
 
-  async update(
-    woId: string,
-    input: WoCreateRequest,
-  ): Promise<{ woId: string }> {
+  async update(woId: string, input: WoCreateRequest, actor?: ApprovalActor): Promise<{ woId: string }> {
+    if (!actor || !input.expectedDocumentVersion) throw new Error("WO_COMMAND_IDENTITY_REQUIRED");
     const item = input.items?.[0];
-    const panelName =
-      item?.panelName?.trim() || input.panelName?.trim() || null;
+    const panelName = item?.panelName?.trim() || input.panelName?.trim() || null;
     if (!panelName) throw new Error("WO_PANEL_REQUIRED");
-
-    const pool = this.poolFactory();
-    const [result] = await pool.execute(
+    const { operationKey: _operationKey, businessEventKey: _businessEventKey, ...document } = input;
+    return this.command(actor.employeeId, input, "wo.update", { woId, document: JSON.parse(JSON.stringify(document)) }, async connection => {
+      await this.getApprovalAdapter().lock(connection, { subjectType: "WO", subjectId: woId }, actor);
+      if (input.masterPanelId !== null && input.masterPanelId !== undefined) {
+        const [panels] = await connection.query<RowDataPacket[]>("SELECT id FROM master_panels WHERE id=? AND car_id=? FOR UPDATE", [input.masterPanelId,input.carId]);
+        if (!panels.length) throw new Error("WO_MASTER_PANEL_NOT_FOUND");
+      }
+    const [result] = await connection.execute(
       `
         UPDATE sm_jobdesc_wo
         SET request_date = ?,
@@ -951,8 +965,10 @@ export class MySqlWoRepository implements WoRepository {
             notes = ?,
             issue_note = ?,
             media_url = ?,
-            media_type = ?
-        WHERE id = ?
+            media_type = ?,
+            master_panel_id = ?,
+            document_version = document_version + 1
+        WHERE id = ? AND document_version = ? AND status IN ('OPEN', 'SUBMITTED', 'PENDING_TARGET_KD_APPROVAL')
       `,
       [
         input.requestDate,
@@ -966,13 +982,27 @@ export class MySqlWoRepository implements WoRepository {
         item?.issueNote ?? input.issueNote ?? null,
         item?.mediaUrl ?? input.mediaUrl ?? null,
         item?.mediaType ?? input.mediaType ?? null,
+        input.masterPanelId ?? null,
         woId,
+        input.expectedDocumentVersion!,
       ],
     );
-    if ("affectedRows" in result && Number(result.affectedRows) === 0) {
-      throw new Error("WO_NOT_FOUND");
-    }
-    return { woId };
+      if ("affectedRows" in result && Number(result.affectedRows) === 0) throw new Error("WO_REVISION_REQUIRED");
+      return { woId };
+    }, `wo:update:${woId}:${input.expectedDocumentVersion}`);
+  }
+
+  async markDone(woId: string, input: WoCommandIdentity, actor: ApprovalActor): Promise<void> {
+    if (!input.expectedDocumentVersion) throw new Error("WO_COMMAND_IDENTITY_REQUIRED");
+    await this.command(actor.employeeId, input, "wo.done", { woId, version: input.expectedDocumentVersion }, async connection => {
+      const locked = await this.getApprovalAdapter().lock(connection, { subjectType: "WO", subjectId: woId }, actor);
+      if (locked.version !== input.expectedDocumentVersion) throw new Error("WO_REVISION_REQUIRED");
+      if ((locked.document as { status: string }).status !== "APPROVED") throw new Error("INVALID_STATUS_TRANSITION");
+      const [countdowns] = await connection.query<RowDataPacket[]>("SELECT id,status FROM sm_jobdesc_countdown WHERE ref_taks_id=? ORDER BY id FOR UPDATE", [woId]);
+      if (!countdowns.length || !countdowns.some(row => row.status === "DONE")) throw new Error("COUNTDOWN_NOT_DONE");
+      await connection.execute("UPDATE sm_jobdesc_wo SET status='DONE',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='APPROVED'", [woId]);
+      return { woId, status: "DONE" };
+    }, `wo:done:${woId}:${input.expectedDocumentVersion}`);
   }
 
   async findById(params: WoMutationParams): Promise<WoRecord | null> {
@@ -1010,232 +1040,114 @@ export class MySqlWoRepository implements WoRepository {
     }
   }
 
-  async updateStatus(
-    woId: string,
-    status: WoStatus,
-    input?: { actorId?: string; reason?: string | null },
-  ): Promise<void> {
-    const pool = this.poolFactory();
-
-    if (status === "APPROVED") {
-      await pool.execute(
-        `
-          UPDATE sm_jobdesc_wo
-          SET
-            status = 'APPROVED',
-            approval_date = CURRENT_TIMESTAMP,
-            approver_id = ?,
-            notes = COALESCE(?, notes)
-          WHERE id = ?
-        `,
-        [input?.actorId ?? null, input?.reason ?? null, woId],
-      );
-      return;
-    }
-
-    if (status === "REJECTED") {
-      await pool.execute(
-        `
-          UPDATE sm_jobdesc_wo
-          SET
-            status = 'REJECTED',
-            approver_id = ?,
-            notes = CASE
-              WHEN COALESCE(notes, '') = '' THEN ?
-              ELSE CONCAT(notes, ' | REJECT: ', ?)
-            END
-          WHERE id = ?
-        `,
-        [
-          input?.actorId ?? null,
-          input?.reason ?? null,
-          input?.reason ?? null,
-          woId,
-        ],
-      );
-      return;
-    }
-
-    await pool.execute(
-      `
-        UPDATE sm_jobdesc_wo
-        SET status = ?
-        WHERE id = ?
-      `,
-      [status, woId],
-    );
+  async updateStatus(_woId: string, _status: WoStatus, _input?: { actorId?: string; reason?: string | null }): Promise<void> {
+    throw new Error("WO_TYPED_APPROVAL_REQUIRED");
   }
 
   async approveStage(
-    params: WoMutationParams,
-    options: {
-      actorId: string;
-      actorDivisionId: number | null;
-      approvalRank: number | null;
-      permissions: string[];
-      input: WoApproveRequest;
-    },
+    _params: WoMutationParams,
+    _options: { actorId: string; actorDivisionId: number | null; approvalRank: number | null; permissions: string[]; input: WoApproveRequest },
   ): Promise<{ status: WoStatus; linkedCountdownId: string | null } | null> {
-    const pool = this.poolFactory();
-    const connection = await pool.getConnection();
+    throw new Error("WO_TYPED_APPROVAL_REQUIRED");
+  }
 
-    try {
-      await connection.beginTransaction();
-
-      const [rows] = (await connection.query(
-        `
-          ${buildWoSelectSql()}
-          WHERE w.id = ?
-          LIMIT 1
-        `,
-        [params.woId],
-      )) as [WoRow[], unknown];
-      const row = rows[0];
-      if (!row) {
-        await connection.rollback();
-        return null;
-      }
-
-      const canAccess = await assertScopeAccess(connection, {
-        employeeId: params.employeeId,
-        scope: params.scope,
-        carId: row.carId,
-        fromDivisionId: row.fromDivisionId,
-        toDivisionId: row.toDivisionId,
-      });
-      if (!canAccess) {
-        await connection.rollback();
-        return null;
-      }
-
-      const status = (row.status ?? "SUBMITTED") as WoStatus;
-      const notes = options.input.notes?.trim() || null;
-      const noteSql = notes
-        ? ", notes = CONCAT(COALESCE(notes,''), IF(notes IS NULL OR notes = '', '', ' | '), ?)"
-        : "";
-      const noteParams = notes ? [notes] : [];
-
-      if (WO_KD_STATUSES.has(status)) {
-        const canApproveKd =
-          options.permissions.includes(permissionCodes.woApprove) &&
-          row.toDivisionId !== null &&
-          (params.scope.canViewAllUnits ||
-            options.actorDivisionId === row.toDivisionId ||
-            params.scope.divisionIds.includes(row.toDivisionId) ||
-            params.scope.managedDivisionIds.includes(row.toDivisionId));
-        if (!canApproveKd) {
-          throw new Error("WO_APPROVAL_FORBIDDEN");
-        }
-        if (
-          !options.input.picId ||
-          !options.input.estimatedHours ||
-          options.input.estimatedHours <= 0
-        ) {
-          throw new Error("MISSING_KD_ASSIGNMENT");
-        }
-
-        const nextStatus = (await hasAdvisorForDivision(
-          connection,
-          row.toDivisionId,
-        ))
-          ? WO_ADVISOR_STATUS
-          : WO_KP_STATUS;
-
-        await connection.execute(
-          `
-            UPDATE sm_jobdesc_wo
-            SET
-              status = ?,
-              pic_id = ?,
-              estimated_hours = ?,
-              updated_at = CURRENT_TIMESTAMP
-              ${noteSql}
-            WHERE id = ?
-          `,
-          [
-            nextStatus,
-            options.input.picId,
-            options.input.estimatedHours,
-            ...noteParams,
-            params.woId,
-          ],
+  getApprovalAdapter(): ApprovalSubjectAdapter {
+    return {
+      lock: async (connection, reference, actor) => {
+        const [lockedRows] = await connection.query<RowDataPacket[]>(
+          "SELECT id, document_version, created_by FROM sm_jobdesc_wo WHERE id = ? FOR UPDATE", [reference.subjectId],
         );
-        await connection.commit();
-        return { status: nextStatus, linkedCountdownId: null };
-      }
-
-      if (status === WO_ADVISOR_STATUS) {
-        if (!options.permissions.includes(permissionCodes.woApproveAdvisor)) {
-          throw new Error("WO_APPROVAL_FORBIDDEN");
+        if (!lockedRows.length) throw new Error("WO_NOT_FOUND");
+        const [rows] = await connection.query<WoRow[]>(`${buildWoSelectSql()} WHERE w.id = ? LIMIT 1`, [reference.subjectId]);
+        const row = rows[0];
+        if (!row || !await assertScopeAccess(connection, { employeeId: actor.employeeId, scope: actor.scope,
+          carId: row.carId, fromDivisionId: row.fromDivisionId, toDivisionId: row.toDivisionId })) throw new Error("WO_APPROVAL_FORBIDDEN");
+        if (!lockedRows[0].created_by) throw new Error("APPROVAL_MAKER_REQUIRED");
+        return { version: Number(lockedRows[0].document_version), makerId: String(lockedRows[0].created_by),
+          document: { woId: row.woId, status: row.status, carId: row.carId, fromDivisionId: row.fromDivisionId, toDivisionId: row.toDivisionId,
+            masterPanelId: row.masterPanelId, panelName: row.panelName, jobDetail: row.jobDetail,
+            estimatedHours: row.estimatedHours === null ? null : String(row.estimatedHours), isPriority: Boolean(row.isPriority),
+            requestDate: row.requestDate, notes: row.notes, issueNote: row.issueNote, mediaUrl: row.mediaUrl, mediaType: row.mediaType } };
+      },
+      policy: async (connection, _reference, locked) => {
+        const row = locked.document as { carId: string; toDivisionId: number; status: string };
+        if (["APPROVED", "REJECTED", "DONE", "CLOSED"].includes(row.status)) throw new Error("INVALID_STATUS_TRANSITION");
+        const [actors] = await connection.query<RowDataPacket[]>(`SELECT DISTINCT e.employee_id AS employeeId,
+          e.division_id AS divisionId, rp.approval_rank AS approvalRank, p.permission_code AS permission,
+          sp.division_mode AS divisionMode, sp.division_ids_json AS divisionIds, sp.unit_mode AS unitMode, sp.unit_ids_json AS unitIds,
+          EXISTS(SELECT 1 FROM employee_managed_divisions md WHERE md.employee_id=e.employee_id AND md.division_id=?) AS managesTarget,
+          EXISTS(SELECT 1 FROM car_project_assignment ca WHERE ca.car_id=? AND ca.ended_at IS NULL AND ca.kp_id=e.employee_id) AS unitKp,
+          EXISTS(SELECT 1 FROM sys_role_permissions gp JOIN sys_permissions g ON g.id=gp.permission_id
+            WHERE gp.role_id=e.role_id AND g.permission_code=?) AS allUnits
+          FROM sm_employee e JOIN sys_role_permissions r ON r.role_id=e.role_id JOIN sys_permissions p ON p.id=r.permission_id
+          LEFT JOIN sys_role_profiles rp ON rp.role_id=e.role_id LEFT JOIN sys_role_scope_presets sp ON sp.role_id=e.role_id
+          WHERE COALESCE(e.is_active,1)=1 AND p.permission_code IN (?,?,?) ORDER BY e.employee_id,p.permission_code`,
+        [row.toDivisionId, row.carId, permissionCodes.viewAllUnits, permissionCodes.woApprove, permissionCodes.woApproveAdvisor, permissionCodes.woApprovePm]);
+        const array = (value: unknown): unknown[] => {
+          if (Array.isArray(value)) return value;
+          if (typeof value === "string") { try { const parsed: unknown = JSON.parse(value); return Array.isArray(parsed) ? parsed : []; } catch { return []; } }
+          return [];
+        };
+        const isGlobal = (a: RowDataPacket) => Number(a.allUnits)===1 || a.unitMode === "GLOBAL";
+        const kd = actors.filter(a => a.permission === permissionCodes.woApprove && (isGlobal(a) || Number(a.divisionId) === row.toDivisionId || Number(a.managesTarget)===1 || a.divisionMode === "GLOBAL" || array(a.divisionIds).map(Number).includes(row.toDivisionId)));
+        const kp = actors.filter(a => a.permission === permissionCodes.woApprove && Number(a.approvalRank) >= 3 && (isGlobal(a) || Number(a.unitKp)===1 || array(a.unitIds).includes(row.carId)));
+        const stages: ApprovalPolicy["stages"] = [{ code: "PENDING_TARGET_KD_APPROVAL", permission: permissionCodes.woApprove, roleIds: [], employeeIds: kd.map(a => String(a.employeeId)), requiredCount: 1 }];
+        if (await hasAdvisorForDivision(connection, row.toDivisionId)) stages.push({ code: WO_ADVISOR_STATUS, permission: permissionCodes.woApproveAdvisor, roleIds: [], employeeIds: actors.filter(a => a.permission === permissionCodes.woApproveAdvisor).map(a => String(a.employeeId)), requiredCount: 1 });
+        stages.push({ code: WO_KP_STATUS, permission: permissionCodes.woApprove, roleIds: [], employeeIds: kp.map(a => String(a.employeeId)), requiredCount: 1 },
+          { code: WO_PM_STATUS, permission: permissionCodes.woApprovePm, roleIds: [], employeeIds: actors.filter(a => a.permission === permissionCodes.woApprovePm).map(a => String(a.employeeId)), requiredCount: 1 });
+        const policy = { version: "wo-existing-policy-v1", makerChecker: true, stages };
+        if (stages.some(stage => !stage.employeeIds.length)) throw new Error("APPROVAL_POLICY_NOT_CONFIGURED");
+        return { ...policy, hash: documentHash(policy) };
+      },
+      authorizeDecision: async (connection, _reference, actor, stage) => {
+        const current = await currentBusinessActor(connection, this.transactionEnv ?? getApiEnv(), actor.employeeId);
+        if (!current.permissions.includes(stage.permission) || !stage.employeeIds.includes(actor.employeeId) && !stage.roleIds.includes(current.roleId)) throw new Error("APPROVAL_ACTOR_REVOKED");
+      },
+      prepareDecision: async (run, _actor, raw, decision) => {
+        const input = (raw ?? {}) as Partial<WoApproveRequest> & { reason?: string };
+        const data = { ...run.stageData };
+        if (decision !== "REJECTED" && !input.reason && run.policy.stages[run.stageIndex]?.code === "PENDING_TARGET_KD_APPROVAL") {
+          if (!input.picId || !input.estimatedHours || input.estimatedHours <= 0) throw new Error("MISSING_KD_ASSIGNMENT");
+          data.picId = input.picId;
         }
-        await connection.execute(
-          `
-            UPDATE sm_jobdesc_wo
-            SET
-              status = ?,
-              acc_tracking = 1,
-              estimated_hours = COALESCE(?, estimated_hours),
-              updated_at = CURRENT_TIMESTAMP
-              ${noteSql}
-            WHERE id = ?
-          `,
-          [
-            WO_KP_STATUS,
-            options.input.estimatedHours,
-            ...noteParams,
-            params.woId,
-          ],
-        );
-        await connection.commit();
-        return { status: WO_KP_STATUS, linkedCountdownId: null };
-      }
-
-      if (status === WO_KP_STATUS) {
-        const canApproveKp = options.permissions.includes(permissionCodes.woApprove)
-          && await canApproveKpForUnit(
-          connection,
-          {
-            employeeId: params.employeeId,
-            scope: params.scope,
-            carId: row.carId,
-          },
-          options.approvalRank,
-        );
-        if (!canApproveKp) {
-          throw new Error("WO_APPROVAL_FORBIDDEN");
+        if (input.estimatedHours !== undefined && input.estimatedHours !== null) {
+          if (input.estimatedHours > 72) throw new Error("MISSING_KD_ASSIGNMENT");
+          data.estimatedHours = formatQuantity(parseQuantity(String(input.estimatedHours)));
+          if (parseQuantity(String(data.estimatedHours)) <= 0n) throw new Error("MISSING_KD_ASSIGNMENT");
         }
-        await connection.execute(
-          `
-            UPDATE sm_jobdesc_wo
-            SET
-              status = ?,
-              estimated_hours = COALESCE(?, estimated_hours),
-              updated_at = CURRENT_TIMESTAMP
-              ${noteSql}
-            WHERE id = ?
-          `,
-          [
-            WO_PM_STATUS,
-            options.input.estimatedHours,
-            ...noteParams,
-            params.woId,
-          ],
-        );
-        await connection.commit();
-        return { status: WO_PM_STATUS, linkedCountdownId: null };
-      }
+        if (input.notes?.trim()) data.notes = [...(Array.isArray(data.notes) ? data.notes : []), input.notes.trim()];
+        if (input.reason?.trim()) data.rejectReason = input.reason.trim();
+        return data;
+      },
+      projectDocument: (document, data) => ({ ...(document as Record<string, unknown>), approvalAssignment: data }),
+      onFinal: (connection, reference, decision, actor, data) => this.applyFinalApproval(connection, reference.subjectId, decision, actor, data ?? {}),
+    };
+  }
 
-      if (status === WO_PM_STATUS) {
-        if (!options.permissions.includes(permissionCodes.woApprovePm)) {
-          throw new Error("WO_APPROVAL_FORBIDDEN");
-        }
-
-        const targetHours = Number(
-          options.input.estimatedHours ?? row.estimatedHours ?? 0,
+  async applyFinalApproval(connection: PoolConnection, woId: string, decision: "APPROVED" | "REJECTED", actor: ApprovalActor, stageData: Record<string, unknown>) {
+    const [rows] = await connection.query<WoRow[]>(`${buildWoSelectSql()} WHERE w.id = ? LIMIT 1`, [woId]);
+    const row = rows[0];
+    if (!row) throw new Error("WO_NOT_FOUND");
+    if (["APPROVED", "DONE", "CLOSED", "REJECTED"].includes(row.status ?? "")) throw new Error("INVALID_STATUS_TRANSITION");
+    const notes = [...(Array.isArray(stageData.notes) ? stageData.notes : []), ...(decision === "REJECTED" && typeof stageData.rejectReason === "string" ? [stageData.rejectReason] : [])].join(" | ") || null;
+    const noteSql = notes ? ", notes = CONCAT(COALESCE(notes,''), IF(notes IS NULL OR notes = '', '', ' | '), ?)" : "";
+    const noteParams = notes ? [notes] : [];
+    if (decision === "REJECTED") {
+      await connection.execute(`UPDATE sm_jobdesc_wo SET status='REJECTED',approver_id=?,updated_at=CURRENT_TIMESTAMP ${noteSql} WHERE id=?`, [actor.employeeId, ...noteParams, woId]);
+      return { status: "REJECTED", linkedCountdownId: null };
+    }
+    if (typeof stageData.picId !== "string" || !stageData.picId) throw new Error("MISSING_KD_ASSIGNMENT");
+    if (!actor.permissions.includes(permissionCodes.woApprovePm)) throw new Error("WO_APPROVAL_FORBIDDEN");
+    const [picRows] = await connection.query<RowDataPacket[]>("SELECT employee_id FROM sm_employee WHERE employee_id=? AND COALESCE(is_active,1)=1 FOR UPDATE", [stageData.picId]);
+    if (!picRows.length) throw new Error("MISSING_KD_ASSIGNMENT");
+        const rawHours = stageData.estimatedHours ?? row.estimatedHours;
+        const targetHours = formatQuantity(parseQuantity(String(rawHours)));
+        if (parseQuantity(targetHours) <= 0n) throw new Error("MISSING_KD_ASSIGNMENT");
+        if (!row.carId || row.toDivisionId === null) throw new Error("WO_PARENT_REQUIRED");
+        const [unitRows] = await connection.query<RowDataPacket[]>(
+          "SELECT id FROM cars WHERE id = ? FOR UPDATE", [row.carId],
         );
-        if (!Number.isFinite(targetHours) || targetHours <= 0) {
-          throw new Error("MISSING_KD_ASSIGNMENT");
-        }
+        if (!unitRows.length) throw new Error("WO_PARENT_REQUIRED");
 
         const [existingRows] = (await connection.query(
           `
@@ -1243,25 +1155,21 @@ export class MySqlWoRepository implements WoRepository {
             FROM sm_jobdesc_countdown
             WHERE ref_taks_id = ?
             ORDER BY created_at DESC
-            LIMIT 1
+            LIMIT 1 FOR UPDATE
           `,
-          [params.woId],
+          [woId],
         )) as [ExistingCountdownRow[], unknown];
         let linkedCountdownId = existingRows[0]?.coreId ?? null;
 
         if (!linkedCountdownId) {
-          const [panelRows] = (await connection.query(
-            `
-              SELECT id
-              FROM master_panels
-              WHERE name = ?
-                AND (car_id = ? OR car_id IS NULL)
-              ORDER BY CASE WHEN car_id = ? THEN 0 ELSE 1 END ASC
-              LIMIT 1
-            `,
-            [row.panelName ?? "", row.carId, row.carId],
-          )) as [Array<RowDataPacket & { id: number }>, unknown];
-          const panelId = panelRows[0]?.id ?? null;
+          let panelId = row.masterPanelId ?? null;
+          if (panelId !== null) {
+            const [panels] = await connection.query<RowDataPacket[]>(
+              "SELECT id FROM master_panels WHERE id = ? AND car_id = ? FOR UPDATE", [panelId, row.carId],
+            );
+            if (!panels.length) throw new Error("WO_MASTER_PANEL_NOT_FOUND");
+            panelId = Number(panels[0]!.id);
+          }
           linkedCountdownId = randomUUID();
           const sectionName = row.panelName
             ? `WO: ${row.panelName} - ${row.woNumber}`
@@ -1278,7 +1186,7 @@ export class MySqlWoRepository implements WoRepository {
                 task_category,
                 ref_taks_id,
                 panel_id,
-                section_name,
+                work_description,
                 target_hours_initial,
                 target_hours,
                 remaining_hours,
@@ -1294,7 +1202,7 @@ export class MySqlWoRepository implements WoRepository {
               linkedCountdownId,
               row.carId,
               row.toDivisionId,
-              params.woId,
+              woId,
               panelId,
               sectionName,
               targetHours,
@@ -1303,9 +1211,26 @@ export class MySqlWoRepository implements WoRepository {
               deadlineDate,
               row.issueNote,
               row.jobDetail,
-              options.actorId,
+              actor.employeeId,
             ],
           );
+
+          const [budgetRows] = await connection.query<RowDataPacket[]>(
+            "SELECT id FROM sm_unit_budgets WHERE car_id = ? AND division_id = ? LIMIT 2 FOR UPDATE",
+            [row.carId, row.toDivisionId],
+          );
+          if (budgetRows.length > 1) throw new Error("WO_BUDGET_AMBIGUOUS");
+          if (budgetRows[0]) {
+            await connection.execute(
+              "UPDATE sm_unit_budgets SET kd_allocated_hours = COALESCE(kd_allocated_hours, 0) + CAST(? AS DECIMAL(18,6)), updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+              [String(targetHours), budgetRows[0].id],
+            );
+          } else {
+            await connection.execute(
+              "INSERT INTO sm_unit_budgets (id, car_id, division_id, kd_allocated_hours) VALUES (?, ?, ?, CAST(? AS DECIMAL(18,6)))",
+              [randomUUID(), row.carId, row.toDivisionId, String(targetHours)],
+            );
+          }
         }
 
         await connection.execute(
@@ -1316,23 +1241,15 @@ export class MySqlWoRepository implements WoRepository {
               estimated_hours = ?,
               approval_date = CURRENT_TIMESTAMP,
               approver_id = ?,
+              pic_id = ?,
               updated_at = CURRENT_TIMESTAMP
               ${noteSql}
             WHERE id = ?
           `,
-          [targetHours, options.actorId, ...noteParams, params.woId],
+          [targetHours, actor.employeeId, stageData.picId, ...noteParams, woId],
         );
-        await connection.commit();
-        return { status: "APPROVED", linkedCountdownId };
-      }
 
-      throw new Error("INVALID_STATUS_TRANSITION");
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    return { status: "APPROVED", linkedCountdownId };
   }
 
   async findLinkedCountdowns(woId: string): Promise<WoLinkedCountdown[]> {

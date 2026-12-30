@@ -8,9 +8,10 @@ import { permissionCodes } from "@smsystem/permissions";
 import { Pencil, Plus, Search, Trash2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
-import { createUnit, deleteUnit, fetchUnitReferences, updateUnit } from "@/shared/api/units/units";
+import { useCallback, useEffect, useState } from "react";
+import { createUnit, deleteUnit, fetchUnitBoard, fetchUnitReferences, updateUnit } from "@/shared/api/units/units";
 import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
+import { gridPageParams, useCompleteGridRows } from "@/shared/datagrid/complete-grid-rows";
 import { useDataGridState } from "@/shared/datagrid/use-data-grid-state";
 import { useSweetAlert } from "@/shared/ui/sweet-alert";
 import {
@@ -71,7 +72,10 @@ function errorDetail(result: { message: string; errorCode?: string }): string {
   return `${result.message}${result.errorCode ? `\nKode: ${result.errorCode}` : ""}`;
 }
 
-export function UnitBoardShell({ rows, meta, state, user }: UnitBoardShellProps) {
+export function UnitBoardShell({ rows: pageRows, meta: pageMeta, state, user }: UnitBoardShellProps) {
+  const fetchPage = useCallback((page: number) => fetchUnitBoard("", gridPageParams(state, page)), [state]);
+  const complete = useCompleteGridRows({ rows: pageRows, meta: pageMeta, query: state, fetchPage, rowKey: "unitId" });
+  const { rows, meta } = complete;
   const router = useRouter();
   const sweetAlert = useSweetAlert();
   const gridState = useDataGridState(state);
@@ -105,7 +109,7 @@ export function UnitBoardShell({ rows, meta, state, user }: UnitBoardShellProps)
   }
 
   async function handleSubmit() {
-    if (!form.unitName.trim() || !form.kpId) return;
+    if (!form.unitName.trim() || form.unitType === "PHYSICAL" && !form.kpId) return;
     const resumeHeldUnit = form.status === "ON_PROGRESS" && rows.find((row) => row.unitId === form.unitId)?.status === "HOLD";
     setPending(true);
     const result = dialogMode === "create"
@@ -166,6 +170,7 @@ export function UnitBoardShell({ rows, meta, state, user }: UnitBoardShellProps)
       ),
     },
     { field: "plateNumber", headerName: "No. Rangka / VIN", minWidth: 170 },
+    { field: "unitType", headerName: "Jenis unit", minWidth: 140, valueFormatter: params => params.value === "VIRTUAL" ? "Virtual" : "Kendaraan fisik" },
     { field: "customerName", headerName: "Pemilik", minWidth: 170 },
     { field: "restorationType", headerName: "Restorasi", minWidth: 136, valueFormatter: (params) => params.value === "PARTIAL_RESTORATION" ? "Partial" : "Full" },
     { field: "kpName", headerName: "KP", minWidth: 150 },
@@ -209,10 +214,11 @@ export function UnitBoardShell({ rows, meta, state, user }: UnitBoardShellProps)
         <div className="flex flex-wrap items-center gap-2">
           <label className="relative block"><span className="sr-only">Cari unit</span><Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" /><input value={searchInput} onChange={(event) => setSearchInput(event.target.value)} placeholder="Cari unit, pemilik, atau nomor rangka" className="h-8 w-60 border border-border bg-background pl-8 pr-3 text-[12px] text-foreground outline-none focus:border-primary/55" /></label>
           <select aria-label="Filter status unit" value={activeStatusFilterValue(state)} onChange={(event) => gridState.setFilter("status", event.target.value)} className="h-8 border border-border bg-background px-2 text-[12px] text-foreground outline-none focus:border-primary/55 dark:[color-scheme:dark]"><option value="">Semua status</option><option value="PLAN">Rencana</option><option value="ON_PROGRESS">Sedang dikerjakan</option><option value="HOLD">Ditahan</option><option value="DONE">Sudah diserahkan</option></select>
+          {canManageUnits ? <select aria-label="Filter jenis unit" value={state.filters.find(filter => filter.field === "unitType")?.value ?? "PHYSICAL"} onChange={event => gridState.setFilter("unitType", event.target.value)} className="h-8 border border-border bg-background px-2 text-[12px] text-foreground outline-none focus:border-primary/55 dark:[color-scheme:dark]"><option value="PHYSICAL">Kendaraan fisik</option><option value="VIRTUAL">Unit virtual</option></select> : null}
           {canManageUnits ? <button type="button" onClick={() => void prepareDialog("create")} className="inline-flex h-8 items-center gap-1.5 border border-primary/40 bg-primary/10 px-3 text-[12px] font-medium text-app-accent-ink hover:bg-primary/20"><Plus className="h-3.5 w-3.5" />Tambah Unit</button> : null}
         </div>
       </div>
-      <SmsAgGrid<UnitBoardRow> heightClassName="h-[calc(100svh-246px)] min-h-[28rem]" rowData={rows} columnDefs={columns} quickFilterText={searchInput} getRowId={(params) => params.data.unitId} defaultColDef={{ floatingFilter: true, filter: "agTextColumnFilter", filterParams: { trimInput: true, debounceMs: 150 } }} onRowClicked={(event) => {
+      <SmsAgGrid<UnitBoardRow> key={complete.key} filterRows={complete.filterRows} heightClassName="h-[calc(100svh-246px)] min-h-[28rem]" rowData={rows} columnDefs={columns} quickFilterText={searchInput} getRowId={(params) => params.data.unitId} defaultColDef={{ floatingFilter: true, filter: "agTextColumnFilter", filterParams: { trimInput: true, debounceMs: 150 } }} onRowClicked={(event) => {
         if (!event.data || (event.event?.target instanceof Element && event.event.target.closest("a, button"))) return;
         router.push(`/units/${encodeURIComponent(event.data.unitId)}`);
       }} emptyMessage="Belum ada unit." />

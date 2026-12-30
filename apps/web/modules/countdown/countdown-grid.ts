@@ -12,6 +12,10 @@ export interface CountdownGridSnapshot {
 export function buildCountdownGridRequest(state: GridQueryState, snapshot: CountdownGridSnapshot, page = 1) {
   const filters: GridFilter[] = [...state.filters];
   for (const [field, model] of Object.entries(snapshot.filterModel)) {
+    if (model.filterType === "set" && Array.isArray(model.values)) {
+      filters.push({ field, operator: model.exclude ? "notIn" : "in", value: JSON.stringify(model.values) });
+      continue;
+    }
     if (model.conditions) throw new Error("Filter kolom belum didukung.");
     if (model.filter == null || model.filter === "") continue;
     const operator = {
@@ -49,4 +53,10 @@ export async function loadCountdownPrintRows(
   }
   if (rows.length !== total) throw new Error("Data cetak belum lengkap. Coba lagi.");
   return rows;
+}
+
+export function buildCountdownFilterValuesRequest(state: GridQueryState, snapshot: CountdownGridSnapshot, field: string) {
+  const filterModel = { ...snapshot.filterModel };
+  delete filterModel[field];
+  return buildCountdownGridRequest(state, { ...snapshot, filterModel });
 }

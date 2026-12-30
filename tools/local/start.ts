@@ -1,10 +1,13 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { assertLocalConfig, localRuntimeEnv, type LocalConfig } from "./config";
+import { loadVerifiedLocalPool } from "../schema/runner";
 
 const root = resolve(import.meta.dir, "../..");
 const config: LocalConfig = JSON.parse(await readFile(resolve(root, ".dev/local/config.json"), "utf8"));
 assertLocalConfig(config);
+const verified = await loadVerifiedLocalPool();
+await verified.pool.end();
 const env = { ...process.env, ...localRuntimeEnv(config) };
 const children = [
   Bun.spawn([process.execPath, "--no-env-file", "tools/local/login-server.ts"], { cwd: root, env, stdout: "inherit", stderr: "inherit" }),

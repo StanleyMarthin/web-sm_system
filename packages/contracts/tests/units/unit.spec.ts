@@ -55,4 +55,11 @@ describe("unit intake contract", () => {
     }).success).toBe(true);
     expect(createUnitRequestSchema.safeParse({ ...validUnit, vehicleYear: 1700 }).success).toBe(false);
   });
+
+  it("allows a virtual operational unit without vehicle assignment while preserving the physical requirement", () => {
+    expect(createUnitRequestSchema.safeParse({ unitId: "OFFICE", unitName: "Office", unitType: "VIRTUAL" }).success).toBe(true);
+    expect(createUnitRequestSchema.safeParse({ unitId: "CAR", unitName: "Vehicle", unitType: "PHYSICAL" }).success).toBe(false);
+    expect(createUnitRequestSchema.safeParse({ ...validUnit, unitType: "UNKNOWN" }).success).toBe(false);
+    expect(createUnitRequestSchema.parse(validUnit).unitType).toBeUndefined();
+  });
 });

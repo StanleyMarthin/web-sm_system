@@ -8,7 +8,7 @@ import type {
   SaveCatalogWorkspaceRequest,
   UpdateCatalogSurveyRequest,
 } from "@smsystem/contracts/unit-catalog";
-import { permissionCodes } from "@smsystem/permissions";
+import { unitSurveyScope } from "./unit-survey-scope";
 import { UnitCatalogRepository } from "@/repositories/units/unit-catalog.repo";
 import { UnitsRepository } from "@/repositories/units/units.repo";
 import type { WebSession } from "@/services/auth/session.service";
@@ -20,17 +20,12 @@ export class UnitCatalogService {
   ) {}
 
   private async assertUnitAccess(session: WebSession, unitId: string) {
-    const canSurveyCatalog =
-      session.user.permissions.includes(permissionCodes.unitCatalogSurvey) ||
-      session.user.permissions.includes(permissionCodes.unitCatalogManage);
     const unit = await this.unitsRepository.findUnitSummary({
       employeeId: session.user.employeeId,
-      scope: canSurveyCatalog
-        ? { ...session.user.scope, canViewAllUnits: true, canViewAssignedUnits: true }
-        : session.user.scope,
+      scope: unitSurveyScope(session),
       unitId,
     });
-    if (!unit) throw new Error("UNIT_NOT_FOUND");
+    if (!unit || unit.unitType === "VIRTUAL") throw new Error("UNIT_NOT_FOUND");
   }
 
   async listComponents() {
@@ -50,6 +45,11 @@ export class UnitCatalogService {
   async getOverview(session: WebSession, unitId: string) {
     await this.assertUnitAccess(session, unitId);
     return this.repository.listOverview(unitId);
+  }
+
+  async listSurveys(session: WebSession, unitId: string) {
+    await this.assertUnitAccess(session, unitId);
+    return this.repository.listSurveys(unitId);
   }
 
   async searchCatalog(session: WebSession, unitId: string, query: string, filters?: { componentId?: number | null; panelId?: number | null; limit?: number; offset?: number }) {

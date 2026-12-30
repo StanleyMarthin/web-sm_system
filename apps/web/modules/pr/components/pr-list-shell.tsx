@@ -7,16 +7,20 @@ import type {
 } from "@smsystem/contracts/pr";
 import type { GridFilter } from "@smsystem/contracts/grid";
 import type { CreateUnitPanelRequest, UnitPanelRecord } from "@smsystem/contracts/unit-panel";
-import { AlertTriangle, PackageSearch, RefreshCcw, Loader2, UploadCloud, X } from "lucide-react";
+import { PackageSearch, RefreshCcw, Loader2, UploadCloud, X } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState, useTransition } from "react";
 import { createPr, requestPrUploadTicket } from "@/shared/api/pr/pr";
+import { useCommandIntent } from "@/shared/hooks/use-command-intent";
 import { createUnitPanel, fetchUnitPanels } from "@/shared/api/units/units";
 import { MasterPanelCreateForm } from "@/modules/units/components/master-panel-create-form";
 import { SearchableSelect } from "@/shared/ui/compact";
-import { flattenPrMasterPanels, resolvePrMasterSelection } from "../pr-master-panels";
+import {humanizeCodeLabel} from "@/shared/format/humanize";
+import { flattenPrMasterPanels, resolvePrMasterSelection, resolvePrWarehouseSource, type PrWarehouseSource } from "../pr-master-panels";
+import { ReferenceSelect } from "@/shared/ui/reference-select";
 import { SmartDataGrid } from "@/shared/datagrid/smart-data-grid";
+import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
 import type {
   SmartDataGridColumn,
   SmartDataGridFilterDefinition,
@@ -45,9 +49,11 @@ interface PrListShellProps {
   criticalRows: PrRecord[];
   canCreate: boolean;
   canManagePanels: boolean;
+  canLinkWarehouseRequest?: boolean;
 }
 
 interface PrItemState {
+  warehouseSource?:PrWarehouseSource;
   panelId: number | null;
   description: string;
   qty: string;
@@ -59,7 +65,7 @@ interface PrItemState {
 
 interface PrCreateFormState {
   carId: string;
-  divisionName: string;
+  targetDivisionId: string;
   targetDate: string;
   priority: string;
   notes: string;
@@ -69,7 +75,7 @@ interface PrCreateFormState {
 function emptyForm(): PrCreateFormState {
   return {
     carId: "",
-    divisionName: "",
+    targetDivisionId: "",
     targetDate: "",
     priority: "NORMAL",
     notes: "",
@@ -109,7 +115,6 @@ const sortOptions: SmartDataGridSortOption[] = [
   { label: "Nomor PR", value: "prNumber" },
   { label: "Unit", value: "unitName" },
   { label: "Divisi", value: "divisionName" },
-  { label: "Persetujuan", value: "accTracking" },
   { label: "Status", value: "status" },
   { label: "Jumlah Item", value: "totalItems" },
   { label: "Total Qty", value: "totalQty" },
@@ -126,7 +131,7 @@ const savedViews: SmartDataGridSavedView[] = [
   },
   {
     id: "approval",
-    label: "Approval",
+    label: "Belum disetujui",
     sortBy: "createdAt",
     sortDirection: "desc",
     filters: [
@@ -170,8 +175,7 @@ const columns: SmartDataGridColumn[] = [
   { key: "unitName", label: "Unit" },
   { key: "divisionName", label: "Divisi" },
   { key: "requestedByName", label: "Requester" },
-  { key: "accTracking", label: "Approval", kind: "status" },
-  { key: "status", label: "Status", kind: "status" },
+  { key: "status", label: "Status proses", kind: "status",renderCell:(value,row)=>humanizeCodeLabel(String(row.processingStatus??value)) },
   { key: "totalItems", label: "Item", kind: "number", align: "right" },
   { key: "vendorSummary", label: "Vendor" },
   { key: "agingDays", label: "Aging", kind: "number", align: "right" },
@@ -187,14 +191,17 @@ export function PrListShell({
   criticalRows,
   canCreate,
   canManagePanels,
+  canLinkWarehouseRequest=false,
 }: PrListShellProps) {
   const router = useRouter();
+  const commandIntent = useCommandIntent();
   const [isPending, startTransition] = useTransition();
   const [form, setForm] = useState<PrCreateFormState>(emptyForm());
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isCreating, setIsCreating] = useState(false);
   const [panelRecords, setPanelRecords] = useState<UnitPanelRecord[]>([]);
+  const [warehouseSources,setWarehouseSources]=useState<PrWarehouseSource[]>([]);
   const [isLoadingPanels, setIsLoadingPanels] = useState(false);
   const [panelError, setPanelError] = useState<string | null>(null);
   const [creatingPanelIndex, setCreatingPanelIndex] = useState<number | null>(null);
@@ -208,7 +215,8 @@ export function PrListShell({
 
   async function changeUnit(carId: string) {
     const request = ++panelRequest.current;
-    setForm((current) => ({ ...current, carId, items: current.items.map((item) => ({ ...item, panelId: null })) }));
+    setForm((current) => ({ ...current, carId, items: current.items.map((item) => ({ ...item, panelId: null,warehouseSource:undefined })) }));
+    setWarehouseSources([]);
     setPanelRecords([]);
     setPanelError(null);
     setError(null);
@@ -306,8 +314,8 @@ export function PrListShell({
     },
     {
       field: "accTracking",
-      label: "Persetujuan",
-      options: references.approvalStages,
+      label: "Hasil persetujuan",
+      options: references.approvalStages.filter(stage => stage.value === "APPROVED"),
     },
     {
       field: "divisionName",
@@ -322,16 +330,23 @@ export function PrListShell({
     setIsCreating(true);
 
     try {
-      if (isLoadingPanels || panelError) throw new Error("Muat master panel/part unit terlebih dahulu.");
-      const selection = resolvePrMasterSelection(form.carId, form.items.map((item) => item.panelId), panelRecords);
+      if (form.items.some(item=>!item.warehouseSource)&&(isLoadingPanels || panelError)) throw new Error("Muat master panel/part unit terlebih dahulu.");
+      const selection = resolvePrMasterSelection(form.carId, form.items.map((item) => item.panelId), panelRecords,form.items.map(item=>item.warehouseSource));
       const result = await createPr({
+        operationKey: commandIntent.key(form),
+        businessEventKey: commandIntent.key(form),
         carId: form.carId,
         panelId: selection.panelId,
-        divisionName: form.divisionName.trim() || null,
+        targetDivisionId: Number(form.targetDivisionId),
+        divisionName: references.divisions.find(division => division.value === form.targetDivisionId)?.label ?? null,
         targetDate: form.targetDate || null,
         priority: form.priority || "NORMAL",
         notes: form.notes.trim() || null,
         items: form.items.map((item, index) => ({
+          sourceTransactionItemId:item.warehouseSource?.id,
+          masterItemId:item.warehouseSource?.itemId,
+          countdownId:item.warehouseSource?.countdownId,
+          panelId: item.panelId,
           itemName: selection.names[index],
           description: item.description.trim() || null,
           originType: null,
@@ -347,7 +362,8 @@ export function PrListShell({
         return;
       }
 
-      setMessage("PR berhasil dibuat.");
+      setMessage("Rekomendasi PR tersimpan. Pengajuan resmi dilakukan melalui detail PR.");
+      commandIntent.reset();
       setForm(emptyForm());
       router.push(`/pr/${result.result.prId}`);
       router.refresh();
@@ -362,9 +378,9 @@ export function PrListShell({
     <div className="space-y-6">
       <section className="grid gap-4 xl:grid-cols-[repeat(4,minmax(0,1fr))]">
         <SummaryCard
-          label="Pending Approval"
+          label="Belum disetujui"
           value={String(summary.pendingApproval)}
-          helper="Header PR yang masih menunggu approval lane berikutnya."
+          helper="Buka detail PR untuk memeriksa pengajuan dan tahap approval saat ini."
         />
         <SummaryCard
           label="Hunting"
@@ -427,36 +443,20 @@ export function PrListShell({
             {criticalRows.length === 0 ? (
               <p className="mt-3 text-sm text-foreground/35">Belum ada PR critical di scope saat ini.</p>
             ) : (
-              <div className="mt-4 space-y-3">
-                {criticalRows.slice(0, 4).map((row) => (
-                  <Link
-                    key={row.prId}
-                    href={`/pr/${row.prId}`}
-                    className="block rounded-2xl border border-destructive/15 bg-destructive/[0.07] px-4 py-3 transition-colors hover:border-destructive/30"
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <p className="font-mono text-[12px] text-app-accent-ink">{row.prNumber}</p>
-                        <p className="mt-1 text-sm text-foreground">{row.unitName}</p>
-                        <p className="mt-1 text-xs uppercase tracking-[0.14em] text-foreground/35">
-                          {row.accTracking} · {row.status}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2 text-sm text-destructive">
-                        <AlertTriangle className="h-4 w-4" />
-                        {row.riskScore}
-                      </div>
-                    </div>
-                  </Link>
-                ))}
-              </div>
+              <SmsAgGrid<PrRecord> rowData={criticalRows} columnDefs={[
+                { field: "prNumber", headerName: "PR", minWidth: 160, flex: 1, cellRenderer: ({ data }: { data?: PrRecord }) => data ? <Link href={`/pr/${encodeURIComponent(data.prId)}`} className="text-app-accent-ink underline">{data.prNumber}</Link> : null },
+                { field: "unitName", headerName: "Unit", minWidth: 140, flex: 1 },
+                { field: "status", headerName: "Status", minWidth: 120 },
+                { field: "riskScore", headerName: "Risiko", width: 100 },
+              ]} getRowId={params => params.data.prId} heightClassName="mt-4 h-64" />
             )}
           </div>
 
           <div className="rounded-3xl border border-white/[0.06] bg-white/[0.025] p-4">
             <p className="text-[11px] uppercase tracking-[0.18em] text-app-accent-ink/70">
-              Create PR
+              Rekomendasi PR
             </p>
+            <p className="mt-2 text-xs text-muted-foreground">Simpan kebutuhan terlebih dahulu. KD atau KP mengajukan dokumen resmi dari halaman detail.</p>
             <div className="mt-3 grid gap-3">
               <select
                 value={form.carId}
@@ -471,6 +471,17 @@ export function PrListShell({
                     {option.label}
                   </option>
                 ))}
+              </select>
+
+              <select
+                value={form.targetDivisionId}
+                onChange={event => {setWarehouseSources([]);setForm(current => ({ ...current, targetDivisionId: event.target.value,items:current.items.map(item=>({...item,...(item.warehouseSource?{warehouseSource:undefined,panelId:null}:{})})) }));}}
+                disabled={!canCreate || isCreating}
+                aria-label="Divisi tujuan kebutuhan PR"
+                className="h-11 rounded-2xl border border-border bg-card px-3 text-sm text-foreground outline-none focus:border-primary/30 disabled:opacity-40"
+              >
+                <option value="">Pilih divisi tujuan kebutuhan</option>
+                {references.divisions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
               </select>
 
               {isLoadingPanels ? <p role="status" className="text-sm text-muted-foreground">Memuat master panel/part unit...</p> : panelError ? (
@@ -549,17 +560,31 @@ export function PrListShell({
                         )}
                       </div>
 
+                      {canLinkWarehouseRequest?<div className="space-y-2">
+                        <label htmlFor={`pr-warehouse-source-${index}`} className="text-sm text-muted-foreground">Permintaan gudang asal (opsional)</label>
+                        <ReferenceSelect key={`${form.carId}-${form.targetDivisionId}-${index}`} id={`pr-warehouse-source-${index}`} ariaLabel={`Permintaan gudang asal item ${index+1}`}
+                          source="requestItems" own parentId={form.carId} value={item.warehouseSource?.id??""}
+                          options={warehouseSources.map(source=>({value:source.id,label:source.label}))}
+                          acceptEntry={entry=>resolvePrWarehouseSource(entry,form.carId,Number(form.targetDivisionId))!==null}
+                          onLoaded={(_source,entries)=>setWarehouseSources(previous=>[...new Map([...previous,...entries.map(entry=>resolvePrWarehouseSource(entry,form.carId,Number(form.targetDivisionId))).filter((source):source is PrWarehouseSource=>source!==null)].map(source=>[source.id,source])).values()])}
+                          onChange={value=>setForm(current=>({...current,items:current.items.map((row,itemIndex)=>{
+                            if(itemIndex!==index)return row;const source=warehouseSources.find(entry=>entry.id===value);
+                            return{...row,warehouseSource:source,panelId:source?.masterPanelId??null,...(source?{uom:source.uom}:{})};
+                          })}))}
+                          disabled={!canCreate||!form.carId||!form.targetDivisionId||isCreating}
+                          placeholder="Pilih kebutuhan gudang yang belum terpenuhi"/>
+                      </div>:null}
                       <div role="group" aria-label={`Nama sparepart item ${index + 1}`} className="space-y-2">
                         <p className="text-sm text-muted-foreground">Nama sparepart</p>
-                        <SearchableSelect
+                        {item.warehouseSource?<p className="text-sm">{item.warehouseSource.itemName}</p>:<SearchableSelect
                           key={form.carId}
                           value={item.panelId === null ? "" : String(item.panelId)}
                           options={panelOptions}
                           onChange={(value) => setForm((current) => ({ ...current, items: current.items.map((row, itemIndex) => itemIndex === index ? { ...row, panelId: value ? Number(value) : null } : row) }))}
                           disabled={!canCreate || !form.carId || isLoadingPanels || Boolean(panelError) || isCreating || creatingPanelIndex !== null}
                           placeholder={!form.carId ? "Pilih unit terlebih dahulu" : "Pilih panel/part dari master data"}
-                        />
-                        {canCreate && canManagePanels ? (
+                        />}
+                        {canCreate && canManagePanels && !item.warehouseSource ? (
                           <button type="button" disabled={!form.carId || isLoadingPanels || Boolean(panelError) || isCreating || creatingPanelIndex !== null}
                             onClick={() => { setPanelCreateError(null); setCreatingPanelIndex(index); }}
                             className="min-h-11 text-sm text-app-accent-ink focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-40">Buat panel/part baru</button>
@@ -700,19 +725,19 @@ export function PrListShell({
                 disabled={
                   !canCreate ||
                   isCreating ||
-                  isLoadingPanels ||
-                  Boolean(panelError) ||
+                  (form.items.some(item=>!item.warehouseSource)&&(isLoadingPanels || Boolean(panelError))) ||
                   creatingPanelIndex !== null ||
                   !form.carId ||
+                  !form.targetDivisionId ||
                   !form.targetDate ||
-                  form.items.some((it) => it.panelId === null || !it.qty.trim() || !it.uom.trim())
+                  form.items.some((it) => (!it.warehouseSource&&it.panelId === null) || !it.qty.trim() || !it.uom.trim())
                 }
                 onClick={() => {
                   void handleCreate();
                 }}
                 className="rounded-2xl bg-primary px-4 py-3 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary disabled:opacity-40"
               >
-                {isCreating ? "Menyimpan..." : "Buat PR"}
+                {isCreating ? "Menyimpan..." : "Simpan rekomendasi PR"}
               </button>
             </div>
           </div>
@@ -720,9 +745,11 @@ export function PrListShell({
       </section>
 
       <SmartDataGrid
+        renderMode="ag-grid"
+        rowKeyField="prId"
         viewportClassName="max-h-[calc(100svh-260px)]"
         title="PR List"
-        description="Server-side SmartDataGrid untuk monitoring header PR lintas approval, hunting, dan receiving."
+        description="Pantau kebutuhan dan proses PR. Buka detail untuk status approval saat ini."
         columns={columns}
         rows={rows as unknown as Array<Record<string, string | number | boolean | null>>}
         meta={meta}

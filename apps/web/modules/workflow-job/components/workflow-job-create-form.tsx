@@ -1,4 +1,5 @@
 "use client";
+import { useCommandIntent } from "@/shared/hooks/use-command-intent";
 
 import Image from "next/image";
 import { ChevronDown, Search, UploadCloud, X } from "lucide-react";
@@ -25,6 +26,7 @@ import { requestWoUploadTicket } from "@/shared/api/wo/wo";
 
 interface WorkflowJobCreateFormProps {
   context: WorkflowJobCreateContext;
+  unitName?: string;
   references: WorkflowJobCreateReferences;
   allowedTypes: WorkflowCreateType[];
   defaultType?: WorkflowCreateType;
@@ -76,6 +78,7 @@ interface AdaptiveSelectProps {
   onChange: (value: string) => void;
   placeholder: string;
   className?: string;
+  label?: string;
 }
 
 function AdaptiveSelect({
@@ -84,6 +87,7 @@ function AdaptiveSelect({
   onChange,
   placeholder,
   className = "",
+  label,
 }: AdaptiveSelectProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -98,6 +102,7 @@ function AdaptiveSelect({
   if (options.length <= 3) {
     return (
       <select
+        aria-label={label}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         className={`h-10 w-full border border-border bg-card px-3 text-[15px] text-foreground outline-none focus:border-primary/45 ${className}`}
@@ -117,6 +122,7 @@ function AdaptiveSelect({
       <div className="flex h-10 items-center border border-border bg-card focus-within:border-primary/45">
         <Search className="ml-3 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
         <input
+          aria-label={label}
           value={isOpen ? query : (selectedOption?.label ?? "")}
           onFocus={() => {
             setQuery("");
@@ -170,6 +176,7 @@ function AdaptiveSelect({
 
 export function WorkflowJobCreateForm({
   context,
+  unitName,
   references,
   allowedTypes,
   defaultType: defaultTypeProp,
@@ -189,32 +196,20 @@ export function WorkflowJobCreateForm({
     () => initialForm ?? createWorkflowJobForm(context, defaultType),
   );
   const [error, setError] = useState<string | null>(null);
+  const [countdownItems, setCountdownItems] = useState([{ jobTypeId: "", targetHours: "01:00" }]);
+  const isBatchCreate = form.type === "COUNTDOWN" && !onSubmit;
+  const commandIntent = useCommandIntent();
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false);
   const visibleJobTypes = useMemo(
     () => visibleWorkflowJobTypes(references, form.divisionId),
     [form.divisionId, references],
   );
-  const sectionOptions = useMemo(() => {
-    const options = references.sections.map((section) => ({
-      value: section.value,
-      label: section.label,
-    }));
-    if (
-      context.sectionName &&
-      !options.some((section) => section.value === context.sectionName)
-    ) {
-      return [
-        ...options,
-        { value: context.sectionName, label: context.sectionName },
-      ];
-    }
-    return options;
-  }, [context.sectionName, references.sections]);
 
   useEffect(() => {
     setForm(initialForm ?? createWorkflowJobForm(context, defaultType));
     setError(null);
     setIsUploadingPhoto(false);
+    setCountdownItems([{ jobTypeId: "", targetHours: "01:00" }]);
   }, [context, defaultType, initialForm]);
 
   async function handleMediaUpload(file: File) {
@@ -255,16 +250,19 @@ export function WorkflowJobCreateForm({
   }
 
   async function handleSubmit() {
+    if (isSaving) return;
     setError(null);
     onSavingChange(true);
     try {
       if (onSubmit) {
-        const message = await onSubmit(form);
+        const message = await onSubmit({ ...form, operationKey: commandIntent.key({ form, context }) });
         if (message) setError(message);
+        else commandIntent.reset();
         return;
       }
+      const submitted = { ...form, ...(isBatchCreate ? { countdownItems } : {}) };
       const result = await submitWorkflowJobCreate({
-        form,
+        form: { ...submitted, operationKey: commandIntent.key({ form: submitted, context }) },
         context,
         references,
       });
@@ -273,7 +271,9 @@ export function WorkflowJobCreateForm({
         return;
       }
       onCreated?.(result.created, form);
+      commandIntent.reset();
       setForm(createWorkflowJobForm(context, defaultType));
+      setCountdownItems([{ jobTypeId: "", targetHours: "01:00" }]);
     } catch (err) {
       setError(
         err instanceof Error ? err.message : "Sumber job belum bisa dibuat.",
@@ -285,7 +285,7 @@ export function WorkflowJobCreateForm({
 
   return (
     <>
-      <div className="grid flex-1 gap-3 overflow-y-auto px-4 py-4 sm:grid-cols-2">
+      <fieldset disabled={isSaving} className="grid flex-1 gap-3 overflow-y-auto px-4 py-4 sm:grid-cols-2">
         <div className="space-y-1.5 sm:col-span-2">
           <FieldLabel>Jenis</FieldLabel>
           <div className="grid grid-cols-2 gap-1 border border-border bg-card p-1 sm:grid-cols-4">
@@ -310,7 +310,7 @@ export function WorkflowJobCreateForm({
         <label className="space-y-1.5">
           <FieldLabel>Unit</FieldLabel>
           <input
-            value={context.carId}
+            value={unitName ?? context.carId}
             readOnly
             className="h-10 w-full border border-border bg-muted px-3 text-[15px] text-foreground outline-none"
           />
@@ -324,7 +324,7 @@ export function WorkflowJobCreateForm({
           />
         </label>
         <label className="space-y-1.5">
-          <FieldLabel>Section</FieldLabel>
+          <FieldLabel>Bagian</FieldLabel>
           <input
             value={context.sectionName ?? ""}
             readOnly
@@ -346,13 +346,14 @@ export function WorkflowJobCreateForm({
             <AdaptiveSelect
               value={form.divisionId}
               options={references.divisions}
-              onChange={(value) => updateItem(setForm, "divisionId", value)}
+              onChange={(value) => { updateItem(setForm, "divisionId", value); updateItem(setForm, "jobTypeId", ""); setCountdownItems(current => current.map(row => ({ ...row, jobTypeId: "" }))); }}
+              label="Divisi"
               placeholder={context.divisionName ?? "Pilih divisi"}
             />
           </label>
         ) : null}
 
-        <label className="space-y-1.5 sm:col-span-2">
+        {!isBatchCreate && form.type !== "COUNTDOWN" ? <label className="space-y-1.5 sm:col-span-2">
           <FieldLabel>
             {form.type === "PR"
               ? "Deskripsi Item"
@@ -367,7 +368,7 @@ export function WorkflowJobCreateForm({
             }
             className="h-10 w-full border border-border bg-card px-3 text-[15px] text-foreground outline-none focus:border-primary/45"
           />
-        </label>
+        </label> : null}
 
         {form.type === "COUNTDOWN" ? (
           <>
@@ -389,16 +390,16 @@ export function WorkflowJobCreateForm({
                 placeholder="Pilih tipe"
               />
             </label>
-            <label className="space-y-1.5">
-              <FieldLabel>Section</FieldLabel>
-              <AdaptiveSelect
-                value={form.sectionName}
-                options={sectionOptions}
-                onChange={(value) => updateItem(setForm, "sectionName", value)}
-                placeholder="Pilih section"
-              />
-            </label>
-            <label className="space-y-1.5 sm:col-span-2">
+            {isBatchCreate ? <section className="space-y-3 sm:col-span-2" aria-label="Daftar pekerjaan">
+              <h3 className="font-semibold">Pekerjaan &amp; target waktu</h3>
+              <p className="text-sm text-muted-foreground">Bisa satu atau beberapa pekerjaan. Setiap baris menjadi Countdown terpisah pada Part ini.</p>
+              {countdownItems.map((row, index) => <div key={index} className="grid min-w-0 gap-3 border border-border p-3 sm:grid-cols-[minmax(0,1fr)_8rem_auto]">
+                <div className="min-w-0 space-y-2"><span className="text-sm">Jobdesc {index + 1}</span><AdaptiveSelect label={`Jobdesc ${index + 1}`} value={row.jobTypeId} options={visibleJobTypes} placeholder="Pilih jobdesc" onChange={value => setCountdownItems(current => current.map((item, i) => i === index ? { ...item, jobTypeId: value } : item))} />{visibleJobTypes.find(job => job.value === row.jobTypeId)?.description ? <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">Referensi jenis pekerjaan: {visibleJobTypes.find(job => job.value === row.jobTypeId)?.description}</p> : null}</div>
+                <label className="space-y-2 text-sm"><span>Target {index + 1} (jam:menit)</span><input aria-label={`Target ${index + 1} (jam:menit)`} value={row.targetHours} onChange={event => setCountdownItems(current => current.map((item, i) => i === index ? { ...item, targetHours: event.target.value } : item))} placeholder="03:00" className="min-h-11 w-full border border-border bg-card px-3 text-foreground focus-visible:outline-2 focus-visible:outline-primary" /></label>
+                <button type="button" aria-label={`Hapus pekerjaan ${index + 1}`} disabled={countdownItems.length === 1} onClick={() => setCountdownItems(current => current.filter((_, i) => i !== index))} className="min-h-11 self-end border border-border px-3 text-sm disabled:opacity-40">Hapus</button>
+              </div>)}
+              <button type="button" disabled={countdownItems.length >= 25} onClick={() => setCountdownItems(current => [...current, { jobTypeId: "", targetHours: "01:00" }])} className="min-h-11 border border-border px-3 text-sm hover:bg-muted disabled:opacity-40">+ Tambah pekerjaan</button>
+            </section> : <><label className="space-y-1.5 sm:col-span-2">
               <FieldLabel>Jobdesc</FieldLabel>
               <AdaptiveSelect
                 value={form.jobTypeId}
@@ -407,6 +408,7 @@ export function WorkflowJobCreateForm({
                 placeholder="Pilih jobdesc"
               />
             </label>
+            {visibleJobTypes.find(job => job.value === form.jobTypeId)?.description ? <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground sm:col-span-2">Referensi jenis pekerjaan: {visibleJobTypes.find(job => job.value === form.jobTypeId)?.description}</p> : null}
             <label className="space-y-1.5">
               <FieldLabel>Target Awal</FieldLabel>
               <input
@@ -417,7 +419,7 @@ export function WorkflowJobCreateForm({
                 placeholder="001:00"
                 className="h-10 w-full border border-border bg-card px-3 text-[15px] text-foreground outline-none focus:border-primary/45"
               />
-            </label>
+            </label></>}
             <label className="space-y-1.5">
               <FieldLabel>Start Date</FieldLabel>
               <input
@@ -432,6 +434,7 @@ export function WorkflowJobCreateForm({
             <label className="space-y-1.5 sm:col-span-2">
               <FieldLabel>Temuan Awal</FieldLabel>
               <textarea
+                aria-label="Temuan Awal"
                 value={form.temuanAwal}
                 onChange={(event) =>
                   updateItem(setForm, "temuanAwal", event.target.value)
@@ -441,16 +444,26 @@ export function WorkflowJobCreateForm({
               />
             </label>
             <label className="space-y-1.5 sm:col-span-2">
-              <FieldLabel>Keterangan</FieldLabel>
+              <FieldLabel>Keterangan pekerjaan</FieldLabel>
               <textarea
-                value={form.keterangan}
+                aria-label="Keterangan pekerjaan"
+                maxLength={4000}
+                value={form.workDescription ?? ""}
                 onChange={(event) =>
-                  updateItem(setForm, "keterangan", event.target.value)
+                  updateItem(setForm, "workDescription", event.target.value)
                 }
                 rows={2}
                 className="w-full resize-none border border-border bg-card px-3 py-2 text-[15px] text-foreground outline-none focus:border-primary/45"
               />
             </label>
+            <fieldset className="space-y-2 sm:col-span-2">
+              <legend className="text-sm font-medium">Langkah pengerjaan</legend>
+              {(form.workSteps ?? []).map((step, index) => <div key={index} className="flex items-start gap-2">
+                <label className="flex-1"><span className="sr-only">Langkah {index + 1}</span><textarea rows={2} maxLength={2000} required value={step.instruction} className="w-full border border-border bg-card p-3 text-sm" onChange={event => updateItem(setForm, "workSteps", (form.workSteps ?? []).map((item, itemIndex) => itemIndex === index ? { instruction: event.target.value } : item))} /></label>
+                <button type="button" aria-label={`Hapus langkah ${index + 1}`} className="min-h-11 border border-border px-3 text-sm" onClick={() => updateItem(setForm, "workSteps", (form.workSteps ?? []).filter((_, itemIndex) => itemIndex !== index))}>Hapus</button>
+              </div>)}
+              <button type="button" className="min-h-11 border border-border px-3 text-sm" disabled={(form.workSteps?.length ?? 0) >= 100} onClick={() => updateItem(setForm, "workSteps", [...(form.workSteps ?? []), { instruction: "" }])}>+ Tambah langkah</button>
+            </fieldset>
           </>
         ) : null}
 
@@ -483,6 +496,7 @@ export function WorkflowJobCreateForm({
             <label className="space-y-1.5 sm:col-span-2">
               <FieldLabel>Temuan / Masalah</FieldLabel>
               <textarea
+                aria-label="Temuan / Masalah"
                 value={form.temuanAwal}
                 onChange={(event) =>
                   updateItem(setForm, "temuanAwal", event.target.value)
@@ -524,6 +538,7 @@ export function WorkflowJobCreateForm({
 
         {form.type === "PR" ? (
           <>
+            <label className="space-y-1.5"><FieldLabel>Tujuan pengajuan</FieldLabel><AdaptiveSelect value={form.prIntent??"PURCHASE"} options={[{value:"PURCHASE",label:"Pembelian"},{value:"HUNTING",label:"Pencarian barang"},{value:"PRICE_CHECK",label:"Cek harga saja"}]} onChange={value=>updateItem(setForm,"prIntent",value as WorkflowJobCreateFormState["prIntent"])} placeholder="Pilih tujuan pengajuan"/></label>
             <label className="space-y-1.5">
               <FieldLabel>Prioritas</FieldLabel>
               <AdaptiveSelect
@@ -627,7 +642,7 @@ export function WorkflowJobCreateForm({
         {form.type === "WOV" ? (
           <>
             <label className="space-y-1.5">
-              <FieldLabel>Vendor</FieldLabel>
+              <FieldLabel>Rekomendasi vendor (opsional)</FieldLabel>
               <input
                 value={form.vendorName}
                 onChange={(event) =>
@@ -680,20 +695,21 @@ export function WorkflowJobCreateForm({
           />
         </label>
         <label className="space-y-1.5 sm:col-span-2">
-          <FieldLabel>{form.type === "WOV" ? "Remarks" : "Catatan"}</FieldLabel>
+          <FieldLabel>{form.type === "COUNTDOWN" ? "Catatan anggota" : form.type === "WOV" ? "Remarks" : "Catatan"}</FieldLabel>
           <textarea
-            value={form.notes}
+            aria-label={form.type === "COUNTDOWN" ? "Catatan anggota" : form.type === "WOV" ? "Remarks" : "Catatan"}
+            value={form.type === "COUNTDOWN" ? form.keterangan : form.notes}
             onChange={(event) =>
-              updateItem(setForm, "notes", event.target.value)
+              updateItem(setForm, form.type === "COUNTDOWN" ? "keterangan" : "notes", event.target.value)
             }
             rows={2}
             className="w-full resize-none border border-border bg-card px-3 py-2 text-[15px] text-foreground outline-none focus:border-primary/45"
           />
         </label>
-      </div>
+      </fieldset>
 
       {error ? (
-        <div className="mx-4 mb-3 border border-destructive/20 bg-destructive/[0.04] px-3 py-2 text-[15px] text-destructive">
+        <div role="alert" className="mx-4 mb-3 border border-destructive/20 bg-destructive/[0.04] px-3 py-2 text-[15px] text-destructive">
           {error}
         </div>
       ) : null}
@@ -701,6 +717,7 @@ export function WorkflowJobCreateForm({
       <div className="flex shrink-0 justify-end gap-2 border-t border-border bg-card px-4 py-3">
         <button
           type="button"
+          disabled={isSaving}
           onClick={onCancel}
           className="border border-border px-4 py-2 text-[15px] font-mono uppercase tracking-[0.12em] text-foreground hover:text-foreground"
         >
@@ -714,7 +731,7 @@ export function WorkflowJobCreateForm({
           }}
           className="border border-primary/35 bg-primary px-5 py-2 text-[15px] font-mono uppercase tracking-[0.12em] text-primary-foreground disabled:cursor-not-allowed disabled:opacity-45"
         >
-          {isSaving ? "Menyimpan..." : submitLabel}
+          {isSaving ? "Menyimpan..." : isBatchCreate ? `Buat ${countdownItems.length} pekerjaan` : submitLabel}
         </button>
       </div>
     </>

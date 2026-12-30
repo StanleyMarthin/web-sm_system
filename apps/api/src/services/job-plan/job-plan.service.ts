@@ -14,6 +14,7 @@ import type {
 import { jobPlanDraftRecordSchema } from "@smsystem/contracts/job-plan";
 import { findExceededJobPlanAllocation } from "@smsystem/contracts/job-plan-schedule";
 import type { RedisClientType } from "redis";
+import { uppercaseOperationalData } from "@/lib/operational-display";
 import ExcelJS from "exceljs";
 import type { AuditService } from "@/services/audit/audit.service";
 import { DefaultAuditService } from "@/services/audit/audit.service";
@@ -92,7 +93,7 @@ function buildOptionCacheKey(employeeId: string, query: JobPlanOptionsQuery): st
     "jobplan",
     "options",
     employeeId,
-    query.kind,
+    query.kind === "jobdesc" ? "jobdesc:origin" : query.kind,
     query.divisionId ?? "",
     query.unitId ?? "",
     query.panelId ?? "",
@@ -135,6 +136,7 @@ function normalizeMobileDraftItem(item: unknown): JobPlanDraftRecord | null {
       divisionName: source.divisionName ?? source.division_name ?? null,
       panelId: toNullableInt(source.panelId ?? source.panel_id),
       panelName: source.panelName ?? source.panel_name ?? source.panelCustomNote ?? source.panel_custom_note ?? null,
+      panelCustomNote: source.panelCustomNote ?? source.panel_custom_note ?? null,
       jobTypeId: source.jobTypeId ?? source.job_type_id ?? null,
       jobName: source.jobName ?? source.job_name ?? null,
       assignedUserId: String(source.assignedUserId ?? source.assigned_user_id ?? source.employeeId ?? ""),
@@ -155,6 +157,7 @@ function normalizeMobileDraftItem(item: unknown): JobPlanDraftRecord | null {
       isNonTechnicalJob: Boolean(source.isNonTechnicalJob ?? source.is_non_technical_job),
       picPlan: source.picPlan ?? source.pic_plan ?? null,
       requiredGrade: source.requiredGrade ?? source.required_grade ?? null,
+      replacesPlanId: source.replacesPlanId !== undefined ? source.replacesPlanId : source.replaces_plan_id,
       linkedPlanId: source.linkedPlanId ?? source.operationalPlanId ?? null,
       linkedPlanVersion: source.linkedPlanVersion ?? source.version ?? null,
     });
@@ -168,11 +171,14 @@ function isSelfServiceRequest(session: WebSession): boolean {
   return Boolean(permissions && !permissions.includes(permissionCodes.createTask));
 }
 
-function assertSupplementalRequest(session: WebSession, item: { draftItemId?: string; urgent?: boolean; assignedUserId?: string; picPlan?: string | null; divisionId?: number | null; note?: string | null }) {
+function assertSupplementalRequest(session: WebSession, item: { draftItemId?: string; urgent?: boolean; isNonTechnicalJob?: boolean; isRework?: boolean; assignedUserId?: string; picPlan?: string | null; divisionId?: number | null; note?: string | null }) {
   if (!isSelfServiceRequest(session)) return;
-  if (!session.user.permissions.some(code => code === permissionCodes.taskExecute || code === permissionCodes.taskSubmit) || !item.urgent || item.draftItemId?.startsWith("qc-rework:")
+  if (!session.user.permissions.some(code => code === permissionCodes.taskExecute || code === permissionCodes.taskSubmit)
+    || (!item.isNonTechnicalJob && (!item.urgent || !item.note?.trim()))
+    || item.isRework || item.draftItemId?.startsWith("qc-rework:")
     || (item.assignedUserId ?? item.picPlan) !== session.user.employeeId
-    || item.divisionId !== session.user.divisionId || !item.note?.trim()) {
+    || (item.picPlan != null && item.picPlan !== session.user.employeeId)
+    || item.divisionId !== session.user.divisionId) {
     throw new Error("SCOPE_FORBIDDEN");
   }
 }
@@ -185,10 +191,10 @@ function mapDraftToRecord(draft: JobPlanDraftRecord): JobPlanRecord {
     unitName: draft.unitName ?? "-",
     divisionId: draft.divisionId ?? null,
     divisionName: draft.divisionName ?? "-",
-    panelName: draft.panelName ?? null,
-    panelSectionName: draft.panelName ?? null,
-    jobName: draft.jobName ?? null,
-    masterJobName: draft.jobName ?? draft.jobDescription,
+    panelName: draft.panelName ?? (draft.isNonTechnicalJob ? draft.panelCustomNote ?? null : null),
+    panelSectionName: draft.panelName ?? (draft.isNonTechnicalJob ? draft.panelCustomNote ?? null : null),
+    jobName: draft.isNonTechnicalJob ? draft.jobDescription : draft.jobName ?? null,
+    masterJobName: draft.isNonTechnicalJob ? draft.jobDescription : draft.jobName ?? draft.jobDescription,
     assignedUserId: draft.assignedUserId,
     assignedUserName: draft.assignedUserName ?? draft.assignedUserId,
     targetHours: draft.targetHours,
@@ -200,16 +206,18 @@ function mapDraftToRecord(draft: JobPlanDraftRecord): JobPlanRecord {
     isPriority: draft.isPriority,
     status: "DRAFT",
     jobDescription: draft.jobDescription,
-    instructionText: draft.note ?? "",
+    instructionText: draft.jobDescription ?? "",
     note: draft.note ?? null,
     draftSourceType: draft.sourceType,
     draftCarId: draft.carId ?? null,
     draftPanelId: draft.panelId ?? null,
+    draftPanelCustomNote: draft.panelCustomNote ?? null,
     draftJobTypeId: draft.jobTypeId ?? null,
     draftDeadlineDate: draft.deadlineDate ?? null,
     draftIsRework: draft.isRework,
     draftUrgent: draft.urgent ?? false,
     draftIsNonTechnicalJob: draft.isNonTechnicalJob,
+    ...(draft.replacesPlanId !== undefined ? { draftReplacesPlanId: draft.replacesPlanId } : {}),
     draftLinkedPlanId: draft.linkedPlanId ?? null,
     draftLinkedPlanVersion: draft.linkedPlanVersion ?? null,
     availablePlanHours: null,
@@ -667,9 +675,9 @@ export class DefaultJobPlanService implements JobPlanService {
       return parsed === null ? [] : [parsed];
     }));
 
-    return allowedDivisionIds.has(draftDivisionId)
-      ? draftDivisionId
-      : toNullableInt(session.user.divisionId);
+    if (allowedDivisionIds.has(draftDivisionId)) return draftDivisionId;
+    if (draft.isNonTechnicalJob) throw new Error("SCOPE_FORBIDDEN");
+    return toNullableInt(session.user.divisionId);
   }
 
   private parseDrafts(raw: string | null): JobPlanDraftRecord[] {
@@ -695,7 +703,14 @@ export class DefaultJobPlanService implements JobPlanService {
     if (isSelfServiceRequest(session)) {
       const redis = await this.redisFactory();
       return this.parseDrafts(await redis.get(buildLegacyMobileDraftKey(session.user.employeeId)))
-        .filter((draft) => draft.urgent && draft.assignedUserId === session.user.employeeId);
+        .filter((draft) => {
+          try {
+            assertSupplementalRequest(session, draft);
+            return true;
+          } catch {
+            return false;
+          }
+        });
     }
     const durableDrafts = (await this.repository.listQcReworkDrafts?.({
       employeeId: session.user.employeeId,
@@ -744,7 +759,7 @@ export class DefaultJobPlanService implements JobPlanService {
       for (const draft of drafts) assertSupplementalRequest(session, draft);
       const key = buildLegacyMobileDraftKey(session.user.employeeId);
       const preserved = this.parseDrafts(await redis.get(key))
-        .filter((draft) => !draft.urgent || draft.assignedUserId !== session.user.employeeId);
+        .filter((draft) => (!draft.urgent && !draft.isNonTechnicalJob) || draft.assignedUserId !== session.user.employeeId);
       await redis.set(key, JSON.stringify({ action: "save_draft", userId: session.user.employeeId, divisionId: session.user.divisionId,
         sourceType: "COUNTDOWN", items: [...preserved, ...drafts] }), {
         EX: JOB_PLAN_DRAFT_TTL_SECONDS,
@@ -1128,6 +1143,7 @@ export class DefaultJobPlanService implements JobPlanService {
       },
       input,
     );
+    if (!result.carId) throw new Error("ADDITIONAL_REFERENCE_INCOMPLETE");
 
     await this.auditService.log({
       actorId: session.user.employeeId,
@@ -1146,7 +1162,7 @@ export class DefaultJobPlanService implements JobPlanService {
     return {
       coreId: result.coreId,
       jobTypeId: result.jobTypeId,
-      carId: result.carId ?? input.carId,
+      carId: result.carId,
       unitName: result.unitName,
       divisionId: result.divisionId,
       divisionName: result.divisionName,
@@ -1179,13 +1195,14 @@ export class DefaultJobPlanService implements JobPlanService {
       limit: 1000,
     });
 
+    const rows = uppercaseOperationalData(result.data);
     const dateSuffix = `${query.dateStart}_${query.dateEnd}`;
     if (format === "xlsx") {
       return {
         fileName: `job-plan-${dateSuffix}.xlsx`,
         contentType:
           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        body: await buildWorkbook(result.data),
+        body: await buildWorkbook(rows),
       };
     }
 
@@ -1193,7 +1210,7 @@ export class DefaultJobPlanService implements JobPlanService {
       return {
         fileName: `job-plan-${dateSuffix}.pdf`,
         contentType: "application/pdf",
-        body: buildPdf(result.data, query),
+        body: buildPdf(rows, query),
       };
     }
 
@@ -1201,14 +1218,14 @@ export class DefaultJobPlanService implements JobPlanService {
       return {
         fileName: `job-plan-${dateSuffix}.svg`,
         contentType: "image/svg+xml; charset=utf-8",
-        body: buildImage(result.data, query),
+        body: buildImage(rows, query),
       };
     }
 
     return {
       fileName: `job-plan-${dateSuffix}.csv`,
       contentType: "text/csv; charset=utf-8",
-      body: buildCsv(result.data),
+      body: buildCsv(rows),
     };
   }
 }

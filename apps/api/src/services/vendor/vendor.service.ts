@@ -5,6 +5,8 @@ import type {
   ReceiveVendorRequest,
   VendorGridQuery,
   VendorRecord,
+  VendorDetailItem,
+  VendorContextReferences,
   VendorStatusUpdateRequest,
   VendorSummary,
 } from "@smsystem/contracts/vendor";
@@ -97,10 +99,11 @@ async function notifyWovApprovers(wovId: string, body: string, status: string): 
 }
 
 export interface VendorService {
+  contextReferences?(session:WebSession,input:{carId:string;masterPanelId?:number}):Promise<VendorContextReferences>;
   list(session: WebSession, query: VendorGridQuery): Promise<VendorListResult>;
   create(session: WebSession, input: CreateVendorRequest): Promise<{ wovId: string; accTracking: VendorRecord["accTracking"]; status: VendorRecord["status"] }>;
   update(session: WebSession, wovId: string, input: CreateVendorRequest): Promise<{ wovId: string; accTracking: VendorRecord["accTracking"]; status: VendorRecord["status"] }>;
-  findDetail(session: WebSession, wovId: string): Promise<{ ticket: VendorRecord } | null>;
+  findDetail(session: WebSession, wovId: string): Promise<{ ticket: VendorRecord; items?:VendorDetailItem[] } | null>;
   approve(session: WebSession, wovId: string, input: ApproveVendorRequest): Promise<{ wovId: string; accTracking: VendorRecord["accTracking"]; status: VendorRecord["status"] }>;
   updateStatus(session: WebSession, wovId: string, input: VendorStatusUpdateRequest): Promise<{ wovId: string; accTracking: VendorRecord["accTracking"]; status: VendorRecord["status"] }>;
   receive(session: WebSession, wovId: string, input: ReceiveVendorRequest): Promise<{ wovId: string; accTracking: VendorRecord["accTracking"]; status: VendorRecord["status"] }>;
@@ -114,6 +117,11 @@ export class DefaultVendorService implements VendorService {
       new MySqlAuditRepository(),
     ),
   ) {}
+
+  async contextReferences(session:WebSession,input:{carId:string;masterPanelId?:number}):Promise<VendorContextReferences>{
+    if(!this.repository.contextReferences)throw new Error("NATIVE_ACTION_UNAVAILABLE");
+    return this.repository.contextReferences({employeeId:session.user.employeeId,scope:session.user.scope,...input});
+  }
 
   private getReferences(session: WebSession) {
     return vendorReferenceCache.getOrCreate(
@@ -164,10 +172,13 @@ export class DefaultVendorService implements VendorService {
         actorId: session.user.employeeId,
         actorName: session.user.fullName,
         divisionName,
+        scope: session.user.scope,
       },
       input,
     );
     vendorListCache.clear();
+
+    if (this.repository instanceof MySqlVendorRepository) return result;
 
     await this.auditService.log({
       actorId: session.user.employeeId,
@@ -194,8 +205,9 @@ export class DefaultVendorService implements VendorService {
   ): Promise<{ wovId: string; accTracking: VendorRecord["accTracking"]; status: VendorRecord["status"] }> {
     const detail = await this.findDetail(session, wovId);
     if (!detail) throw new Error("VENDOR_WO_NOT_FOUND");
-    const result = await this.repository.update(wovId, input);
+    const result = await this.repository.update(wovId, input, {actorId:session.user.employeeId,actorName:session.user.fullName,divisionName:session.user.divisionName??"",scope:session.user.scope});
     vendorListCache.clear();
+    if (this.repository instanceof MySqlVendorRepository) return result;
     await this.auditService.log({
       actorId: session.user.employeeId,
       actorName: session.user.fullName,
@@ -223,7 +235,7 @@ export class DefaultVendorService implements VendorService {
     return result;
   }
 
-  async findDetail(session: WebSession, wovId: string): Promise<{ ticket: VendorRecord } | null> {
+  async findDetail(session: WebSession, wovId: string): Promise<{ ticket: VendorRecord; items?:VendorDetailItem[] } | null> {
     return this.repository.findById({
       employeeId: session.user.employeeId,
       scope: session.user.scope,
@@ -374,26 +386,8 @@ export class DefaultVendorService implements VendorService {
       throw new Error("INVALID_STATUS_TRANSITION");
     }
 
-    const result = await this.repository.cancel(wovId, input.reason);
+    const result = await this.repository.cancel(wovId, input.reason,{actor:session.user,input});
     vendorListCache.clear();
-    await this.auditService.log({
-      actorId: session.user.employeeId,
-      actorName: session.user.fullName,
-      action: "vendor.cancel",
-      module: "vendor",
-      recordId: wovId,
-      oldValue: {
-        status: detail.ticket.status,
-      },
-      newValue: result,
-    });
-    await notifyWov(
-      detail.ticket.requestedBy ? [detail.ticket.requestedBy] : [],
-      wovId,
-      "WO Vendor Dibatalkan",
-      `WOV ${detail.ticket.wovNumber} dibatalkan: ${input.reason}`,
-      result.status,
-    );
     return result;
   }
 }

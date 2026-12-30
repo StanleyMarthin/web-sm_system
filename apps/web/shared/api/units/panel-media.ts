@@ -33,7 +33,7 @@ export async function fetchPanelMedia(scope: PanelMediaScope) {
 
 export async function savePanelMedia(input: {
   unitId: string;
-  panelId: number;
+  panelId: number | null;
   destination: PanelMediaDestination;
   photoType: GalleryPhotoType;
   caption?: string;
@@ -66,7 +66,10 @@ export async function savePanelMedia(input: {
     if (!result.success) throw new Error(result.message);
     return;
   }
-  const base = panelPath(input.unitId, input.panelId);
+  if (destination.source !== "VENDOR" && input.panelId === null) throw new Error("Panel tujuan tidak tersedia.");
+  const base = destination.source === "VENDOR"
+    ? `${getApiBaseUrl()}/api/vendor/${encodeURIComponent(destination.sourceId)}/media`
+    : panelPath(input.unitId, input.panelId!);
   if (file) {
     const params = new URLSearchParams({ source: destination.source, sourceId: destination.sourceId, filename: file.name });
     const body = await readResponse(await fetch(`${base}/upload?${params}`, {
@@ -76,7 +79,7 @@ export async function savePanelMedia(input: {
       throw new Error("Respons unggah tidak valid.");
     url = body.data.publicUrl;
   }
-  await readResponse(await fetch(base, {
+  return readResponse(await fetch(base, {
     method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ source: destination.source, sourceId: destination.sourceId, caption: caption?.trim() || null, url, mediaType: input.mediaType ?? (file?.type === "video/mp4" ? "VIDEO" : "PHOTO") }),
   }));

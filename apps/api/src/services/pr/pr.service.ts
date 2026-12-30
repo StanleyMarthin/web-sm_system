@@ -167,11 +167,14 @@ export class DefaultPrService implements PrService {
         actorId: session.user.employeeId,
         actorName: session.user.fullName,
         divisionName,
+        scope: session.user.scope,
       },
       input,
     );
     prListCache.clear();
     prCriticalCache.clear();
+
+    if (this.repository instanceof MySqlPrRepository) return result;
 
     await this.auditService.log({
       actorId: session.user.employeeId,
@@ -198,9 +201,10 @@ export class DefaultPrService implements PrService {
   ): Promise<{ prId: string; accTracking: PrRecord["accTracking"]; status: PrRecord["status"] }> {
     const detail = await this.findDetail(session, prId);
     if (!detail) throw new Error("PR_NOT_FOUND");
-    const result = await this.repository.update(prId, input);
+    const result = await this.repository.update(prId, input, {actorId:session.user.employeeId,actorName:session.user.fullName,divisionName:session.user.divisionName??"",scope:session.user.scope});
     prListCache.clear();
     prCriticalCache.clear();
+    if (this.repository instanceof MySqlPrRepository) return result;
     await this.auditService.log({
       actorId: session.user.employeeId,
       actorName: session.user.fullName,
@@ -375,24 +379,9 @@ export class DefaultPrService implements PrService {
       throw new Error("INVALID_STATUS_TRANSITION");
     }
 
-    const result = await this.repository.cancel(prId, input.reason);
+    const result = await this.repository.cancel(prId, input.reason,{actor:session.user,input});
     prListCache.clear();
     prCriticalCache.clear();
-    await this.auditService.log({
-      actorId: session.user.employeeId,
-      actorName: session.user.fullName,
-      action: "pr.cancel",
-      module: "pr",
-      recordId: prId,
-      oldValue: {
-        status: detail.header.status,
-      },
-      newValue: result,
-    });
-    await notifyPr(
-      [detail.header.requestedBy], prId, "Purchase Request Dibatalkan",
-      `PR ${detail.header.prNumber} dibatalkan: ${input.reason}`, result.status,
-    );
     return result;
   }
 }

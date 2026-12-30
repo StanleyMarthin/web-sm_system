@@ -110,6 +110,8 @@ const jobPlanRuntimeReadItemBaseSchema = z.object({
   planned_finish_minute: z.number().int(),
   planned_work_minutes: z.number().int(),
   approval_state: jobPlanRuntimeApprovalStateSchema,
+  approval_stage_code: z.string().trim().min(1).nullable().optional(),
+  approval_stage_label: z.string().trim().min(1).nullable().optional(),
   available_actions: z.array(z.string()).optional(),
   availableActions: z.array(z.string()).optional(),
   execution_state: jobPlanRuntimeExecutionStateSchema,
@@ -141,6 +143,7 @@ const jobPlanRuntimeReadItemBaseSchema = z.object({
   execution_budget_minutes: z.number().int().positive().nullable().optional(),
   execution_deadline: z.string().datetime({ offset: true }).nullable().optional(),
   continuation_of: z.string().nullable().optional(),
+  replaces_plan_id: z.string().trim().min(1).max(100).nullable().optional(),
   replaced_by_plan_id: z.string().nullable().optional(),
   has_monitoring: z.boolean().nullable().optional(),
   qc_reviewed: z.boolean().nullable().optional(),
@@ -149,6 +152,7 @@ const jobPlanRuntimeReadItemBaseSchema = z.object({
   execution_segments: z.array(jobPlanRuntimeExecutionSegmentSchema).optional(),
   is_technical: z.boolean().optional(),
   photos: jobPlanPhotosSchema.optional(),
+  photo_captions: z.record(z.string(), z.string().max(500)).optional(),
   monitoring_history: z.array(jobPlanRuntimeMonitoringHistorySchema).default([]),
   live_state_available: z.boolean().default(true),
   read_only: z.boolean().default(false),
@@ -170,6 +174,13 @@ export const jobPlanRuntimeListEnvelopeSchema = z.object({
   }),
 });
 
+export const jobPlanRuntimeDetailEnvelopeSchema = z.object({
+  statusCode: z.number().int(),
+  success: z.boolean(),
+  message: z.string(),
+  data: jobPlanRuntimeReadItemSchema,
+});
+
 const commandIdSchema = z.string().trim().min(1).max(120);
 const userIdSchema = z.string().trim().min(1).max(100);
 const planIdSchema = z.string().trim().min(1).max(100);
@@ -178,6 +189,7 @@ const workMinuteSchema = z.number().int().positive().max(24 * 60);
 
 export const createJobPlanRuntimeRequestSchema = z.object({
   userId: userIdSchema,
+  replacesPlanId: planIdSchema.nullable().optional(),
   draftItemId: z.string().trim().min(1).max(120).optional(),
   coreId: z.string().trim().min(1).max(100),
   employeeId: z.string().trim().min(1).max(100),
@@ -190,6 +202,7 @@ export const createJobPlanRuntimeRequestSchema = z.object({
   isOvertime: z.boolean().default(false),
   isRework: z.boolean().default(false),
   isPriority: z.boolean().default(false),
+  isNonTechnicalJob: z.boolean().optional(),
   urgent: z.boolean().optional(),
 });
 

@@ -13,6 +13,7 @@ export const warehouseRequestTransactionTypeSchema = z.enum([
   "PEMINJAMAN",
   "PENGAMBILAN",
   "TRANSFER_PART",
+  "PENYIMPANAN",
 ]);
 
 export const warehouseItemCategorySchema = z.enum([
@@ -335,6 +336,18 @@ export const warehouseItemRecordSchema = z.object({
   usageCount: z.number().int().min(0),
   lastUsedAt: z.string().nullable(),
   updatedAt: z.string().nullable(),
+  partNumber: z.string().nullable().optional(),
+  brandName: z.string().nullable().optional(),
+  specification: z.string().nullable().optional(),
+  trackingPolicy: z.enum(["QUANTITY", "INDIVIDUAL", "CONTAINER"]).optional(),
+  qcRequired: z.boolean().optional(),
+  returnRequired: z.boolean().optional(),
+  verificationStatus: z.enum(["PROVISIONAL", "VERIFIED", "REDIRECTED"]).optional(),
+  canonicalItemId: z.string().nullable().optional(),
+  canonicalItemName: z.string().nullable().optional(),
+  verifiedBy: z.string().nullable().optional(),
+  verifiedAt: z.string().nullable().optional(),
+  documentVersion: z.number().int().positive().optional(),
 });
 
 export const warehouseItemsEnvelopeSchema = z.object({
@@ -345,7 +358,7 @@ export const warehouseItemsEnvelopeSchema = z.object({
   query: gridQueryStateSchema,
 });
 
-export const warehouseEditableItemCategorySchema = z.enum(["BAHAN", "TOOLS"]);
+export const warehouseEditableItemCategorySchema = warehouseItemCategorySchema;
 
 export const createWarehouseItemSchema = z.object({
   itemCode: z.string().trim().max(64).nullable().optional().default(null),
@@ -354,11 +367,26 @@ export const createWarehouseItemSchema = z.object({
   uom: z.string().trim().max(20).nullable().optional().default(null),
   description: z.string().trim().max(255).nullable().optional().default(null),
   isActive: z.boolean().optional().default(true),
+  partNumber: z.string().trim().max(100).nullable().optional(),
+  brandName: z.string().trim().max(100).nullable().optional(),
+  specification: z.string().trim().max(4000).nullable().optional(),
+  trackingPolicy: z.enum(["QUANTITY", "INDIVIDUAL", "CONTAINER"]).optional(),
+  qcRequired: z.boolean().optional(),
+  returnRequired: z.boolean().optional(),
 });
 
 export const updateWarehouseItemSchema = createWarehouseItemSchema.extend({
   itemId: z.string().trim().min(1).max(64),
+  expectedVersion: z.number().int().positive().optional(),
 });
+
+export const warehouseItemLifecycleSchema = z.discriminatedUnion("action", [
+  z.object({ action:z.literal("VERIFY"),itemId:z.string().min(1).max(36),expectedVersion:z.number().int().positive(),operationKey:z.string().min(1).max(100),businessEventKey:z.string().min(1).max(100) }).strict(),
+  z.object({ action:z.literal("REDIRECT"),itemId:z.string().min(1).max(36),canonicalItemId:z.string().min(1).max(36),expectedVersion:z.number().int().positive(),operationKey:z.string().min(1).max(100),businessEventKey:z.string().min(1).max(100) }).strict(),
+]);
+export type WarehouseItemLifecycle = z.infer<typeof warehouseItemLifecycleSchema>;
+export const warehouseItemLifecycleResultSchema=z.object({itemId:z.string(),status:z.enum(["VERIFIED","REDIRECTED"]),version:z.number().int().positive(),canonicalItemId:z.string().nullable()});
+export const warehouseItemLifecycleEnvelopeSchema=z.object({success:z.boolean(),message:z.string(),data:warehouseItemLifecycleResultSchema});
 
 export const warehouseItemMutationEnvelopeSchema = z.object({
   success: z.boolean(),
@@ -379,6 +407,7 @@ export const warehouseMaterialUsageRecordSchema = z.object({
   itemName: z.string(),
   itemCategory: warehouseItemCategorySchema,
   qty: z.number(),
+  quantityExact:z.string().regex(/^-?\d+(?:\.\d+)?$/u).optional(),
   uom: z.string(),
   pricePerUnit: z.number().nullable(),
   totalPrice: z.number().nullable(),
@@ -396,6 +425,9 @@ export const warehouseMaterialUsageEnvelopeSchema = z.object({
 
 export const warehouseStorageLocationRecordSchema = z.object({
   storageLocationId: z.number().int(),
+  warehouseId: z.number().int().positive().nullable().optional(),
+  warehouseCode: z.string().nullable().optional(),
+  warehouseName: z.string().nullable().optional(),
   locationType: warehouseLocationTypeSchema,
   zone: z.string().nullable(),
   rack: z.string().nullable(),
@@ -405,12 +437,26 @@ export const warehouseStorageLocationRecordSchema = z.object({
   itemCount: z.number().int().min(0),
 });
 
+export const warehouseMasterRecordSchema=z.object({
+  warehouseId:z.number().int().positive(),
+  warehouseCode:z.string(),warehouseName:z.string(),warehouseType:z.string(),isActive:z.boolean(),locationCount:z.number().int().min(0),
+});
+export const warehouseMastersEnvelopeSchema=z.object({success:z.boolean(),message:z.string(),data:z.array(warehouseMasterRecordSchema),meta:gridMetaSchema,query:gridQueryStateSchema});
+export const saveWarehouseMasterSchema=z.object({
+  warehouseId:z.number().int().positive().optional(),
+  warehouseCode:z.string().trim().min(1).max(30),warehouseName:z.string().trim().min(1).max(255),warehouseType:z.enum(["RESTORE","STOCK","BAHAN","TOOLS"]),isActive:z.boolean(),
+  expected:z.object({warehouseCode:z.string(),warehouseName:z.string(),warehouseType:z.string(),isActive:z.boolean()}).optional(),
+  operationKey:z.string().trim().min(1).max(100),businessEventKey:z.string().trim().min(1).max(160),
+}).strict().superRefine((input,context)=>{if(input.warehouseId&&!input.expected)context.addIssue({code:"custom",path:["expected"],message:"Muat ulang gudang sebelum menyimpan perubahan."});});
+export const warehouseMasterMutationEnvelopeSchema=z.object({success:z.boolean(),message:z.string(),data:warehouseMasterRecordSchema});
+
 export const warehouseStorageLocationsEnvelopeSchema = z.object({
   success: z.boolean(),
   message: z.string(),
   data: z.array(warehouseStorageLocationRecordSchema),
   meta: gridMetaSchema,
   query: gridQueryStateSchema,
+  references: z.object({ warehouses: z.array(warehouseReferenceOptionSchema) }).optional(),
 });
 
 export const warehouseStockOpnameRecordSchema = z.object({
@@ -479,6 +525,7 @@ export const warehousePendingApprovalEnvelopeSchema = z.object({
 });
 
 export const warehouseMutationResultSchema = z.object({
+  approvalStartError:z.string().optional(),
   transactionId: z.string(),
   approvalStatus: warehouseApprovalStatusSchema,
   itemStatus: warehouseItemStatusSchema,
@@ -492,6 +539,8 @@ export const warehouseMutationEnvelopeSchema = z.object({
 });
 
 export const createWarehouseRequestSchema = z.object({
+  operationKey: z.string().trim().min(8).max(100).optional(),
+  businessEventKey: z.string().trim().min(8).max(100).optional(),
   carId: z.string().trim().min(1).max(64),
   coreId: z.string().trim().max(64).nullable().optional().default(null),
   unitName: z.string().trim().max(255).nullable().optional().default(null),
@@ -511,6 +560,8 @@ export const createWarehouseRequestSchema = z.object({
   targetSearchDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).nullable().optional().default(null),
   deadlineDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/u).nullable().optional().default(null),
   notes: z.string().trim().max(1000).nullable().optional().default(null),
+  photoUrls: z.array(z.string().url()).max(20).optional(),
+  itemCondition: warehouseItemConditionSchema.nullable().optional(),
 });
 
 export const warehouseApproveRequestSchema = z.object({
@@ -605,6 +656,7 @@ export const warehouseStockAdjustmentMutationEnvelopeSchema = z.object({
 
 export const createWarehouseStorageLocationSchema = z.object({
   locationType: warehouseLocationTypeSchema,
+  warehouseId: z.number().int().positive().nullable().optional(),
   zone: z.string().trim().max(50).nullable().optional().default(null),
   rack: z.string().trim().max(50).nullable().optional().default(null),
   shelf: z.string().trim().max(50).nullable().optional().default(null),
@@ -614,6 +666,7 @@ export const createWarehouseStorageLocationSchema = z.object({
 
 export const updateWarehouseStorageLocationSchema = z.object({
   storageLocationId: z.number().int().positive(),
+  warehouseId: z.number().int().positive().nullable().optional(),
   locationType: warehouseLocationTypeSchema.optional(),
   zone: z.string().trim().max(50).nullable().optional().default(null),
   rack: z.string().trim().max(50).nullable().optional().default(null),
@@ -716,6 +769,8 @@ export type CreateWarehouseItem = z.infer<typeof createWarehouseItemSchema>;
 export type UpdateWarehouseItem = z.infer<typeof updateWarehouseItemSchema>;
 export type WarehouseMaterialUsageRecord = z.infer<typeof warehouseMaterialUsageRecordSchema>;
 export type WarehouseStorageLocationRecord = z.infer<typeof warehouseStorageLocationRecordSchema>;
+export type WarehouseMasterRecord=z.infer<typeof warehouseMasterRecordSchema>;
+export type SaveWarehouseMaster=z.infer<typeof saveWarehouseMasterSchema>;
 export type WarehouseStockOpnameRecord = z.infer<typeof warehouseStockOpnameRecordSchema>;
 export type WarehouseStockAdjustmentRecord = z.infer<typeof warehouseStockAdjustmentRecordSchema>;
 export type WarehouseMutationResult = z.infer<typeof warehouseMutationResultSchema>;

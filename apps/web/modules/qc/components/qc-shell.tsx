@@ -19,14 +19,18 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   approveQcFinalChecklist,
+  fetchQcQueue,
+  fetchQcRecheck,
+  fetchQcRework,
   passQc,
   rejectQc,
 } from "@/shared/api/qc/qc";
 import { humanizeCodeLabel } from "@/shared/format/humanize";
 import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
+import { gridPageParams, useCompleteGridRows } from "@/shared/datagrid/complete-grid-rows";
 import { DataGridStatusBadge } from "@/shared/datagrid/status-badge";
 import { SearchableSelect } from "@/shared/ui/compact";
 import { useDataGridState } from "@/shared/datagrid/use-data-grid-state";
@@ -140,8 +144,8 @@ function filterValue(state: QcGridQuery, field: string) {
 
 export function QcShell({
   activeTab,
-  rows,
-  meta,
+  rows: pageRows,
+  meta: pageMeta,
   state,
   references,
   summary,
@@ -154,6 +158,13 @@ export function QcShell({
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const gridState = useDataGridState(state);
+  const fetchPage = useCallback((page: number) => {
+    const fetchGrid = activeTab === "rework" ? fetchQcRework : activeTab === "recheck" ? fetchQcRecheck : fetchQcQueue;
+    return fetchGrid("", gridPageParams(state, page));
+  }, [state, activeTab]);
+  const query = useMemo(() => ({ ...state, tab: activeTab }), [state, activeTab]);
+  const complete = useCompleteGridRows({ rows: pageRows, meta: pageMeta, query, rowKey: "coreId", fetchPage });
+  const { rows, meta } = complete;
   const [passForm, setPassForm] = useState<PassFormState>(emptyPassForm(detail));
   const [rejectForm, setRejectForm] = useState<RejectFormState>(emptyRejectForm(detail));
   const [finalNotes, setFinalNotes] = useState(finalChecklist?.checklist.notes ?? "");
@@ -472,6 +483,8 @@ export function QcShell({
             </div>
 
             <SmsAgGrid<QcQueueRecord>
+              key={complete.key}
+              filterRows={complete.filterRows}
               heightClassName="h-[calc(100svh-330px)] min-h-[30rem]"
               rowData={rows}
               columnDefs={columns}

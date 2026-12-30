@@ -231,7 +231,7 @@ function buildOrderBy(columns: Set<string>, sortBy: string, direction: "asc" | "
     inspectionDate: inspectionDateExpression(columns),
     unitName: "c.unit_name",
     divisionName: "d.name",
-    jobName: "COALESCE(wo.job_detail, jt.job_name, cd.section_name, cd.task_category)",
+    jobName: "COALESCE(wo.job_detail, jt.job_name, cd.work_description, cd.task_category)",
     resultStatus: "qc.result_status",
     priorityLevel: priorityLevelExpression(columns),
     followupStatus: followupStatusExpression(columns),
@@ -251,8 +251,8 @@ function buildSearchClause(query: QaGridQuery, params: unknown[]): string[] {
     `(
       c.unit_name LIKE ?
       OR COALESCE(d.name, '') LIKE ?
-      OR COALESCE(cd.section_name, mp.panel_name, mp.name_part, '') LIKE ?
-      OR COALESCE(wo.job_detail, jt.job_name, cd.section_name, cd.task_category) LIKE ?
+      OR COALESCE(cd.work_description, mp.panel_name, mp.name_part, '') LIKE ?
+      OR COALESCE(wo.job_detail, jt.job_name, cd.work_description, cd.task_category) LIKE ?
       OR COALESCE(emp.full_name, '') LIKE ?
     )`,
   ];
@@ -332,8 +332,8 @@ function baseSelectSql(columns: Set<string>) {
       c.unit_name AS unitName,
       cd.division_id AS divisionId,
       d.name AS divisionName,
-      COALESCE(cd.section_name, mp.panel_name, mp.name_part) AS panelName,
-      COALESCE(wo.job_detail, jt.job_name, cd.section_name, cd.task_category) AS jobName,
+      COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
+      COALESCE(wo.job_detail, jt.job_name, cd.work_description, cd.task_category) AS jobName,
       ${qcColumn(columns, "inspector_id")} AS inspectorId,
       emp.full_name AS inspectorName,
       ${qcColumn(columns, "qc_level")} AS qcLevel,

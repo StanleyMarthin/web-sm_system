@@ -42,7 +42,7 @@ export interface CatalogDraftRow {
   position: string;
   qtyNormal: string;
   isRestoration: boolean;
-  availabilityStatus: "UNKNOWN" | "AVAILABLE" | "NOT_AVAILABLE" | null;
+  availabilityStatus: "UNKNOWN" | "AVAILABLE" | "NOT_AVAILABLE" | "INSTALLED" | "REMOVED" | "STORED" | null;
   conditionStatus: "UNKNOWN" | "GOOD" | "RESTORE" | "NOT_USABLE" | null;
   surveyStatus: "BELUM_DIDATA" | "SUDAH_DIDATA" | "MASTER_PANEL_CREATED";
 }

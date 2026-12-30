@@ -1,24 +1,27 @@
-import { parseGridQueryParams } from "@smsystem/contracts/grid";
+import { parseGridFilterToken, parseGridQueryParams } from "@smsystem/contracts/grid";
 import {
   countdownCreateRequestSchema,
+  countdownBatchCreateRequestSchema,
   countdownRevisionDecisionSchema,
   countdownRevisionRequestSchema,
   countdownStatusSchema,
+  countdownTaskCategorySchema,
   countdownUpdateRequestSchema,
+  countdownTargetReductionSchema,
 } from "@smsystem/contracts/countdown";
 import { permissionCodes } from "@smsystem/permissions";
 import { errorResponse, successResponse, withCors } from "@/http/response";
 import { parseJsonBody } from "@/http/request";
 import { requireSession } from "@/middleware/auth.middleware";
-import { requirePermission } from "@/middleware/permission.middleware";
+import { requireAnyPermission, requirePermission } from "@/middleware/permission.middleware";
 import type { AuthService } from "@/services/auth/auth.service";
-import type { CountdownService } from "@/services/countdown/countdown.service";
+import { canCreateCountdown, countdownCapabilities, type CountdownService } from "@/services/countdown/countdown.service";
 import type { WebSession } from "@/services/auth/session.service";
 
 function canManageCountdown(session: WebSession): boolean {
   return (
     session.user.scope.canViewAllUnits &&
-    session.user.permissions.includes(permissionCodes.updatePlan)
+    session.user.permissions.includes(permissionCodes.countdownUpdate)
   );
 }
 
@@ -46,13 +49,14 @@ async function requireViewCountdownSession(
 async function requireManageCountdownSession(
   request: Request,
   authService: AuthService,
+  permissionCode: string,
 ) {
   const sessionResult = await requireSession(request, authService);
   if ("response" in sessionResult) {
     return sessionResult;
   }
 
-  if (!canManageCountdown(sessionResult.session)) {
+  if (!sessionResult.session.user.scope.canViewAllUnits || !sessionResult.session.user.permissions.includes(permissionCode)) {
     return {
       response: errorResponse(
         request,
@@ -68,6 +72,21 @@ async function requireManageCountdownSession(
 
 function mapCountdownError(request: Request, error: unknown): Response {
   if (error instanceof Error) {
+    if (error.message === "OPERATION_CONFLICT") return errorResponse(request, "Isian pengajuan berbeda dari percobaan sebelumnya. Muat ulang sebelum mengirim kembali.", 409, error.message);
+    if (error.message === "INVALID_FILTER_FIELD") return errorResponse(request, "Kolom filter tidak valid.", 400, error.message);
+    if (error.message === "COUNTDOWN_REVISION_REQUIRED") return errorResponse(request, "Target awal tetap disimpan. Gunakan pengajuan revisi atau pemangkasan untuk mengubah target jam.", 409, error.message);
+    if (error.message === "COUNTDOWN_MONITORING_NOT_IN_PROGRESS") return errorResponse(request, "Pengajuan dari Monitoring hanya tersedia untuk pekerjaan yang sedang berjalan.", 409, error.message);
+    if (error.message === "COUNTDOWN_MONITORING_CONTEXT_INVALID") return errorResponse(request, "Pekerjaan monitoring tidak sesuai Countdown yang dipilih.", 400, error.message);
+    if (error.message === "COUNTDOWN_BALANCE_SYNC_PENDING") return errorResponse(request,
+      "Target sudah tersimpan. Sinkronisasi saldo Tugas tertunda; coba simpan kembali dengan isian yang sama.", 503, error.message,
+      (error as Error & { data?: Record<string, unknown> }).data);
+    if (error.message === "COUNTDOWN_TARGET_PARTIAL") return errorResponse(request,
+      "Jam Plan sudah direvisi. Pemangkasan Countdown belum tersimpan; coba simpan kembali dengan isian yang sama.", 409, error.message,
+      (error as Error & { data?: Record<string, unknown> }).data);
+    if (["COUNTDOWN_STALE_TARGET", "COUNTDOWN_PLAN_STALE", "COUNTDOWN_COMMAND_CONFLICT"].includes(error.message)) return errorResponse(request, "Target atau Plan sudah berubah. Muat ulang sebelum menyimpan revisi.", 409, error.message);
+    if (["COUNTDOWN_REDUCTION_INVALID", "COUNTDOWN_PLAN_MISMATCH"].includes(error.message)) return errorResponse(request, "Sisa waktu baru atau Plan yang dipilih tidak sesuai.", 400, error.message);
+    if (error.message === "COUNTDOWN_PLAN_UNAVAILABLE") return errorResponse(request, "Layanan Plan belum bisa dihubungi. Isian revisi belum dihapus.", 503, error.message);
+    if (error.message === "COUNTDOWN_PLAN_REDUCTION_FAILED") return errorResponse(request, "Jam Plan belum dapat direvisi. Muat ulang Plan dan periksa tahap persetujuannya.", 409, error.message);
     if (error.message === "UNIT_ON_HOLD") return errorResponse(request, "Unit sedang HOLD. Jobdesc baru tidak dapat dibuat.", 409, "UNIT_ON_HOLD");
     if (error.message === "SCOPE_FORBIDDEN") {
       return errorResponse(
@@ -120,7 +139,8 @@ function mapCountdownError(request: Request, error: unknown): Response {
       error.message === "COUNTDOWN_DEADLINE_INVALID" ||
       error.message === "COUNTDOWN_TASK_CATEGORY_INVALID" ||
       error.message === "COUNTDOWN_STATUS_INVALID" ||
-      error.message === "COUNTDOWN_PANEL_INVALID"
+      error.message === "COUNTDOWN_PANEL_INVALID" ||
+      error.message === "COUNTDOWN_FINDING_INVALID"
     ) {
       return errorResponse(
         request,
@@ -150,7 +170,16 @@ export async function handleCountdownListRoute(
   }
 
   try {
+    const filterTokens = new URL(request.url).searchParams.getAll("filter");
+    if (filterTokens.some(token => /^[^:]+:(in|notIn):/u.test(token) && !parseGridFilterToken(token))) return errorResponse(request, "Pilihan filter tidak valid.", 400, "INVALID_FILTER_VALUES");
     const query = parseGridQueryParams(new URL(request.url).searchParams);
+    const url = new URL(request.url);
+    const field = url.searchParams.get("filterValues");
+    if (field !== null) {
+      const search = url.searchParams.get("valueSearch") ?? "";
+      if (field.length > 50 || search.length > 100 || !countdownService.filterValues) return errorResponse(request, "Permintaan daftar nilai tidak valid.", 400, "INVALID_FILTER_FIELD");
+      return withCors(request, Response.json({ success: true, message: "Daftar nilai filter", data: await countdownService.filterValues(sessionResult.session, query, field, search) }));
+    }
     const result = await countdownService.list(sessionResult.session, query);
 
     return withCors(
@@ -161,6 +190,7 @@ export async function handleCountdownListRoute(
         data: result.data,
         references: result.references,
         canManage: result.canManage,
+        ...countdownCapabilities(sessionResult.session),
         meta: result.meta,
         query: result.query,
       }),
@@ -192,7 +222,7 @@ export async function handleCountdownDetailRoute(
       );
     }
 
-    const { canRequestRevision, canApproveRevision, canApproveMoRevision, ...countdownData } = countdown;
+    const { canRequestRevision, canApproveRevision, canApproveMoRevision, canReduceTarget, ...countdownData } = countdown;
     return withCors(
       request,
       Response.json({
@@ -202,9 +232,11 @@ export async function handleCountdownDetailRoute(
           countdown: countdownData,
         },
         canManage: canManageCountdown(sessionResult.session),
+        ...countdownCapabilities(sessionResult.session),
         canRequestRevision,
         canApproveRevision,
         canApproveMoRevision,
+        canReduceTarget,
       }),
     );
   } catch (error) {
@@ -232,6 +264,37 @@ export async function handleCountdownRevisionRequestRoute(
   }
 }
 
+export async function handleCountdownTargetReductionContextRoute(request: Request, countdownId: string, authService: AuthService, countdownService: CountdownService): Promise<Response> {
+  const session = await requireSession(request, authService);
+  if ("response" in session) return session.response;
+  const permission = requirePermission(request, session.session, permissionCodes.countdownReduceTarget);
+  if ("response" in permission) return permission.response;
+  try {
+    const detail = await countdownService.detail(session.session, countdownId);
+    if (!detail) return errorResponse(request, "Countdown tidak ditemukan.", 404, "COUNTDOWN_NOT_FOUND");
+    const { countdownId: id, carId, divisionId, panelName, sectionName, jobTypeName, status,
+      targetHoursInitial, timeExtensionHours, targetHoursRevised, totalActualHours, remainingHours } = detail;
+    return successResponse(request, "Konteks pemangkasan target siap.", {
+      countdown: { countdownId: id, carId, divisionId, panelName, sectionName, jobTypeName, status,
+        targetHoursInitial, timeExtensionHours, targetHoursRevised, totalActualHours, remainingHours },
+      canReduceTarget: detail.canReduceTarget,
+    });
+  } catch (error) { return mapCountdownError(request, error); }
+}
+
+export async function handleCountdownTargetReductionRoute(request: Request, countdownId: string, authService: AuthService, countdownService: CountdownService): Promise<Response> {
+  const session = await requireSession(request, authService);
+  if ("response" in session) return session.response;
+  const permission = requirePermission(request, session.session, permissionCodes.countdownReduceTarget);
+  if ("response" in permission) return permission.response;
+  const body = await parseJsonBody(request, countdownTargetReductionSchema);
+  if (!body.success) return body.response;
+  try {
+    const reduction = await countdownService.reduceTarget(session.session, countdownId, body.data);
+    return successResponse(request, "Target Countdown berhasil dipangkas.", { reduction });
+  } catch (error) { return mapCountdownError(request, error); }
+}
+
 export async function handleCountdownRevisionApprovalRoute(
   request: Request,
   countdownId: string,
@@ -240,7 +303,7 @@ export async function handleCountdownRevisionApprovalRoute(
 ): Promise<Response> {
   const sessionResult = await requireViewCountdownSession(request, authService);
   if ("response" in sessionResult) return sessionResult.response;
-  const permissionResult = requirePermission(request, sessionResult.session, permissionCodes.countdownSubmitApproval);
+  const permissionResult = requireAnyPermission(request, sessionResult.session, [permissionCodes.countdownSubmitApproval, permissionCodes.countdownApproveRevisionFinal]);
   if ("response" in permissionResult) return permissionResult.response;
   const body = await parseJsonBody(request, countdownRevisionDecisionSchema);
   if (!body.success) return body.response;
@@ -261,6 +324,9 @@ export async function handleCountdownTemplateRoute(
   if ("response" in sessionResult) {
     return sessionResult.response;
   }
+
+  const access = requireAnyPermission(request, sessionResult.session, [permissionCodes.countdownImport]);
+  if ("response" in access) return access.response;
 
   try {
     const workbook = await countdownService.buildTemplateWorkbook();
@@ -296,6 +362,9 @@ export async function handleCountdownDownloadRoute(
     return sessionResult.response;
   }
 
+  const access = requireAnyPermission(request, sessionResult.session, [permissionCodes.countdownExport]);
+  if ("response" in access) return access.response;
+
   const searchParams = new URL(request.url).searchParams;
   const unitId = searchParams.get("unitId")?.trim();
   if (!unitId) {
@@ -313,12 +382,16 @@ export async function handleCountdownDownloadRoute(
   if (status && !status.success) {
     return errorResponse(request, "status tidak valid.", 400, "COUNTDOWN_STATUS_INVALID");
   }
+  const categoryValue = searchParams.get("taskCategory")?.trim();
+  const category = categoryValue ? countdownTaskCategorySchema.safeParse(categoryValue) : null;
+  if (category && !category.success) return errorResponse(request, "Asal pekerjaan tidak valid.", 400, "COUNTDOWN_CATEGORY_INVALID");
 
   try {
     const workbook = await countdownService.download(sessionResult.session, {
       unitId,
       ...(divisionId ? { divisionId } : {}),
       ...(status?.success ? { status: status.data } : {}),
+      ...(category?.success ? { taskCategory: category.data } : {}),
     });
     return withCors(
       request,
@@ -334,14 +407,29 @@ export async function handleCountdownDownloadRoute(
   }
 }
 
+export async function handleCountdownBatchCreateRoute(request: Request, authService: AuthService, countdownService: CountdownService): Promise<Response> {
+  const session = await requireSession(request, authService);
+  if ("response" in session) return session.response;
+  if (!canCreateCountdown(session.session)) return errorResponse(request, "Anda tidak memiliki izin membuat Countdown.", 403, "COUNTDOWN_CREATE_FORBIDDEN");
+  const parsed = await parseJsonBody(request, countdownBatchCreateRequestSchema);
+  if (!parsed.success) return parsed.response;
+  try {
+    const countdownIds = await countdownService.createBatch(session.session, parsed.data);
+    return withCors(request, Response.json({ success: true, message: `${countdownIds.length} Countdown berhasil dibuat.`, data: { countdownIds } }, { status: 201 }));
+  } catch (error) { return mapCountdownError(request, error); }
+}
+
 export async function handleCountdownCreateRoute(
   request: Request,
   authService: AuthService,
   countdownService: CountdownService,
 ): Promise<Response> {
-  const sessionResult = await requireManageCountdownSession(request, authService);
+  const sessionResult = await requireSession(request, authService);
   if ("response" in sessionResult) {
     return sessionResult.response;
+  }
+  if (!canCreateCountdown(sessionResult.session)) {
+    return errorResponse(request, "Anda tidak memiliki izin membuat Countdown.", 403, "COUNTDOWN_CREATE_FORBIDDEN");
   }
 
   const parsedBody = await parseJsonBody(request, countdownCreateRequestSchema);
@@ -360,7 +448,9 @@ export async function handleCountdownCreateRoute(
           data: {
             countdown,
           },
-          canManage: true,
+          canManage: canManageCountdown(sessionResult.session),
+          ...countdownCapabilities(sessionResult.session),
+          canCreate: true,
         },
         { status: 201 },
       ),
@@ -376,7 +466,7 @@ export async function handleCountdownUpdateRoute(
   authService: AuthService,
   countdownService: CountdownService,
 ): Promise<Response> {
-  const sessionResult = await requireManageCountdownSession(request, authService);
+  const sessionResult = await requireManageCountdownSession(request, authService, permissionCodes.countdownUpdate);
   if ("response" in sessionResult) {
     return sessionResult.response;
   }
@@ -423,7 +513,7 @@ export async function handleCountdownDeleteRoute(
   authService: AuthService,
   countdownService: CountdownService,
 ): Promise<Response> {
-  const sessionResult = await requireManageCountdownSession(request, authService);
+  const sessionResult = await requireManageCountdownSession(request, authService, permissionCodes.countdownDelete);
   if ("response" in sessionResult) {
     return sessionResult.response;
   }
@@ -460,7 +550,7 @@ export async function handleCountdownImportRoute(
   authService: AuthService,
   countdownService: CountdownService,
 ): Promise<Response> {
-  const sessionResult = await requireManageCountdownSession(request, authService);
+  const sessionResult = await requireManageCountdownSession(request, authService, permissionCodes.countdownImport);
   if ("response" in sessionResult) {
     return sessionResult.response;
   }

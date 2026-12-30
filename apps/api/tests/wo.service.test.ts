@@ -197,6 +197,7 @@ describe("DefaultWoService", () => {
           return;
         },
       } satisfies AuditService,
+      { start: async () => ({}) } as never,
     );
 
     const result = await service.create(globalSession, {

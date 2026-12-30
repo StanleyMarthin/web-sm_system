@@ -56,6 +56,14 @@ function mapBubutInvoiceError(request: Request, error: unknown): Response {
     if (error.message === "BUBUT_INVOICE_INVALID_STATE") {
       return errorResponse(request, "State invoice tidak valid untuk aksi ini.", 409, "BUBUT_INVOICE_INVALID_STATE");
     }
+    if (error.message === "BUBUT_INVOICE_UNPRICED_MATERIAL") {
+      return errorResponse(
+        request,
+        "Material WO Bubut belum memiliki harga terverifikasi sehingga invoice belum dapat dirilis atau diperbarui.",
+        409,
+        "BUBUT_INVOICE_UNPRICED_MATERIAL",
+      );
+    }
   }
 
   if (

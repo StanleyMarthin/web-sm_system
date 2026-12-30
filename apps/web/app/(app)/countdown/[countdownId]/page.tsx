@@ -1,5 +1,6 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
+import { permissionCodes } from "@smsystem/permissions";
 import { CountdownDetailShell } from "@/modules/countdown/components/countdown-detail-shell";
 import { fetchCountdownDetail } from "@/shared/api/countdown/countdown";
 import { fetchCurrentUser } from "@/shared/auth/server";
@@ -44,9 +45,12 @@ async function CountdownDetailPageContent({ params }: CountdownDetailPageProps) 
     <CountdownDetailShell
       countdown={payload.data.countdown}
       userId={user?.employeeId ?? ""}
+      canDownloadPhotos={user?.permissions.includes(permissionCodes.galleryDownload) ?? false}
+      canCreatePlan={user?.permissions.includes(permissionCodes.createTask) ?? false}
       canRequestRevision={payload.canRequestRevision}
       canApproveRevision={payload.canApproveRevision}
       canApproveMoRevision={payload.canApproveMoRevision}
+      canReduceTarget={payload.canReduceTarget}
     />
   );
 }

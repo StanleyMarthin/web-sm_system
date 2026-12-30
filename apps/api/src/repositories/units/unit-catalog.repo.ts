@@ -1,3 +1,4 @@
+import { recordLegacyPanelFinding } from "./panel-findings.repo";
 import { randomUUID } from "node:crypto";
 import { assertUnitAcceptsNewWork } from "@/db/unit-work-guard";
 import type {
@@ -8,6 +9,7 @@ import type {
   CatalogPanel,
   CatalogPanelImageRequest,
   CatalogSearchItem,
+  CatalogSurveyRow,
   CatalogWorkspace,
   CatalogWorkspaceItem,
   CatalogWorkspaceItemInput,
@@ -21,6 +23,9 @@ import type {
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { getApiEnv, type ApiEnv } from "@/config/env";
 import { getMySqlPool } from "@/db/mysql";
+import {qualifyTable} from "@/db/identifier";
+import {registerAdditionalPartMaster} from "@/services/inventory/inventory-item-lifecycle.service";
+import {runBusinessTransaction} from "@/services/transactions/business-transaction";
 
 type Queryable = Pool | PoolConnection;
 
@@ -64,6 +69,7 @@ interface WorkspaceItemRow extends RowDataPacket {
 
 interface AdditionalItemRow extends RowDataPacket {
   id: number;
+  itemMasterId:string|null;
   carId: string;
   componentName: string | null;
   panelName: string | null;
@@ -166,7 +172,7 @@ function surveyText(value: unknown) {
 }
 
 function normalizeAvailabilityStatus(value: string | null): CatalogWorkspaceItem["availabilityStatus"] {
-  return value === "AVAILABLE" || value === "NOT_AVAILABLE" || value === "UNKNOWN" ? value : null;
+  return value === "AVAILABLE" || value === "NOT_AVAILABLE" || value === "UNKNOWN" || value === "INSTALLED" || value === "REMOVED" || value === "STORED" ? value : null;
 }
 
 function normalizeConditionStatus(value: string | null): CatalogWorkspaceItem["conditionStatus"] {
@@ -193,6 +199,60 @@ export class UnitCatalogRepository {
     private readonly poolFactory: (env?: ApiEnv) => Pool = getMySqlPool,
     private readonly env: ApiEnv = getApiEnv(),
   ) {}
+
+  async listSurveys(unitId: string): Promise<CatalogSurveyRow[]> {
+    const db = this.poolFactory(this.env);
+    const [[panels], [catalog], [images]] = await Promise.all([
+      db.query<RowDataPacket[]>(`SELECT mp.id, mp.part_id AS catalogItemId, mp.component_name AS componentName,
+        mp.panel_name AS panelName, COALESCE(NULLIF(mp.alias_name, ''), mp.name_part) AS itemName,
+        mp.part_number AS partNumber, mp.notes, uc.survey_data AS surveyData,
+        f.id findingId, f.initial_finding initialFinding, f.work_description workDescription, f.legacy_source_key legacySourceKey
+        FROM master_panels mp LEFT JOIN unit_catalog uc ON mp.source_part = 'CATALOG' AND uc.id = mp.part_id AND uc.car_id = mp.car_id
+        LEFT JOIN sm_panel_findings f ON f.master_panel_id=mp.id
+        WHERE mp.car_id = ? ORDER BY mp.component_name, mp.name_part, mp.id, f.created_at, f.id`, [unitId]),
+      db.query<RowDataPacket[]>(`SELECT uc.id, c.component_name AS componentName, p.panel_name AS panelName,
+        uc.item_name AS itemName, uc.part_number AS partNumber, uc.survey_data AS surveyData
+        FROM unit_catalog uc JOIN catalog_panels p ON p.id = uc.panel_id JOIN catalog_components c ON c.id = p.component_id
+        WHERE uc.car_id = ? AND uc.survey_data IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM master_panels mp WHERE mp.car_id = uc.car_id AND mp.source_part = 'CATALOG' AND mp.part_id = uc.id)
+        ORDER BY c.component_name, uc.item_name, uc.id`, [unitId]),
+      db.query<RowDataPacket[]>(`SELECT i.part_id AS panelId, i.url_image AS url, i.caption, fp.finding_id findingId
+        FROM masterpanel_images i JOIN master_panels mp ON mp.id = i.part_id
+        LEFT JOIN sm_panel_finding_photos fp ON fp.image_id=i.id
+        WHERE mp.car_id = ? ORDER BY i.sort_order, i.id`, [unitId]),
+    ]);
+    const media = new Map<string, CatalogSurveyRow["photos"]>();
+    for (const image of images) {
+      const key = `${image.panelId}:${image.findingId ?? ""}`;
+      const list = media.get(key) ?? [];
+      list.push({ url: String(image.url), caption: image.caption ?? null });
+      media.set(key, list);
+    }
+    const result: CatalogSurveyRow[] = [];
+    for (const [rows, isMaster] of [[panels, true], [catalog, false]] as const) {
+      for (const row of rows) {
+        const survey = parseSurveyData(row.surveyData);
+        const findingId = isMaster ? row.findingId ?? null : null;
+        const legacy = String(row.legacySourceKey ?? "").startsWith("master_panels:");
+        const photos = isMaster ? [...(media.get(`${row.id}:${findingId ?? ""}`) ?? []), ...(findingId && legacy ? media.get(`${row.id}:`) ?? [] : [])] : [];
+        for (const photo of !findingId && Array.isArray(survey.photos) ? survey.photos : []) {
+          const url = typeof photo === "string" ? photo : photo && typeof photo === "object" ? surveyText(photo.fileUrl) ?? surveyText(photo.url) : null;
+          if (url && !photos.some(existing => existing.url === url)) photos.push({ url, caption: typeof photo === "object" ? surveyText(photo.caption) : null });
+        }
+        const notes = findingId ? [row.initialFinding ?? "", row.workDescription ? `Langkah perbaikan:\n${row.workDescription}` : null].filter(Boolean).join("\n\n") : isMaster ? row.notes ?? null : surveyText(survey.notes);
+        if (!Object.keys(survey).length && !notes?.trim() && !photos.length) continue;
+        result.push({
+          id: findingId ? `finding-${findingId}` : `${isMaster ? "part" : "catalog"}-${row.id}`,
+          catalogItemId: isMaster ? (row.catalogItemId == null || !row.surveyData ? null : Number(row.catalogItemId)) : Number(row.id),
+          masterPanelId: isMaster ? Number(row.id) : null,
+          componentName: row.componentName ?? "", panelName: row.panelName ?? "",
+          itemName: (isMaster ? row.itemName : surveyText(survey.actualName) ?? row.itemName) || row.panelName || "Item",
+          partNumber: row.partNumber ?? null, notes, photos,
+        });
+      }
+    }
+    return result;
+  }
 
   async listComponents(): Promise<CatalogComponent[]> {
     const [rows] = await this.poolFactory(this.env).query<ComponentRow[]>(
@@ -632,6 +692,10 @@ export class UnitCatalogRepository {
 
   async createAdditionalItem(unitId: string, actorId: string, input: CreateAdditionalCatalogItemRequest) {
     const pool = this.poolFactory(this.env);
+    const {operationKey,businessEventKey,...document}=input;
+    return runBusinessTransaction(pool,this.env,{operationKey:operationKey??`additional:${randomUUID()}`,businessEventKey:businessEventKey??`additional:${randomUUID()}`,operationType:"unit.additional.create",actorId,request:{unitId,...document}},async connection=>{
+    const [units]=await connection.query<RowDataPacket[]>("SELECT id FROM cars WHERE id=? FOR UPDATE",[unitId]);
+    if(!units.length)throw new Error("UNIT_NOT_FOUND");
     const values = [
       unitId,
       input.componentName ? normalizeSpaces(input.componentName) : null,
@@ -643,7 +707,7 @@ export class UnitCatalogRepository {
     ] as const;
     let result: ResultSetHeader;
     try {
-      [result] = await pool.execute<ResultSetHeader>(
+      [result] = await connection.execute<ResultSetHeader>(
         `
           INSERT INTO unit_additional_items (
             car_id, component_name, panel_name, item_name, part_number, deskription, created_by
@@ -654,8 +718,8 @@ export class UnitCatalogRepository {
     } catch (error) {
       const mysqlError = error as { code?: string; sqlMessage?: string };
       if (mysqlError.code !== "ER_NO_DEFAULT_FOR_FIELD" || !mysqlError.sqlMessage?.includes("component_id")) throw error;
-      const componentId = await this.resolveLegacyAdditionalComponentId(pool, input.componentName);
-      [result] = await pool.execute<ResultSetHeader>(
+      const componentId = await this.resolveLegacyAdditionalComponentId(connection, input.componentName);
+      [result] = await connection.execute<ResultSetHeader>(
         `
           INSERT INTO unit_additional_items (
             car_id, component_id, component_name, panel_name, item_name, part_number, deskription, created_by
@@ -664,7 +728,11 @@ export class UnitCatalogRepository {
         [unitId, componentId, ...values.slice(1)],
       );
     }
-    return this.getAdditionalItem(unitId, Number(result.insertId));
+    await registerAdditionalPartMaster(connection,this.env,{actorId,unitId,name:normalizeSpaces(input.itemName),partNumber:input.partNumber?normalizeSpaces(input.partNumber):null,additionalItemId:Number(result.insertId)});
+    const item=await this.getAdditionalItem(unitId,Number(result.insertId),connection);
+    if(!item)throw new Error("ADDITIONAL_ITEM_NOT_FOUND");
+    return item;
+    });
   }
 
   private async resolveLegacyAdditionalComponentId(db: Queryable, componentName: string | null | undefined) {
@@ -751,7 +819,9 @@ export class UnitCatalogRepository {
         );
         panelId = nextId;
       }
+      await recordLegacyPanelFinding(connection, panelId, actorId, item.deskription, `additional:${itemId}`);
       await this.refreshPanelStatus(connection, unitId, panelId);
+      if(item.itemMasterId)await connection.execute(`INSERT INTO ${qualifyTable(this.env.WAREHOUSE_DB_NAME,"wh_item_panel_mapping")} (id,item_id,master_panel_id,compatibility_type,verification_status) VALUES (?,?,?,'CONDITIONAL','UNVERIFIED')`,[randomUUID(),item.itemMasterId,panelId]);
       await connection.commit();
       return { panelId, alreadyPromoted: false };
     } catch (error) {
@@ -870,6 +940,7 @@ export class UnitCatalogRepository {
       if (existingRows[0]?.id) {
         const item = await this.getItem(unitId, itemId, connection);
         if (!item) throw new Error("CATALOG_ITEM_NOT_FOUND");
+        await recordLegacyPanelFinding(connection, Number(existingRows[0].id), actorId, input.notes, `catalog:${itemId}`);
         await connection.commit();
         return { item, panelId: Number(existingRows[0].id), alreadyPromoted: true };
       }
@@ -888,11 +959,17 @@ export class UnitCatalogRepository {
     }
   }
 
-  async addMedia(unitId: string, itemId: number, _actorId: string, input: CatalogMediaRequest) {
+  async addMedia(unitId: string, itemId: number, actorId: string, input: CatalogMediaRequest) {
     const item = await this.getItem(unitId, itemId);
     if (!item) throw new Error("CATALOG_ITEM_NOT_FOUND");
     if (!item.promotedPanelId) throw new Error("CATALOG_ITEM_MEDIA_REQUIRES_MASTER_PANEL");
-    const [result] = await this.poolFactory(this.env).execute<ResultSetHeader>(
+    const connection = await this.poolFactory(this.env).getConnection();
+    try {
+      await connection.beginTransaction();
+      const [surveys] = await connection.query<Array<RowDataPacket & { surveyData: unknown }>>("SELECT survey_data surveyData FROM unit_catalog WHERE id=? AND car_id=?", [itemId, unitId]);
+      const notes = surveyText(parseSurveyData(surveys[0]?.surveyData).notes);
+      const findingId = await recordLegacyPanelFinding(connection, item.promotedPanelId, actorId, notes, `catalog:${itemId}`, false);
+      const [result] = await connection.execute<ResultSetHeader>(
       `
         INSERT INTO masterpanel_images (
           part_id, url_image, caption, sort_order
@@ -906,7 +983,11 @@ export class UnitCatalogRepository {
       `,
       [item.promotedPanelId, input.fileUrl, input.caption, item.promotedPanelId],
     );
-    return { id: Number(result.insertId), fileUrl: input.fileUrl };
+      if (findingId) await connection.execute("INSERT INTO sm_panel_finding_photos(finding_id,image_id) VALUES(?,?)", [findingId, result.insertId]);
+      await connection.commit();
+      return { id: Number(result.insertId), fileUrl: input.fileUrl };
+    } catch (error) { await connection.rollback(); throw error; }
+    finally { connection.release(); }
   }
 
   async deleteMedia(unitId: string, itemId: number, mediaId: number) {
@@ -1006,7 +1087,7 @@ export class UnitCatalogRepository {
     const [rows] = await this.poolFactory(this.env).query<RowDataPacket[]>(
       `
         SELECT id AS countdownId, car_id AS carId, panel_id AS panelId, division_id AS divisionId,
-               job_type_id AS jobTypeId, section_name AS description, target_hours_initial AS targetHoursInitial,
+               job_type_id AS jobTypeId, work_description AS description, target_hours_initial AS targetHoursInitial,
                task_category AS taskCategory, status, start_date AS startDate, deadline_date AS deadlineDate
         FROM sm_jobdesc_countdown
         WHERE panel_id = ? AND task_category IN ('MAIN', 'ADDITIONAL')
@@ -1031,9 +1112,9 @@ export class UnitCatalogRepository {
           `
             INSERT INTO sm_jobdesc_countdown (
               id, car_id, division_id, pic_plan, required_grade, target_hours,
-              task_category, panel_id, section_name, job_type_id,
-              target_hours_initial, remaining_hours, status, start_date, deadline_date
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PLAN', ?, ?)
+              task_category, panel_id, work_description, job_type_id,
+              target_hours_initial, remaining_hours, status, start_date, deadline_date, temuan_awal
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PLAN', ?, ?, ?)
           `,
           [
             countdownId,
@@ -1050,6 +1131,7 @@ export class UnitCatalogRepository {
             job.targetHoursInitial,
             job.startDate,
             job.deadlineDate,
+            job.notes?.trim() || null,
           ],
         );
         created.push({ countdownId, panelId });
@@ -1230,6 +1312,7 @@ export class UnitCatalogRepository {
       `
         SELECT
           id,
+          item_master_id AS itemMasterId,
           car_id AS carId,
           component_name AS componentName,
           panel_name AS panelName,
@@ -1324,6 +1407,7 @@ export class UnitCatalogRepository {
       [unitId, itemId],
     );
     if (existingRows[0]?.id) {
+      await recordLegacyPanelFinding(connection, Number(existingRows[0].id), actorId, input.notes, `catalog:${itemId}`);
       return { panelId: Number(existingRows[0].id), alreadyPromoted: true };
     }
 
@@ -1389,12 +1473,13 @@ export class UnitCatalogRepository {
         input.conditionStatus,
         "WAITING",
         input.location ?? "UNIT",
-        input.notes,
+        null,
         actorId,
         actorId,
       ],
     );
     const panelId = Number(result.insertId);
+    await recordLegacyPanelFinding(connection, panelId, actorId, input.notes, `catalog:${itemId}`);
     await this.refreshPanelStatus(connection, unitId, panelId);
     return { panelId, alreadyPromoted: false };
   }

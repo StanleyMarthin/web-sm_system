@@ -1,5 +1,6 @@
 import {
   catalogItemSchema,
+  catalogSurveyRowSchema,
   catalogOverviewSchema,
   catalogWorkspaceSchema,
   catalogSearchItemSchema,
@@ -155,6 +156,12 @@ async function requestJson<T>(path: string, schema: z.ZodType<T>, init?: Request
 
 export async function fetchUnitCatalog(unitId: string) {
   return requestJson(`/api/units/${encodeURIComponent(unitId)}/catalog`, overviewEnvelopeSchema);
+}
+
+export async function fetchUnitCatalogSurveys(unitId: string) {
+  const payload = await requestJson(`/api/units/${encodeURIComponent(unitId)}/catalog/surveys`, z.object({ data: z.object({ items: z.array(catalogSurveyRowSchema) }) }));
+  if (!payload.success) throw new Error(payload.message);
+  return payload.payload.data.items;
 }
 
 export async function fetchCatalogComponents() {

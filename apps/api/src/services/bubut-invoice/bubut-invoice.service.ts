@@ -98,6 +98,9 @@ export interface BubutInvoiceService {
       mergedWoIds?: string[];
       materialOverrides?: Array<{ materialName: string; qty: number; price: number }>;
     },
+    options?: {
+      requirePricedMaterials?: boolean;
+    },
   ): Promise<BubutInvoiceSnapshot>;
   releaseInvoice(
     session: WebSession,
@@ -155,6 +158,9 @@ export class DefaultBubutInvoiceService implements BubutInvoiceService {
       mergedWoIds?: string[];
       materialOverrides?: Array<{ materialName: string; qty: number; price: number }>;
     },
+    options?: {
+      requirePricedMaterials?: boolean;
+    },
   ): Promise<BubutInvoiceSnapshot> {
     const source = await this.repository.findWorkOrderSource({
       employeeId: session.user.employeeId,
@@ -193,6 +199,13 @@ export class DefaultBubutInvoiceService implements BubutInvoiceService {
           combinedProcessDetailText += combinedProcessDetailText ? ` + ${otherSource.processDetailText}` : otherSource.processDetailText;
         }
       }
+    }
+
+    if (
+      options?.requirePricedMaterials &&
+      materialSource.some((line) => line.qty > 0 && line.hasPrice === false)
+    ) {
+      throw new Error("BUBUT_INVOICE_UNPRICED_MATERIAL");
     }
 
     const workingHours = workingSource.map((line, index) => {
@@ -432,7 +445,9 @@ export class DefaultBubutInvoiceService implements BubutInvoiceService {
   }
 
   async releaseInvoice(session: WebSession, input: BubutInvoiceReleaseRequest) {
-    const preview = await this.buildInvoicePreview(session, input);
+    const preview = await this.buildInvoicePreview(session, input, {
+      requirePricedMaterials: true,
+    });
     const activeInvoice = await this.repository.findActiveInvoiceBySource(
       preview.sourceWobNo,
       input.invoiceType,
@@ -526,16 +541,22 @@ export class DefaultBubutInvoiceService implements BubutInvoiceService {
     }
 
     // Re-build preview to get all current photos and possible material/WO updates
-    const preview = await this.buildInvoicePreview(session, {
-      sourceWoId: existing.sourceWoId,
-      invoiceType: existing.invoiceType,
-      salesInvoiceDate: input.salesInvoiceDate,
-      poNo: input.poNo,
-      poDate: input.poDate,
-      roundingStep: input.roundingStep,
-      mergedWoIds: input.mergedWoIds,
-      materialOverrides: input.materialOverrides,
-    });
+    const preview = await this.buildInvoicePreview(
+      session,
+      {
+        sourceWoId: existing.sourceWoId,
+        invoiceType: existing.invoiceType,
+        salesInvoiceDate: input.salesInvoiceDate,
+        poNo: input.poNo,
+        poDate: input.poDate,
+        roundingStep: input.roundingStep,
+        mergedWoIds: input.mergedWoIds,
+        materialOverrides: input.materialOverrides,
+      },
+      {
+        requirePricedMaterials: true,
+      },
+    );
 
     const selectedPictures = buildSelectedInvoicePictures(
       preview.pictures,

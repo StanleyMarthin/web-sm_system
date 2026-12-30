@@ -1,16 +1,10 @@
 import { canCorrectJobActual, permissionCodes } from "@smsystem/permissions";
-import { getApiEnv } from "@/config/env";
+import { jobPlanRuntimeBaseUrl as baseUrl } from "@/services/job-plan/runtime-url";
 import { errorResponse, withCors } from "@/http/response";
 import { requireSession } from "@/middleware/auth.middleware";
 import type { AuthService } from "@/services/auth/auth.service";
 
-const DEFAULT_JOB_PLAN_RUNTIME_BASE_URL = "http://108.136.189.225:8083";
-
 type Fetcher = typeof fetch;
-
-function baseUrl(input?: string) {
-  return (input?.trim() || getApiEnv().JOB_PLAN_RUNTIME_BASE_URL || DEFAULT_JOB_PLAN_RUNTIME_BASE_URL).replace(/\/$/u, "");
-}
 
 async function bodyWithSessionUser(request: Request, userId: string) {
   if (request.method === "GET" || request.method === "HEAD") return undefined;
@@ -92,7 +86,7 @@ export async function handleJobPlanRuntimeProxyRoute(
     const selfRequest = has(permissionCodes.taskExecute, permissionCodes.taskSubmit);
     const action = String(payload.action ?? "").trim().toLowerCase();
     let permitted = false;
-    if (!path) permitted = create || (payload.urgent === true && selfRequest);
+    if (!path) permitted = create || ((payload.isNonTechnicalJob === true || payload.urgent === true) && selfRequest);
     else if (path.endsWith("/recap")) permitted = has(permissionCodes.taskCheckpoint) && has(permissionCodes.listCarProgress);
     else if (/\/(monitor|validate|manual-execution)$/u.test(path)) permitted = has(permissionCodes.taskCheckpoint);
     else if (path.endsWith("/execution")) {

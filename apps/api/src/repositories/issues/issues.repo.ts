@@ -547,14 +547,14 @@ export class MySqlIssuesRepository implements IssuesRepository {
         `
           SELECT
             p.id AS value,
-            CONCAT(c.unit_name, ' · ', COALESCE(d.name, '-'), ' · ', COALESCE(NULLIF(p.jobdescription, ''), NULLIF(cd.section_name, ''), 'Jobdesc')) AS label,
+            CONCAT(c.unit_name, ' · ', COALESCE(d.name, '-'), ' · ', COALESCE(NULLIF(p.jobdescription, ''), NULLIF(cd.work_description, ''), 'Jobdesc')) AS label,
             cd.car_id AS carId,
             cd.division_id AS divisionId,
             cd.id AS countdownId,
-            COALESCE(CAST(cd.panel_id AS CHAR), CONCAT('part:', COALESCE(cd.section_name, '-'))) AS panelValue,
-            CONCAT(COALESCE(mp.panel_name, mp.name_part, 'Tanpa Panel'), CASE WHEN NULLIF(cd.section_name, '') IS NULL THEN '' ELSE CONCAT(' · ', cd.section_name) END) AS panelLabel,
-            COALESCE(NULLIF(cd.section_name, ''), NULLIF(p.jobdescription, ''), 'Pembahasan Jobdesc') AS title,
-            COALESCE(NULLIF(p.jobdescription, ''), NULLIF(cd.section_name, ''), 'Tidak ada instruksi kerja.') AS description
+            COALESCE(CAST(cd.panel_id AS CHAR), CONCAT('part:', COALESCE(cd.work_description, '-'))) AS panelValue,
+            CONCAT(COALESCE(mp.panel_name, mp.name_part, 'Tanpa Panel'), CASE WHEN NULLIF(cd.work_description, '') IS NULL THEN '' ELSE CONCAT(' · ', cd.work_description) END) AS panelLabel,
+            COALESCE(NULLIF(cd.work_description, ''), NULLIF(p.jobdescription, ''), 'Pembahasan Jobdesc') AS title,
+            COALESCE(NULLIF(p.jobdescription, ''), NULLIF(cd.work_description, ''), 'Tidak ada instruksi kerja.') AS description
           FROM sm_jobdesc_plan p
           JOIN sm_jobdesc_countdown cd ON cd.id = p.core_id
           JOIN cars c ON c.id = cd.car_id
@@ -821,7 +821,7 @@ export class MySqlIssuesRepository implements IssuesRepository {
           qc.id AS qcId,
           'QC_REJECT' AS issueType,
           'HIGH' AS severity,
-          CONCAT('QC Reject - ', COALESCE(cd.section_name, 'Task')) AS title,
+          CONCAT('QC Reject - ', COALESCE(cd.work_description, 'Task')) AS title,
           COALESCE(NULLIF(TRIM(${qcNotesTextSql("qc.qc_notes")}), ''), 'QC tidak lolos dan perlu tindak lanjut.') AS description
         FROM sm_qc_inspections qc
         JOIN sm_jobdesc_countdown cd ON cd.id = qc.core_id

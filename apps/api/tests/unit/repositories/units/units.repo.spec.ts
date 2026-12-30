@@ -61,7 +61,7 @@ describe("unit panel operational detail relations", () => {
       source.indexOf("async updateUnit"),
     );
 
-    expect(createUnitMethod).toContain("VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PLAN')");
+    expect(createUnitMethod).toContain("VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PLAN')");
   });
 
   it("keeps historical activity, completion, target, and remaining hours semantically separate in the workspace", () => {

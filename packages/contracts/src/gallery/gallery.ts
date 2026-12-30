@@ -8,7 +8,8 @@ export const galleryPhotoTypeSchema = z.enum([
   "DEFECT",
 ]);
 
-export const galleryPhotoSourceSchema = z.enum(["TEMP", "LEDGER"]);
+export const galleryPhotoSourceSchema = z.enum(["TEMP", "LEDGER", "RUNTIME"]);
+export const galleryRecordSourceSchema = z.enum(["ACTUAL", "RUNTIME"]);
 export const galleryActualStatusSchema = z.enum([
   "pending",
   "onprogress",
@@ -73,6 +74,8 @@ export const galleryRecordSchema = z.object({
   afterCount: z.number().int().min(0),
   defectCount: z.number().int().min(0),
   submittedToLedger: z.boolean(),
+  canUploadPhotos: z.boolean().default(true),
+  recordSource: galleryRecordSourceSchema.default("ACTUAL"),
 });
 
 export const galleryReferencesSchema = z.object({
@@ -121,6 +124,8 @@ export const galleryActualSummarySchema = z.object({
   actualStatus: galleryActualStatusSchema,
   countdownStatus: z.string(),
   submittedToLedger: z.boolean(),
+  canUploadPhotos: z.boolean().default(true),
+  recordSource: galleryRecordSourceSchema.default("ACTUAL"),
 });
 
 export const galleryPhotoCollectionEnvelopeSchema = z.object({
@@ -173,6 +178,7 @@ export const galleryPhotoDeleteEnvelopeSchema = z.object({
 
 export type GalleryPhotoType = z.infer<typeof galleryPhotoTypeSchema>;
 export type GalleryPhotoSource = z.infer<typeof galleryPhotoSourceSchema>;
+export type GalleryRecordSource = z.infer<typeof galleryRecordSourceSchema>;
 export type GalleryActualStatus = z.infer<typeof galleryActualStatusSchema>;
 export type GalleryQuery = z.infer<typeof galleryQuerySchema>;
 export type GalleryRecord = z.infer<typeof galleryRecordSchema>;

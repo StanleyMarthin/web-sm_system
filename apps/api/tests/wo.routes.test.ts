@@ -349,6 +349,21 @@ describe("wo routes", () => {
     expect(body.errorCode).toBe("INVALID_QUERY");
   });
 
+  test("explains the existing Pendataan path when WO attempts Master Panel creation", async () => {
+    const handler = createApiFetchHandler({ authService: createStubAuthService(sampleSession),
+      woService: createStubWoService({ create: async () => { throw new Error("WO_MASTER_PANEL_CREATE_DISABLED"); } }),
+    });
+    const response = await handler(new Request("http://localhost/api/wo", { method: "POST",
+      headers: { cookie: `${SESSION_COOKIE_NAME}=session:SM-17.001`, "Content-Type": "application/json" },
+      body: JSON.stringify({ carId: "CAR-1", toDivisionId: 13, requestDate: "2026-05-14",
+        items: [{ jobDetail: "Repair", panelName: "Engine", addPanelToMaster: true }] }),
+    }));
+    expect(response.status).toBe(400);
+    const body = await response.json();
+    expect(body.errorCode).toBe("WO_MASTER_PANEL_CREATE_DISABLED");
+    expect(body.message).toContain("Pendataan");
+  });
+
   test("blocks approve route when permission missing", async () => {
     const fetchHandler = createApiFetchHandler({
       authService: createStubAuthService(sampleSession),

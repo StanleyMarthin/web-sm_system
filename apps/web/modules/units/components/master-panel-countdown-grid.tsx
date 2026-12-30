@@ -187,8 +187,6 @@ export function MasterPanelCountdownGrid({ detail, canCreateCountdown, onCreated
         targetHoursInitial: parseHHMMToDecimal(row.targetHours),
         startDate: today(),
         deadlineDate: row.deadlineDate,
-        prerequisiteCoreId: "",
-        refWoId: "",
         picPlan: row.picPlan.trim() || null,
         note: "",
         temuanAwal: "",

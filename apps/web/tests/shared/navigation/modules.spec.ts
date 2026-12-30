@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { permissionCodes } from "@smsystem/permissions";
-import { buildNavigation } from "../../../shared/navigation/modules";
+import { buildNavigation, scopeUnitsNavigation } from "../../../shared/navigation/modules";
 
 const spfItems = (permissions: string[]) =>
   buildNavigation(permissions)
@@ -45,6 +45,31 @@ describe("Unit catalog navigation permissions", () => {
         ?.label,
     ).toBe("Units");
   });
+
+  it("exposes Data Unit and all permitted submenus before opening a detail", () => {
+    const nav = buildNavigation([permissionCodes.viewUnits, permissionCodes.unitCatalogSurvey, permissionCodes.viewCountdown]);
+    const units = nav.find(item => item.id === "units")!;
+    expect(units.href).toBe("/units");
+    expect(units.subItems?.map(item => item.href)).toEqual([
+      "/units", "/units?tab=catalog", "/units?tab=master-panel", "/units?tab=countdown",
+    ]);
+  });
+
+  it("scopes permitted links, retains the Data Unit reset and forgets scope on /units", () => {
+    const base = buildNavigation([permissionCodes.viewUnits, permissionCodes.unitCatalogView]);
+    const scoped = scopeUnitsNavigation(base, "UNIT A").find(item => item.id === "units")!;
+    expect(scoped.subItems?.find(item => item.id === "unit-data")?.href).toBe("/units");
+    expect(scoped.subItems?.find(item => item.id === "unit-summary")?.href).toBe("/units/UNIT%20A?tab=summary");
+    expect(scoped.subItems?.find(item => item.id === "unit-catalog")?.href).toBe("/units/UNIT%20A?tab=catalog");
+    expect(scoped.subItems?.some(item => item.id === "unit-countdown")).toBe(false);
+    expect(scopeUnitsNavigation(base, null)).toEqual(base);
+    expect(base.find(item => item.id === "units")?.subItems?.some(item => item.href?.includes("UNIT%20A"))).toBe(false);
+  });
+
+  it("catalog-only navigation adds no unauthorized unit or countdown destinations", () => {
+    const units = scopeUnitsNavigation(buildNavigation([permissionCodes.unitCatalogView]), "UNIT-A").find(item => item.id === "units")!;
+    expect(units.subItems?.map(item => item.id)).toEqual(["unit-catalog"]);
+  });
 });
 
 
@@ -58,4 +83,27 @@ describe("MIS role matrix and operational grants", () => {
   it("CREATE_TASK opens Job Plan navigation without UPDATE_PLAN", () => {
     expect(buildNavigation([permissionCodes.createTask]).find(item => item.id === "monitoring")?.subItems?.some(item => item.id === "job-plan")).toBe(true);
   });
+  it("self activity permissions expose Job Plan without granting monitoring or administration", () => {
+    for (const permission of [permissionCodes.taskExecute, permissionCodes.taskSubmit]) {
+      const nav = buildNavigation([permission]);
+      expect(nav.find(item => item.id === "monitoring")?.subItems?.map(item => item.id)).toEqual(["job-plan"]);
+      expect(nav.find(item => item.id === "users")).toBeUndefined();
+    }
+    expect(buildNavigation([]).find(item => item.id === "monitoring")).toBeUndefined();
+  });
+});
+
+
+it("Purchase and Warehouse expose each canonical destination once",()=>{
+ const nav=buildNavigation([permissionCodes.purchaseView,permissionCodes.warehouseView,permissionCodes.inventoryView,permissionCodes.warehouseStockCardView]);
+ for(const id of ["purchase","warehouse"]){
+  const items=nav.find(item=>item.id===id)!.subItems!;
+  expect(new Set(items.map(item=>item.href)).size).toBe(items.length);
+  const represented=items.flatMap(item=>item.activeHrefs??(item.href?[item.href]:[]));
+  expect(new Set(represented).size).toBe(represented.length);
+ }
+ const warehouse=nav.find(item=>item.id==="warehouse")!.subItems!;
+ expect(warehouse.some(item=>item.href?.includes("section=stock-card"))).toBe(false);
+ expect(warehouse.some(item=>item.activeHrefs?.includes("/warehouse?engine=stock-cards"))).toBe(true);
+ expect(warehouse.some(item=>item.href?.includes("section=stock-items"))).toBe(true);
 });

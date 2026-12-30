@@ -1,7 +1,8 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import type { AuthUser } from "@smsystem/contracts/auth";
+import type { CountdownDetail } from "@smsystem/contracts/countdown";
 import { permissionCodes } from "@smsystem/permissions";
 import type {
   MonitoringQuery,
@@ -11,15 +12,21 @@ import type {
 } from "@smsystem/contracts/monitoring";
 import { encodeGridFilterToken, parseGridFilterToken, type GridFilter } from "@smsystem/contracts/grid";
 import type { ColDef, ICellRendererParams, SelectionChangedEvent } from "ag-grid-community";
-import { RefreshCcw, X } from "lucide-react";
+import { RefreshCcw, RotateCcw, X } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { fetchCountdownDetail } from "@/shared/api/countdown/countdown";
 import { createJobPlanCommandId, mutateJobPlanApproval } from "@/shared/api/job-plan/job-plan-runtime";
 import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
+import { gridPageParams, useCompleteGridRows } from "@/shared/datagrid/complete-grid-rows";
+import { fetchMonitoringToday } from "@/shared/api/monitoring/monitoring";
 import { DataGridStatusBadge } from "@/shared/datagrid/status-badge";
 import { ActionButton, CompactDateInput, CompactDateRangeInput, EmptyRow, MetricBar, PageHeader, SectionCard } from "@/shared/ui/compact";
 import { useSweetAlert } from "@/shared/ui/sweet-alert";
+import { CountdownRevisionRequestDialog } from "@/modules/countdown/components/countdown-revision-request-dialog";
+import { canRequestExtensionFromMonitoring } from "@/modules/countdown/countdown-target-reduction";
 import { ExecutionHistory, executionTime } from "./execution-history";
+import { minutesToDuration } from "@/modules/job-plan/job-plan-planner";
 
 interface MonitoringShellProps {
   activeMode: "all" | "normal" | "overtime";
@@ -197,7 +204,7 @@ function hoursValue(value: number | null | undefined) {
 }
 
 function minutesValue(value: number | null | undefined) {
-  return value === null || value === undefined ? "-" : `${value} menit`;
+  return value === null || value === undefined ? "-" : minutesToDuration(value);
 }
 
 function timeValue(value: string | null | undefined) {
@@ -257,22 +264,45 @@ function RelatedActivityField({ label, value, status }: { label: string; value?:
   );
 }
 
-function MonitoringDetailDrawer({ row, onClose }: { row: MonitoringTaskRecord; onClose: () => void }) {
+export function MonitoringDetailDrawer({
+  row,
+  onClose,
+  canRequestExtension = false,
+  isLoadingExtension = false,
+  onRequestExtension,
+}: {
+  row: MonitoringTaskRecord;
+  onClose: () => void;
+  canRequestExtension?: boolean;
+  isLoadingExtension?: boolean;
+  onRequestExtension?: () => void;
+}) {
   const approval = optionValue(approvalStateOptions, row.approvalState);
   const execution = optionValue(executionStateOptions, row.executionState);
   const visibleStatus = humanMonitoringStatus(row);
 
   return (
-    <div className="fixed inset-0 z-[80] flex justify-end bg-black/65 backdrop-blur-[1px]" onKeyDown={(event) => { if (event.key === "Escape") onClose(); if (event.key === "Tab") event.preventDefault(); }} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="fixed inset-0 z-[80] flex justify-end bg-black/65 backdrop-blur-[1px]" onKeyDown={(event) => { if (event.key === "Escape") onClose(); }} onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
       <aside role="dialog" aria-modal="true" aria-labelledby="monitoring-detail-title" className="flex h-full w-full max-w-2xl flex-col border-l border-border bg-background shadow-2xl dark:border-white/[0.08]">
         <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-3 dark:border-white/[0.08]">
           <div className="min-w-0">
             <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-muted-foreground">Monitoring Detail</p>
             <h2 id="monitoring-detail-title" className="mt-1 truncate text-[16px] font-semibold text-foreground">{row.jobDescription || row.masterJobName || row.panelName || row.unitName}</h2>
             <p className="mt-1 text-[12px] text-muted-foreground">{row.unitName} · {row.divisionName ?? "-"}</p>
-            <div className="mt-2 flex flex-wrap gap-1.5">
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <DataGridStatusBadge value={visibleStatus} />
               <DataGridStatusBadge value={riskLabel(row)} />
+              {canRequestExtension && onRequestExtension ? (
+                <ActionButton
+                  variant="primary"
+                  disabled={isLoadingExtension}
+                  onClick={onRequestExtension}
+                  className="min-h-11 sm:min-h-8"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {isLoadingExtension ? "Memuat..." : "Ajukan tambahan waktu"}
+                </ActionButton>
+              ) : null}
             </div>
           </div>
           <button autoFocus type="button" onClick={onClose} className="inline-flex h-11 w-11 items-center justify-center border border-border text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground" aria-label="Tutup detail monitoring">
@@ -334,7 +364,7 @@ function MonitoringDetailDrawer({ row, onClose }: { row: MonitoringTaskRecord; o
           </DetailSection>
 
           <DetailSection title="Actual Summary">
-            <DetailField label="Actual Minutes" value={minutesValue(row.actualMinutes)} />
+            <DetailField label="Jam aktual" value={minutesValue(row.actualMinutes)} />
             <DetailField label="Actual Hours" value={hoursValue(row.totalActualHours)} />
             <DetailField label="Input Source" value={textValue(row.inputSource)} />
             <DetailField label="Manual Summary" value={textValue(row.manualExecution?.result ?? row.manualExecution?.note)} />
@@ -420,8 +450,12 @@ function rowMatchesFilter(row: MonitoringTaskRecord, filter: GridFilter) {
 /* ------------------------------------------------------------------ */
 
 export function MonitoringShell({
-  activeMode, title, rows, meta, state, references, summary, noStartRows, noSubmitRows, user,
+  activeMode, title, rows: pageRows, meta: pageMeta, state, references, summary, noStartRows, noSubmitRows, user,
 }: MonitoringShellProps) {
+  const query = useMemo(() => ({ ...state, mode: activeMode }), [state, activeMode]);
+  const fetchPage = useCallback((page: number) => fetchMonitoringToday("", gridPageParams(query, page)), [query]);
+  const complete = useCompleteGridRows({ rows: pageRows, meta: pageMeta, query, fetchPage, rowKey: "planId" });
+  const { rows, meta } = complete;
   const router       = useRouter();
   const pathname     = usePathname();
   const searchParams = useSearchParams();
@@ -430,7 +464,10 @@ export function MonitoringShell({
   const [selectedRows, setSelectedRows] = useState<MonitoringTaskRecord[]>([]);
   const [isBulkApproving, setIsBulkApproving] = useState(false);
   const [rejectDialogOpen, setRejectDialogOpen] = useState(false);
+  const [extensionTarget, setExtensionTarget] = useState<{ row: MonitoringTaskRecord; countdown: CountdownDetail } | null>(null);
+  const [loadingExtensionPlanId, setLoadingExtensionPlanId] = useState<string | null>(null);
   const canApprove = user.permissions.includes(permissionCodes.reviewTask);
+  const canRequestRevision = user.permissions.includes(permissionCodes.countdownRequestRevision);
   const activeDateTo = state.dateTo ?? state.date;
   const isRangeMode = Boolean(state.dateTo && state.dateTo !== state.date);
   const defaultFilters = useMemo(() => roleDefaultFilters(user), [user]);
@@ -511,25 +548,74 @@ export function MonitoringShell({
       {
         headerName: "Action",
         pinned: "right",
-        width: 105,
+        width: canRequestRevision ? 195 : 105,
         sortable: false,
         filter: false,
-        cellRenderer: ({ data }: ICellRendererParams<MonitoringTaskRecord>) => data ? (
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              setSelectedRow(data);
-            }}
-            className="h-7 border border-border px-2 text-[12px] text-muted-foreground hover:bg-muted hover:text-foreground"
-          >
-            Detail
-          </button>
-        ) : null,
+        cellRenderer: ({ data }: ICellRendererParams<MonitoringTaskRecord>) => {
+          if (!data) return null;
+          const canExtendRow = canRequestExtensionFromMonitoring(data, canRequestRevision);
+          const isRowLoading = loadingExtensionPlanId === data.planId;
+          return (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  setSelectedRow(data);
+                }}
+                className="h-7 border border-border px-2 text-[12px] text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                Detail
+              </button>
+              {canExtendRow ? (
+                <button
+                  type="button"
+                  disabled={Boolean(loadingExtensionPlanId)}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    void openMonitoringExtension(data);
+                  }}
+                  className="h-7 border border-primary/35 px-2 text-[11px] font-medium text-app-accent-ink hover:bg-primary/10 disabled:opacity-50"
+                >
+                  {isRowLoading ? "Memuat..." : "Tambah waktu"}
+                </button>
+              ) : null}
+            </div>
+          );
+        },
       },
     ],
-    [linkableUnitIds],
+    [canRequestRevision, linkableUnitIds, loadingExtensionPlanId],
   );
+
+  async function openMonitoringExtension(row: MonitoringTaskRecord) {
+    if (!canRequestExtensionFromMonitoring(row, canRequestRevision) || loadingExtensionPlanId) return;
+    const countdownId = row.countdownId || row.coreId;
+    if (!countdownId) return;
+    setLoadingExtensionPlanId(row.planId);
+    try {
+      const result = await fetchCountdownDetail("", countdownId);
+      if (!result.payload) {
+        sweetAlert.notifyError("Countdown belum bisa dimuat", "Data countdown belum dapat dimuat saat ini. Coba lagi.");
+        return;
+      }
+      if (!result.payload.canRequestRevision) {
+        const status = result.payload.data.countdown.extensionRequestStatus;
+        sweetAlert.notifyWarning(
+          "Pengajuan tidak tersedia",
+          status === "REQUESTED" || status === "MO_REVIEW"
+            ? "Countdown ini sudah memiliki pengajuan revisi yang menunggu keputusan."
+            : "Pengajuan tambahan waktu tidak tersedia untuk pekerjaan ini.",
+        );
+        return;
+      }
+      setExtensionTarget({ row, countdown: result.payload.data.countdown });
+    } catch {
+      sweetAlert.notifyError("Countdown belum bisa dimuat", "Layanan countdown tidak dapat dihubungi.");
+    } finally {
+      setLoadingExtensionPlanId(null);
+    }
+  }
 
   function pushDate(value: string) {
     const p = new URLSearchParams(searchParams.toString());
@@ -819,13 +905,16 @@ export function MonitoringShell({
 
       {/* ── Grid ── */}
       <SmsAgGrid<MonitoringTaskRecord>
+        key={complete.key}
+        filterRows={complete.filterRows}
         heightClassName="h-[calc(100svh-340px)] min-h-[28rem]"
         rowData={filteredRows}
         columnDefs={columns}
         rowSelection="multiple"
-        pagination
+        pagination={!complete.isComplete}
         paginationPageSize={meta.limit}
         getRowId={(params) => String(params.data.planId)}
+        onGridReady={() => setSelectedRows([])}
         onSelectionChanged={(event: SelectionChangedEvent<MonitoringTaskRecord>) => {
           setSelectedRows(event.api.getSelectedRows());
         }}
@@ -842,7 +931,26 @@ export function MonitoringShell({
       </div>
 
       {selectedRow ? (
-        <MonitoringDetailDrawer row={selectedRow} onClose={() => setSelectedRow(null)} />
+        <MonitoringDetailDrawer
+          row={selectedRow}
+          onClose={() => setSelectedRow(null)}
+          canRequestExtension={canRequestExtensionFromMonitoring(selectedRow, canRequestRevision)}
+          isLoadingExtension={loadingExtensionPlanId === selectedRow.planId}
+          onRequestExtension={() => void openMonitoringExtension(selectedRow)}
+        />
+      ) : null}
+
+      {extensionTarget ? (
+        <CountdownRevisionRequestDialog
+          open
+          countdown={extensionTarget.countdown}
+          sourceType="MONITORING"
+          referenceId={extensionTarget.row.planId}
+          onClose={() => setExtensionTarget(null)}
+          onSubmitted={() => router.refresh()}
+          onNotifyError={(title, message) => sweetAlert.notifyError(title, message)}
+          onNotifySuccess={(title, message) => sweetAlert.notifySuccess(title, message)}
+        />
       ) : null}
 
       {rejectDialogOpen ? (

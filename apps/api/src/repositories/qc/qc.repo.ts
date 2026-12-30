@@ -75,6 +75,7 @@ interface OptionRow extends RowDataPacket {
 
 interface ChecklistRow extends RowDataPacket {
   carId: string;
+  unitType: string;
   unitName: string;
   customerName: string | null;
   targetDeliveryDate: string | null;
@@ -252,7 +253,7 @@ function buildOrderBy(sortBy: string, direction: "asc" | "desc"): string {
     waitingHours: "waitingHours",
     unitName: "c.unit_name",
     divisionName: "d.name",
-    panelName: "COALESCE(cd.section_name, mp.panel_name, mp.name_part)",
+    panelName: "COALESCE(NULLIF(mp.name_part, ''), mp.panel_name)",
     countdownStatus: "cd.status",
     qcLevel: "cd.last_qc_level",
     deadlineDate: "cd.deadline_date",
@@ -274,8 +275,8 @@ function buildSearchClause(query: QcGridQuery, params: unknown[]): string[] {
       c.unit_name LIKE ?
       OR COALESCE(c.customer_name, '') LIKE ?
       OR COALESCE(d.name, '') LIKE ?
-      OR COALESCE(cd.section_name, mp.panel_name, mp.name_part, '') LIKE ?
-      OR COALESCE(wo.job_detail, jt.job_name, cd.section_name, cd.task_category) LIKE ?
+      OR COALESCE(cd.work_description, mp.panel_name, mp.name_part, '') LIKE ?
+      OR COALESCE(wo.job_detail, jt.job_name, cd.work_description, cd.task_category) LIKE ?
     )`,
   );
   params.push(value, value, value, value, value);
@@ -311,7 +312,7 @@ function buildFilterClauses(query: QcGridQuery, params: unknown[]): string[] {
     }
 
     if (filter.field === "jobName" || filter.field === "jobdesc") {
-      clauses.push("COALESCE(wo.job_detail, jt.job_name, cd.section_name, cd.task_category) LIKE ?");
+      clauses.push("COALESCE(wo.job_detail, jt.job_name, cd.work_description, cd.task_category) LIKE ?");
       params.push(`%${filter.value}%`);
     }
   }
@@ -404,9 +405,9 @@ function baseQcSelectSql(issueStorageReady: boolean): string {
       cd.division_id AS divisionId,
       d.name AS divisionName,
       cd.panel_id AS panelId,
-      COALESCE(cd.section_name, mp.panel_name, mp.name_part) AS panelName,
+      COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
       cd.task_category AS taskCategory,
-      COALESCE(wo.job_detail, jt.job_name, cd.section_name, cd.task_category) AS jobName,
+      COALESCE(wo.job_detail, jt.job_name, cd.work_description, cd.task_category) AS jobName,
       COALESCE(cd.status, 'PLAN') AS countdownStatus,
       CASE WHEN UPPER(latest_qc.result_status) = 'PASS' THEN 'LOLOS'
         ELSE latest_qc.result_status END AS qcLastStatus,
@@ -988,6 +989,7 @@ export class MySqlQcRepository implements QcRepository {
       `
         SELECT
           c.id AS carId,
+          c.unit_type AS unitType,
           c.unit_name AS unitName,
           c.customer_name AS customerName,
           DATE_FORMAT(COALESCE(c.revision_contract, c.contract_delivery_date), '%Y-%m-%d') AS targetDeliveryDate,
@@ -1008,6 +1010,7 @@ export class MySqlQcRepository implements QcRepository {
         WHERE ${clauses.join(" AND ")}
         GROUP BY
           c.id,
+          c.unit_type,
           c.unit_name,
           c.customer_name,
           targetDeliveryDate,
@@ -1024,14 +1027,15 @@ export class MySqlQcRepository implements QcRepository {
     if (!checklistRow) {
       return null;
     }
+    if (checklistRow.unitType === "VIRTUAL") throw new Error("VIRTUAL_UNIT_DELIVERY_FORBIDDEN");
 
     const [itemRows] = (await pool.query(
       `
         SELECT
           cd.id AS coreId,
-          COALESCE(cd.section_name, mp.panel_name, mp.name_part) AS panelName,
+          COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
           d.name AS divisionName,
-          COALESCE(wo.job_detail, jt.job_name, cd.section_name, cd.task_category) AS jobName,
+          COALESCE(wo.job_detail, jt.job_name, cd.work_description, cd.task_category) AS jobName,
           COALESCE(cd.status, 'PLAN') AS countdownStatus,
           CASE WHEN cd.last_qc_level IN ('QC_QA', 'QC_ADVISOR') THEN cd.qc_last_status ELSE NULL END AS qcLastStatus,
           cd.latest_qc_id AS latestQcId,
@@ -1091,6 +1095,9 @@ export class MySqlQcRepository implements QcRepository {
   ): Promise<{ carId: string; approved: true; approvedAt: string }> {
     const pool = this.poolFactory();
     const approvalId = randomUUID();
+    const [units] = await pool.query<RowDataPacket[]>("SELECT unit_type FROM cars WHERE id=? LIMIT 1", [input.carId]);
+    if (!units[0]) throw new Error("FINAL_CHECKLIST_NOT_FOUND");
+    if (units[0].unit_type !== "PHYSICAL") throw new Error("VIRTUAL_UNIT_DELIVERY_FORBIDDEN");
 
     await pool.query(
       `
@@ -1255,6 +1262,7 @@ export class MySqlQcRepository implements QcRepository {
           SELECT
             cd.car_id
           FROM sm_jobdesc_countdown cd
+          JOIN cars physical_car ON physical_car.id=cd.car_id AND physical_car.unit_type='PHYSICAL'
           LEFT JOIN master_job_types jt ON jt.id = cd.job_type_id
           ${buildOpenIssuesByCarJoinSql(issueStorageReady)}
           ${whereSql}
@@ -1309,8 +1317,8 @@ export class MySqlQcRepository implements QcRepository {
           cd.panel_id AS panelId, cd.job_type_id AS jobTypeId,
           qc_work.id AS latestActualId,
           reject_qc.id AS reworkQcId, reject_qc.qc_notes AS reworkQcNotes,
-          COALESCE(wo.job_detail, jt.job_name, cd.section_name, cd.task_category) AS jobName,
-          COALESCE(cd.section_name, mp.panel_name, mp.name_part) AS panelName,
+          COALESCE(wo.job_detail, jt.job_name, cd.work_description, cd.task_category) AS jobName,
+          COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
           reject_qc.rework_plan_id AS reworkPlanId,
           COALESCE(cd.remaining_hours, 0) AS remainingHours,
           COALESCE(cd.target_hours, cd.target_hours_initial, 0) AS targetHours,

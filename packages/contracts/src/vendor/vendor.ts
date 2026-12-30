@@ -28,8 +28,18 @@ export const vendorReferenceOptionSchema = z.object({
   label: z.string(),
 });
 
+export const vendorContextReferencesSchema = z.object({
+  panels: z.array(vendorReferenceOptionSchema),
+  countdowns: z.array(vendorReferenceOptionSchema.extend({masterPanelId:z.number().int().positive().nullable()})),
+});
+export type VendorContextReferences = z.infer<typeof vendorContextReferencesSchema>;
+
 export const vendorRecordSchema = z.object({
   wovId: z.string(),
+  documentVersion: z.number().int().positive().optional(),
+  submittedBy: z.string().nullable().optional(),
+  receivedBy: z.string().nullable().optional(),
+  targetDivisionId: z.number().int().positive().nullable().optional(),
   wovNumber: z.string(),
   carId: z.string().nullable(),
   unitName: z.string(),
@@ -92,11 +102,20 @@ export const vendorGridEnvelopeSchema = z.object({
   summary: vendorSummarySchema,
 });
 
+export const vendorDetailItemSchema = z.object({
+  detailId:z.string(),masterItemId:z.string().nullable(),itemName:z.string(),quantity:z.number(),uom:z.string(),
+  masterPanelId:z.number().int().positive().nullable().optional(),countdownId:z.string().nullable().optional(),
+  panelName:z.string().nullable().optional(),countdownJobName:z.string().nullable().optional(),
+  goodsConditionOut:z.string().nullable().optional(),estimatedCost:z.string().nullable().optional(),
+});
+export type VendorDetailItem = z.infer<typeof vendorDetailItemSchema>;
+
 export const vendorDetailEnvelopeSchema = z.object({
   success: z.boolean(),
   message: z.string(),
   data: z.object({
     ticket: vendorRecordSchema,
+    items: z.array(vendorDetailItemSchema).optional(),
   }),
 });
 
@@ -113,6 +132,10 @@ export const vendorMutationEnvelopeSchema = z.object({
 });
 
 export const vendorCreateItemSchema = z.object({
+  detailId: z.string().trim().min(1).max(36).optional(),
+  masterItemId: z.string().trim().min(1).max(36).nullable().optional(),
+  masterPanelId: z.number().int().positive().nullable().optional(),
+  countdownId: z.string().trim().min(1).max(36).nullable().optional(),
   itemName: z.string().trim().min(1).max(255),
   quantity: z.number().positive().max(100_000).nullable().optional().default(null),
   uom: z.string().trim().max(20).nullable().optional().default(null),
@@ -121,11 +144,16 @@ export const vendorCreateItemSchema = z.object({
 });
 
 export const createVendorRequestSchema = z.object({
+  targetDivisionId: z.number().int().positive().optional(),
+  operationKey: z.string().trim().min(8).max(100).optional(),
+  businessEventKey: z.string().trim().min(8).max(160).optional(),
+  masterPanelId: z.number().int().positive().nullable().optional(),
+  expectedVersion: z.number().int().positive().optional(),
   carId: z.string().trim().min(1).max(64),
   coreId: z.string().trim().max(64).nullable().optional().default(null),
   prId: z.string().trim().max(64).nullable().optional().default(null),
   vendorId: z.string().trim().max(64).nullable().optional().default(null),
-  vendorName: z.string().trim().min(1).max(255),
+  vendorName: z.string().trim().max(255).nullable().optional().default(null),
   picVendor: z.string().trim().max(150).nullable().optional().default(null),
   itemName: z.string().trim().max(255).nullable().optional().default(null),
   quantity: z.number().positive().max(100_000).nullable().optional().default(null),
@@ -157,6 +185,9 @@ export const receiveVendorRequestSchema = z.object({
 });
 
 export const cancelVendorRequestSchema = z.object({
+  operationKey: z.string().trim().min(8).max(100).optional(),
+  businessEventKey: z.string().trim().min(8).max(160).optional(),
+  expectedVersion: z.number().int().positive().optional(),
   reason: z.string().trim().min(1).max(1000),
 });
 

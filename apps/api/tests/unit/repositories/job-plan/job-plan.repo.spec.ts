@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import assert from "node:assert/strict";
 import { MySqlJobPlanRepository } from "../../../../src/repositories/job-plan/job-plan.repo";
+import { sanitizeJobPlanGridQuery } from "../../../../src/services/job-plan/query";
 
 const scope = {
   canViewAllUnits: true,
@@ -11,6 +12,21 @@ const scope = {
 };
 
 describe("MySqlJobPlanRepository countdown alignment", () => {
+  it("normalizes MySQL string counts before pagination and draft totals", async () => {
+    for (const count of [0, "0", 12, "12"]) {
+      const repository = new MySqlJobPlanRepository(() => ({
+        query: async (sql: string) => sql.includes("SELECT COUNT(*) AS total")
+          ? [[{ total: count }]] : [[]],
+      }) as never);
+      const result = await repository.list({ employeeId: "EMP-1", scope,
+        query: sanitizeJobPlanGridQuery(new URLSearchParams({date: "2026-12-04", mode: "all"})),
+      });
+      expect(typeof result.total).toBe("number");
+      expect(result.total).toBe(Number(count));
+      expect(result.total + 1).toBe(Number(count) + 1);
+    }
+  });
+
   it("rejects an out-of-scope existing Additional Countdown before provisioning", async () => {
     const mutations: string[] = [];
     let committed = false;

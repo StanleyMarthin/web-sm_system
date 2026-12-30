@@ -1,3 +1,4 @@
+import { permissionCodes } from "@smsystem/permissions";
 import * as bunTest from "bun:test";
 
 const { beforeEach, describe, expect, it } = bunTest;
@@ -50,7 +51,7 @@ describe("DefaultCountdownService mobile notification", () => {
     };
     const service = new DefaultCountdownService(repository as never);
 
-    await service.create({ user: { employeeId: "ACTOR-1", fullName: "Planner", scope: {} } } as never, {} as never);
+    await service.create({ user: { employeeId: "ACTOR-1", fullName: "Planner", permissions: [permissionCodes.countdownCreate], scope: {canViewAllUnits:true} } } as never, {} as never);
 
     expect(permissionLookups).toEqual([["UPDATE_PLAN", 7]]);
     expect(notifications).toEqual([[
@@ -73,7 +74,7 @@ describe("DefaultCountdownService mobile notification", () => {
 
     try {
       expect(await service.create(
-        { user: { employeeId: "ACTOR-1", fullName: "Planner", scope: {} } } as never,
+        { user: { employeeId: "ACTOR-1", fullName: "Planner", permissions: [permissionCodes.countdownCreate], scope: {canViewAllUnits:true} } } as never,
         {} as never,
       )).toBe(detail);
     } finally {
@@ -88,7 +89,7 @@ describe("DefaultCountdownService mobile notification", () => {
     };
     const service = new DefaultCountdownService(repository as never);
 
-    await service.remove({ user: { employeeId: "ACTOR-1", fullName: "Planner", scope: {} } } as never, "CD-1");
+    await service.remove({ user: { employeeId: "ACTOR-1", fullName: "Planner", permissions: [permissionCodes.countdownCreate], scope: {canViewAllUnits:true} } } as never, "CD-1");
 
     expect(notifications[0]).toEqual([
       ["PLANNER-1"],
@@ -145,7 +146,9 @@ describe("DefaultCountdownService download", () => {
       query: { unitId: "UNIT-1", status: "PROSES" },
     });
     expect(sheet.getRow(1).values).toContain("Nama Unit");
-    expect(sheet.getRow(2).getCell(1).value).toBe("Unit A");
+    expect(sheet.getRow(2).getCell(1).value).toBe("UNIT A");
+    expect(sheet.getRow(2).getCell(8).value).toBe("PASANG");
+    expect(sheet.getRow(2).getCell(15).value).toBe("2026-08-01");
   });
 });
 
@@ -222,7 +225,7 @@ describe("DefaultCountdownService revision authority", () => {
     }
     expect(forbidden).toBe("COUNTDOWN_REVISION_FORBIDDEN");
     expect(await service.decideRevision({
-      user: { ...(baseSession as never as { user: object }).user, scope: { canViewAllUnits: true } },
+      user: { ...(baseSession as never as { user: object }).user, permissions:["COUNTDOWN_APPROVE_REVISION_FINAL"], scope: { canViewAllUnits: true } },
     } as never, "CD-1", decision)).toMatchObject({ status: "APPROVED" });
   });
 
@@ -234,12 +237,12 @@ describe("DefaultCountdownService revision authority", () => {
     } as never);
 
     await service.decideRevision(baseSession, "CD-1", decision);
-    expect(permissionLookups.at(-1)).toEqual(["COUNTDOWN_SUBMIT_APPROVAL", undefined]);
+    expect(permissionLookups.at(-1)).toEqual(["COUNTDOWN_APPROVE_REVISION_FINAL", undefined]);
   });
 });
 
 describe("DefaultCountdownService manual PIC and grade", () => {
-  const manualSession = { user: { employeeId: "ACTOR-1", fullName: "Planner", scope: {} } } as never;
+  const manualSession = { user: { employeeId: "ACTOR-1", fullName: "Planner", permissions: [permissionCodes.countdownUpdate], scope: {canViewAllUnits:true} } } as never;
   const optionalFields = [
     "panelId",
     "jobTypeId",

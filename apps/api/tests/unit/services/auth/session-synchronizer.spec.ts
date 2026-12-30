@@ -30,15 +30,18 @@ describe("DefaultSessionSynchronizer", () => {
     const synchronizer = new DefaultSessionSynchronizer(
       {
         async loginWeb() { throw new Error("not used"); },
+        async loginMobile() { throw new Error("not used"); },
         async refresh() { throw new Error("not used"); },
         async syncEmployeeSessions(ids) { mobileCalls.push([...ids]); },
         async invalidateEmployeeSessions() { throw new Error("not used"); },
+        async assertEmployeeSession() {},
+        async invalidateNativeSession() {},
       } satisfies SmLoginAdapter,
       { async findByEmployeeId() { return user; } } satisfies AuthContextRepository,
       {
         async createSession() { throw new Error("not used"); },
         async getSessionFromRequest() { return null; },
-        async getActiveSessionByEmployeeId() { return activeSession; },
+        async getActiveSessionByEmployeeId(_id, platform) { return { ...activeSession, sessionKey: `session:SM-08.001:${platform}` }; },
         async updateSessionUser(sessionKey) { webCalls.push(sessionKey); },
         async deleteSessionByKey() {},
         async deleteActiveSessionByEmployeeId() {},
@@ -50,7 +53,7 @@ describe("DefaultSessionSynchronizer", () => {
     await synchronizer.sync(["sm-08.001", "SM-08.001"]);
 
     expect(mobileCalls).toEqual([["SM-08.001"]]);
-    expect(webCalls).toEqual(["session:SM-08.001:web"]);
+    expect(webCalls).toEqual(["session:SM-08.001:web", "session:SM-08.001:mobile"]);
   });
 
   test("removes both session types when invalidated", async () => {
@@ -59,9 +62,12 @@ describe("DefaultSessionSynchronizer", () => {
     const synchronizer = new DefaultSessionSynchronizer(
       {
         async loginWeb() { throw new Error("not used"); },
+        async loginMobile() { throw new Error("not used"); },
         async refresh() { throw new Error("not used"); },
         async syncEmployeeSessions() { throw new Error("not used"); },
         async invalidateEmployeeSessions(ids) { mobileCalls.push([...ids]); },
+        async assertEmployeeSession() {},
+        async invalidateNativeSession() {},
       } satisfies SmLoginAdapter,
       { async findByEmployeeId() { return null; } } satisfies AuthContextRepository,
       {

@@ -4,6 +4,8 @@ import {
   countdownBoardRowSchema,
   countdownCreateRequestSchema,
   countdownDetailEntrySchema,
+  countdownDetailSchema,
+  countdownRevisionHistoryEntrySchema,
   countdownRevisionDecisionSchema,
   countdownRevisionRequestSchema,
   countdownUpdateRequestSchema,
@@ -174,6 +176,48 @@ describe("countdown detail entry schema", () => {
 });
 
 describe("countdown revision schemas", () => {
+  const revision = {
+    revisionId: "9007199254740993", countdownId: "CD-1", revisionType: "REDUCTION",
+    reasonCode: "TARGET_REDUCTION", oldTargetHours: 10, newTargetHours: 8, deltaHours: -2,
+    oldDeadlineDate: null, newDeadlineDate: "2026-12-15", reasonDetail: "Scope reduced",
+    changedBy: "EMP-1", employeeName: "Reviewer", createdAt: "2026-12-14 10:00:00",
+    referenceType: "MO_REVIEW", referenceId: "REQUEST-1", approvalStatus: "REQUESTED", status: "MO_REVIEW",
+  };
+
+  it("defaults additive read fields for older detail payloads", () => {
+    const parsed = countdownDetailSchema.parse({
+      countdownId: "CD-1", carId: "UNIT-1", unitName: "Unit 1", customerName: null,
+      divisionId: 7, divisionName: "Mekanik", panelId: null, panelName: null,
+      sectionName: "Mesin", taskCategory: "MAIN", jobTypeId: null, jobTypeName: null,
+      targetHoursInitial: 8, timeExtensionHours: 0, targetHoursRevised: 8,
+      totalActualHours: 10, remainingHours: 0, actualProgressPercent: 25, status: "PROSES",
+      extensionRequestStatus: null, requestedExtensionHours: 0, requestedDeadline: null,
+      revisionReason: null, countRevision: 0, startDate: null, deadlineDate: null,
+      createdAt: null, updatedAt: null, isOverdue: false, details: [],
+    });
+    expect(parsed).toMatchObject({ timeReductionHours: 0, overrunHours: 0, revisionHistory: [] });
+    for (const field of ["timeReductionHours", "overrunHours", "revisionHistory"]) {
+      expect(countdownDetailSchema.safeParse({ ...parsed, [field]: null }).success).toBe(false);
+    }
+    expect(countdownDetailSchema.safeParse({ ...parsed, timeReductionHours: -1 }).success).toBe(false);
+    expect(countdownDetailSchema.safeParse({ ...parsed, overrunHours: "2" }).success).toBe(false);
+    expect(countdownDetailSchema.parse({ ...parsed, revisionHistory: [revision] }).revisionHistory).toEqual([revision]);
+  });
+
+  it("keeps signed deltas, nullable source values, and stored versus effective stages distinct", () => {
+    expect(countdownRevisionHistoryEntrySchema.parse(revision)).toEqual(revision);
+    expect(countdownRevisionHistoryEntrySchema.parse({
+      ...revision, oldTargetHours: null, newTargetHours: null, deltaHours: null,
+      changedBy: null, employeeName: null, reasonDetail: null, referenceType: null, referenceId: null,
+    })).toMatchObject({ oldTargetHours: null, newTargetHours: null, deltaHours: null, employeeName: null });
+    for (const invalid of [
+      { revisionType: "UNKNOWN" }, { approvalStatus: "MO_REVIEW" }, { status: "UNKNOWN" },
+      { oldTargetHours: "10" }, { deltaHours: "-2" }, { revisionId: 42 },
+    ]) {
+      expect(countdownRevisionHistoryEntrySchema.safeParse({ ...revision, ...invalid }).success).toBe(false);
+    }
+  });
+
   it("accepts a valid revision request and trims its reason", () => {
     expect(countdownRevisionRequestSchema.parse({
       requestedHours: 4.5,

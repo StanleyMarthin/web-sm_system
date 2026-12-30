@@ -195,9 +195,15 @@ describe("UnitCatalogRepository createAdditionalItem", () => {
   it("retries with legacy component_id when production schema requires it", async () => {
     const statements: Array<{ sql: string; params: unknown[] }> = [];
     let insertAttempts = 0;
+    let operation:unknown[]=[];
     const pool = {
+      getConnection:async()=>pool,
+      beginTransaction:async()=>undefined,commit:async()=>undefined,rollback:async()=>undefined,release:()=>undefined,
       query: async (sql: string, params: unknown[] = []) => {
         statements.push({ sql, params });
+        if(sql.includes("sm_transaction_operations"))return [[{id:"1",operation_key:operation[0],business_event_key:operation[1],operation_type:operation[2],request_hash:operation[3],actor_employee_id:operation[4],completed_at:null}]];
+        if(sql.includes("FROM cars"))return [[{id:"CAR-1"}]];
+        if(sql.includes("sm_employee"))return [[{employee_id:"EMP-1",role_id:1,division_id:2,role_name:"KD",division_code:"DIV",permission_code:"UNIT_CATALOG_MANAGE"}]];
         if (sql.includes("FROM catalog_components") && sql.includes("code = 'BODY'")) return [[{ id: 4 }]];
         if (sql.includes("FROM unit_additional_items")) {
           return [[{
@@ -214,14 +220,15 @@ describe("UnitCatalogRepository createAdditionalItem", () => {
       },
       execute: async (sql: string, params: unknown[] = []) => {
         statements.push({ sql, params });
-        insertAttempts += 1;
-        if (insertAttempts === 1) {
+        if(sql.includes("INSERT INTO `sms_db`.`sm_transaction_operations`"))operation=params;
+        if(sql.includes("INSERT INTO unit_additional_items"))insertAttempts += 1;
+        if (insertAttempts === 1&&sql.includes("INSERT INTO unit_additional_items")) {
           throw { code: "ER_NO_DEFAULT_FOR_FIELD", sqlMessage: "Field 'component_id' doesn't have a default value" };
         }
         return [{ insertId: 77 }];
       },
     };
-    const repository = new UnitCatalogRepository(() => pool as never, {} as never) as any;
+    const repository = new UnitCatalogRepository(() => pool as never, {CORE_DB_NAME:"sms_db",WAREHOUSE_DB_NAME:"sms_warehouse",AUDIT_DB_NAME:"sms_log"} as never) as any;
 
     const item = await repository.createAdditionalItem("CAR-1", "EMP-1", {
       componentName: "BAGIAN BAWAH",

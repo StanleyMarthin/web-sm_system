@@ -86,7 +86,7 @@ describe("unit HOLD creation boundary", () => {
   });
 
   it("maps plan, countdown and Master Panel creation conflicts to HTTP 409", async () => {
-    const auth = { getCurrentSession: async () => ({ user: { employeeId: "EMP-1", scope, permissions: ["UPDATE_PLAN", "CREATE_COUNTDOWN", "CREATE_TASK", "UNIT_CATALOG_CREATE_JOBDESC"] } }) } as never;
+    const auth = { getCurrentSession: async () => ({ user: { employeeId: "EMP-1", scope, permissions: ["UPDATE_PLAN", "CREATE_COUNTDOWN", "CREATE_TASK", "COUNTDOWN_CREATE"] } }) } as never;
     const request = (body: unknown) => new Request("http://localhost/api/create", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     const held = async () => { throw new Error("UNIT_ON_HOLD"); };
     const responses = await Promise.all([

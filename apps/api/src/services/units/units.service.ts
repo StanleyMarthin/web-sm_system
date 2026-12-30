@@ -1,3 +1,5 @@
+import type { PanelFindingInput } from "@smsystem/contracts/panel-finding";
+import { unitSurveyScope } from "./unit-survey-scope";
 import type { GridQueryState } from "@smsystem/contracts/grid";
 import type {
   CreateUnitMediaFolderRequest,
@@ -23,6 +25,7 @@ import type {
   UnitPanelGeneralCollection,
   UnitPanelRecord,
   UpdateUnitPanelRequest,
+  UpdateUnitPanelSurveyRequest,
 } from "@smsystem/contracts/unit-panel";
 import { MySqlAuditRepository } from "@/repositories/audit/audit.repo";
 import type { WebSession } from "@/services/auth/session.service";
@@ -30,6 +33,7 @@ import { buildGridMeta } from "@/services/grid/paginate";
 import { UnitsRepository } from "@/repositories/units/units.repo";
 import { DefaultAuditService, type AuditService } from "@/services/audit/audit.service";
 import { sanitizeUnitGridQuery } from "@/services/units/query";
+import { permissionCodes } from "@smsystem/permissions";
 
 export interface UnitBoardListResult {
   data: UnitBoardRow[];
@@ -59,6 +63,9 @@ export interface UnitsService {
   getGeneralUnitPanels(session: WebSession, query?: { q?: string; nodeType?: "PANEL" | "PART"; limit?: number }): Promise<UnitPanelGeneralCollection>;
   createUnitPanel(session: WebSession, unitId: string, input: CreateUnitPanelRequest): Promise<UnitPanelRecord>;
   updateUnitPanel(session: WebSession, unitId: string, panelId: number, input: UpdateUnitPanelRequest): Promise<UnitPanelRecord>;
+  listPanelFindings(session: WebSession, unitId: string, panelId: number): ReturnType<UnitsRepository["listPanelFindings"]>;
+  savePanelFinding(session: WebSession, unitId: string, panelId: number, input: PanelFindingInput): ReturnType<UnitsRepository["savePanelFinding"]>;
+  updateUnitPanelSurvey(session: WebSession, unitId: string, panelId: number, input: UpdateUnitPanelSurveyRequest): Promise<UnitPanelRecord>;
   renameUnitPanelCategory(session: WebSession, unitId: string, input: RenameUnitPanelCategoryRequest): Promise<{ updatedCount: number }>;
   deleteUnitPanel(session: WebSession, unitId: string, panelId: number): Promise<{ deletedId: number }>;
 }
@@ -241,7 +248,7 @@ export class DefaultUnitsService implements UnitsService {
   async getUnitPanels(session: WebSession, unitId: string): Promise<UnitPanelCollection | null> {
     return this.repository.findUnitPanels({
       employeeId: session.user.employeeId,
-      scope: session.user.scope,
+      scope: unitSurveyScope(session),
       unitId,
     });
   }
@@ -250,8 +257,11 @@ export class DefaultUnitsService implements UnitsService {
     return this.repository.findUnitPanelDetail({
       employeeId: session.user.employeeId,
       scope: session.user.scope,
+      unitAccessScope: unitSurveyScope(session),
       unitId,
       panelId,
+      canViewMaterials: session.user.permissions.includes(permissionCodes.warehouseView),
+      canViewInventory: session.user.permissions.some(permission => permission === permissionCodes.inventoryView || permission === permissionCodes.warehouseView),
     });
   }
 
@@ -270,11 +280,13 @@ export class DefaultUnitsService implements UnitsService {
   ): Promise<UnitPanelRecord> {
     const record = await this.repository.createUnitPanel({
       employeeId: session.user.employeeId,
-      scope: session.user.scope,
+      scope: unitSurveyScope(session),
       unitId,
       actorId: session.user.employeeId,
       input,
     });
+
+    if(input.operationKey&&input.businessEventKey)return record;
 
     await this.auditService.log({
       actorId: session.user.employeeId,
@@ -300,6 +312,40 @@ export class DefaultUnitsService implements UnitsService {
     }
 
     return record;
+  }
+
+  private findingAccess(session: WebSession) {
+    const user = session.user;
+    const managesAll = user.roleProfile?.scopeBasis === "GLOBAL" &&
+      [permissionCodes.unitCatalogManage, permissionCodes.unitPanelManage].some(code => user.permissions.includes(code));
+    return { actorId: user.employeeId, allowedDivisionIds: managesAll ? null : [...new Set([
+      ...user.scope.divisionIds, ...user.scope.managedDivisionIds, ...(user.divisionId ? [user.divisionId] : []),
+    ])] };
+  }
+
+  async listPanelFindings(session: WebSession, unitId: string, panelId: number) {
+    return this.repository.listPanelFindings({ employeeId: session.user.employeeId, scope: unitSurveyScope(session),
+      unitId, panelId, access: this.findingAccess(session) });
+  }
+
+  async savePanelFinding(session: WebSession, unitId: string, panelId: number, input: PanelFindingInput) {
+    if (![permissionCodes.unitCatalogSurvey, permissionCodes.unitCatalogManage, permissionCodes.unitPanelManage].some(code => session.user.permissions.includes(code))) throw Error("PANEL_FINDING_FORBIDDEN");
+    return this.repository.savePanelFinding({ employeeId: session.user.employeeId, scope: unitSurveyScope(session),
+      unitId, panelId, input, access: this.findingAccess(session) });
+  }
+
+  async updateUnitPanelSurvey(session: WebSession, unitId: string, panelId: number, input: UpdateUnitPanelSurveyRequest): Promise<UnitPanelRecord> {
+    const result = await this.repository.updateUnitPanelSurvey({
+      employeeId: session.user.employeeId, scope: unitSurveyScope(session),
+      unitId, panelId, actorId: session.user.employeeId, input,
+    });
+    await this.auditService.log({
+      actorId: session.user.employeeId, actorName: session.user.fullName,
+      action: "unit_panel.survey", module: "unit_panel", recordId: String(panelId),
+      oldValue: { unitId, notes: result.before.notes, ...Object.fromEntries((["partNumber", "qty", "initialCondition", "currentStatus"] as const).filter(key => input[key] !== undefined).map(key => [key, result.before[key]])) },
+      newValue: { unitId, notes: result.after.notes, ...Object.fromEntries((["partNumber", "qty", "initialCondition", "currentStatus"] as const).filter(key => input[key] !== undefined).map(key => [key, result.after[key]])) },
+    });
+    return result.after;
   }
 
   async updateUnitPanel(
@@ -399,17 +445,6 @@ export class DefaultUnitsService implements UnitsService {
         unitId,
       },
     });
-
-    try {
-      await this.repository.markWarehouseStockCardLostForPanel({
-        employeeId: session.user.employeeId,
-        scope: session.user.scope,
-        unitId,
-        panelId,
-      });
-    } catch {
-      // Warehouse sync is best-effort; master panel mutation remains authoritative.
-    }
 
     return { deletedId: panelId };
   }

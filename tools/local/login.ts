@@ -7,7 +7,7 @@ const ttl = 2_592_000;
 const envelope = (status: number, message: string, data: object = {}) =>
   Response.json({ success: status < 400, message, data, ...(status >= 400 ? { errorCode: status === 401 ? "INVALID_CREDENTIALS" : "LOCAL_AUTH_ERROR" } : {}) }, { status });
 
-export function createLocalLoginHandler(pool: Pick<Pool, "query">, redis: Store, internalToken: string) {
+export function createLocalLoginHandler(pool: Pick<Pool, "query">, redis: Store, internalToken: string, loginHost = "127.0.0.1") {
   async function issue(employeeId: string, deviceId: string) {
     const refreshToken = randomBytes(32).toString("hex");
     await redis.set(`local-auth:refresh:${refreshToken}`, JSON.stringify({ employeeId, deviceId }), { EX: ttl });
@@ -18,7 +18,7 @@ export function createLocalLoginHandler(pool: Pick<Pool, "query">, redis: Store,
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    if (!["127.0.0.1", "localhost"].includes(url.hostname)) return envelope(403, "Local requests only");
+    if (!["127.0.0.1", "localhost", loginHost].includes(url.hostname)) return envelope(403, "Local requests only");
     if (request.method === "GET" && url.pathname === "/health") return envelope(200, "Local login ready");
     if (request.method !== "POST") return envelope(404, "Unknown local login route");
     let body: Record<string, unknown>;

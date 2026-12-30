@@ -266,4 +266,58 @@ describe("gallery api client", () => {
       caption: "Video pengerjaan",
     });
   });
+
+  it("encodes runtime ids and parses read-only runtime photo detail", async () => {
+    process.env.NEXT_PUBLIC_API_BASE_URL = "http://127.0.0.1:3203";
+    let requestedUrl = "";
+    global.fetch = mock(async (input: string | URL | Request) => {
+      requestedUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      return Response.json({
+        success: true,
+        message: "ok",
+        data: {
+          actual: {
+            actualId: "runtime:PLAN-1",
+            planId: "PLAN-1",
+            countdownId: "CORE-1",
+            workDate: "2026-12-07",
+            carId: "CAR-1",
+            unitName: "Unit 1",
+            divisionName: "Mekanik",
+            panelName: "Panel",
+            partName: "Part",
+            jobName: "Bongkar",
+            jobDescription: "Bongkar panel",
+            employeeName: "Budi",
+            actualStatus: "onprogress",
+            countdownStatus: "PROSES",
+            submittedToLedger: false,
+            canUploadPhotos: false,
+            recordSource: "RUNTIME",
+          },
+          photos: [
+            {
+              photoId: "rt-abc",
+              actualId: "runtime:PLAN-1",
+              photoType: "BEFORE",
+              photoUrl: "https://pub.example/before.jpg",
+              caption: null,
+              source: "RUNTIME",
+              uploadedBy: null,
+              uploadedByName: "Budi",
+              uploadedAt: "",
+              canEdit: false,
+              canDelete: false,
+            },
+          ],
+        },
+      });
+    }) as typeof fetch;
+
+    const detail = await fetchGalleryPhotos("session=abc", "runtime:PLAN-1");
+    expect(requestedUrl).toContain("/api/gallery/runtime%3APLAN-1/photos");
+    expect(detail.status).toBe(200);
+    expect(detail.payload?.data.actual).toMatchObject({ canUploadPhotos: false, recordSource: "RUNTIME", submittedToLedger: false });
+    expect(detail.payload?.data.photos[0]).toMatchObject({ source: "RUNTIME", canEdit: false, canDelete: false, uploadedAt: "" });
+  });
 });

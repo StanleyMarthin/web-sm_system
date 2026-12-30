@@ -6,6 +6,7 @@ import { createApiFetchHandler } from "@/app";
 import type { AuthService } from "@/services/auth/auth.service";
 import type { PrService } from "@/services/pr/pr.service";
 import type { WebSession } from "@/services/auth/session.service";
+import { PurchaseError } from "@/services/purchase/purchase-policy";
 
 const sampleUser: AuthUser = {
   employeeId: "SM-03.004",
@@ -174,6 +175,16 @@ function createStubPrService(overrides: Partial<PrService> = {}): PrService {
 }
 
 describe("pr routes", () => {
+  test("returns an actionable source error instead of an internal failure",async()=>{
+    const handler=createApiFetchHandler({authService:createStubAuthService(sampleSession),
+      prService:createStubPrService({create:async()=>{throw new PurchaseError("PR_WAREHOUSE_SOURCE_SCOPE_MISMATCH",403);}})});
+    const response=await handler(new Request("http://localhost/api/pr",{method:"POST",
+      headers:{"Content-Type":"application/json",cookie:`${SESSION_COOKIE_NAME}=session:pr-route-1`},
+      body:JSON.stringify({carId:"CAR-1",items:[{sourceTransactionItemId:"FOREIGN-LINE",itemName:"Bolt",qty:1,uom:"pcs"}]})}));
+    expect(response.status).toBe(403);
+    const body=await response.json();expect(body.errorCode).toBe("PR_WAREHOUSE_SOURCE_SCOPE_MISMATCH");
+    expect(body.message).toContain("unit dan divisi");
+  });
   test("defaults PR list filter to active user division for KD scope", async () => {
     const scopedUser: AuthUser = {
       ...sampleUser,

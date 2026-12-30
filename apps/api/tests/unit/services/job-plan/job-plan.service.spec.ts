@@ -490,4 +490,47 @@ describe("supplemental member draft scope", () => {
     const { service } = fixture();
     await assert.rejects(service.createAdditionalCountdown(member as never, { urgent: true, picPlan: "EMP-2", divisionId: 7, note: "Extra" } as never), /SCOPE_FORBIDDEN/);
   });
+  it("saves and reloads own normal nontechnical requests with panel text and no mandatory reason", async () => {
+    const { service, data } = fixture();
+    const nontechnical = { ...request, sourceType: "ADDITIONAL", coreId: null, carId: null, panelId: null,
+      isNonTechnicalJob: true, urgent: false, note: null, panelCustomNote: "Meja kerja", picPlan: "EMP-1" };
+    await service.saveDraft(member as never, { replaceItems: true, items: [nontechnical] } as never);
+    const items = JSON.parse(data.get("jobplan:draft:EMP-1")!).items;
+    expect(items[0]).toMatchObject({ isNonTechnicalJob: true, urgent: false, panelCustomNote: "Meja kerja" });
+    const drafts = (service as unknown as { parseDrafts(raw: string): unknown[] }).parseDrafts(data.get("jobplan:draft:EMP-1")!);
+    expect(drafts[0]).toMatchObject({ isNonTechnicalJob: true, panelCustomNote: "Meja kerja" });
+  });
+  it("rejects other PIC, contradictory PIC, different division and QC rework for nontechnical self requests", async () => {
+    for (const patch of [{ assignedUserId: "EMP-2" }, { picPlan: "EMP-2" }, { divisionId: 8 },
+      { draftItemId: "qc-rework:foreign" }, { isRework: true }]) {
+      const { service } = fixture();
+      await assert.rejects(service.saveDraft(member as never, { replaceItems: false, items: [{ ...request,
+        picPlan: "EMP-1", urgent: false, note: null, isNonTechnicalJob: true, ...patch }] } as never), /SCOPE_FORBIDDEN/);
+    }
+  });
+  it("upserts own normal nontechnical drafts without preserving duplicate old versions", async () => {
+    const { service, data } = fixture();
+    const item = { ...request, urgent: false, note: null, isNonTechnicalJob: true };
+    data.set("jobplan:draft:EMP-1", JSON.stringify({ items: [item] }));
+    await service.saveDraft(member as never, { replaceItems: false, items: [{ ...item, panelCustomNote: "New" }] } as never);
+    const items = JSON.parse(data.get("jobplan:draft:EMP-1")!).items;
+    expect(items.length).toBe(1);
+    expect(items[0].panelCustomNote).toBe("New");
+  });
+});
+
+
+it("reads jobdesc origins from a separate cache key without invalidating other options", async () => {
+  const keys: string[] = [];
+  const calls: string[] = [];
+  const redis = {get: async (key: string) => {keys.push(key); return key.includes("jobdesc:origin") ? null : JSON.stringify([{value: "old", label: "Old cached option"}]);},
+    set: async () => undefined};
+  const repository = {listOptions: async ({kind}: {kind: string}) => {calls.push(kind); return [{value: "new", label: "New job", taskCategory: "ADDITIONAL"}];}};
+  const service = new DefaultJobPlanService(repository as never, {} as never, async () => redis as never);
+  const session = {user: {employeeId: "EMP", scope}} as never;
+  const rows = await service.listOptions(session, {kind: "jobdesc", divisionId: 12, unitId: "CAR", panelId: 1});
+  expect(rows[0]).toMatchObject({taskCategory: "ADDITIONAL"});
+  await service.listOptions(session, {kind: "units", divisionId: 12});
+  expect(keys).toEqual(["jobplan:options:EMP:jobdesc:origin:12:CAR:1:", "jobplan:options:EMP:units:12:::"]);
+  expect(calls).toEqual(["jobdesc"]);
 });

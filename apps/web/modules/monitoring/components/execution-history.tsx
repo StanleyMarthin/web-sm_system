@@ -1,4 +1,5 @@
 import type { MonitoringTaskRecord } from "@smsystem/contracts/monitoring";
+import { minutesToDuration } from "@/modules/job-plan/job-plan-planner";
 
 export function executionTime(value: string | null | undefined) {
   if (!value) return "-";
@@ -25,7 +26,7 @@ export function ExecutionHistory({ row }: { row: MonitoringTaskRecord }) {
               <dl className="mt-1 grid grid-cols-2 gap-x-3 gap-y-1 sm:grid-cols-3">
                 <div><dt className="text-muted-foreground">Mulai</dt><dd>{executionTime(segment.started_at)}</dd></div>
                 <div><dt className="text-muted-foreground">{segment.close_reason === "HOLD" ? "Jeda" : "Tutup sesi"}</dt><dd>{executionTime(segment.finished_at)}</dd></div>
-                <div><dt className="text-muted-foreground">Kerja aktif</dt><dd>{segment.worked_minutes} menit</dd></div>
+                <div><dt className="text-muted-foreground">Kerja aktif</dt><dd>{minutesToDuration(segment.worked_minutes)}</dd></div>
               </dl>
             </li>
           ))}

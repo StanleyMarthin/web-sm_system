@@ -1,0 +1,8 @@
+{
+  "extends": "../../apps/api/tsconfig.json",
+  "include": [
+    "./*.ts",
+    "../../apps/api/tests/integration/warehouse-purchase.acceptance.test.ts",
+    "../../apps/api/bun.d.ts"
+  ]
+}

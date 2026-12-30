@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { galleryPhotoTypeSchema } from "../gallery/gallery";
 
-export const panelMediaSourceSchema = z.enum(["INITIAL", "JOBDESC", "VENDOR", "SPF"]);
+export const panelMediaSourceSchema = z.enum(["CATALOG", "INITIAL", "JOBDESC", "VENDOR", "SPF"]);
 
 export const panelMediaRecordSchema = z.object({
   id: z.string(),
@@ -32,7 +32,7 @@ export const panelMediaDestinationSchema = z.object({
 
 export const panelMediaCollectionSchema = z.object({
   unitId: z.string(),
-  panelId: z.number().int().positive(),
+  panelId: z.number().int().positive().nullable(),
   panelName: z.string(),
   media: z.array(panelMediaRecordSchema),
   destinations: z.array(panelMediaDestinationSchema),

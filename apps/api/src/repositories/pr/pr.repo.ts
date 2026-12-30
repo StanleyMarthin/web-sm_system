@@ -1,4 +1,8 @@
+import { compatibilityDecimal,resolveRequestDivision,validateRequestParents,validateMasterItem,nextRequestNumber,validateRequestScope } from "@/services/purchase/request-validation";
 import { randomUUID } from "node:crypto";
+import { runBusinessTransaction } from "@/services/transactions/business-transaction";
+import {parseQuantity} from "@/services/transactions/decimal";
+import {cancelProcurementRequest,type RequestCancellationContext} from "@/services/purchase/request-cancellation";
 import type { AuthScope } from "@smsystem/contracts/auth";
 import type {
   CreatePrRequest,
@@ -15,6 +19,8 @@ import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { getApiEnv, type ApiEnv } from "@/config/env";
 import { qualifyTable } from "@/db/identifier";
 import { getMySqlPool } from "@/db/mysql";
+import {prProgressSource,prProcessingStatusSql} from "@/repositories/purchase/pr-progress";
+import { PurchaseError } from "@/services/purchase/purchase-policy";
 
 interface ScopeParams {
   employeeId: string;
@@ -43,6 +49,10 @@ interface OptionRow extends RowDataPacket {
 
 interface PrHeaderRow extends RowDataPacket {
   prId: string;
+  documentVersion: number;
+  submittedBy: string | null;
+  receivedBy: string | null;
+  targetDivisionId: number | null;
   prNumber: string;
   carId: string | null;
   unitName: string | null;
@@ -68,10 +78,18 @@ interface PrHeaderRow extends RowDataPacket {
 
 interface PrItemRow extends RowDataPacket {
   itemId: string;
+  masterItemId: string | null;
+  panelId: number | null;
+  panelName: string | null;
+  countdownId: string | null;
+  sourceTransactionItemId: string | null;
+  sourceRequestId: string | null;
+  sourceRequestNumber: string | null;
   prId: string;
   itemName: string;
   description: string | null;
   originType: "LOKAL" | "LN" | null;
+  intent?:"PURCHASE"|"HUNTING"|"PRICE_CHECK";
   qty: number | null;
   uom: string | null;
   estimatedPrice: number | null;
@@ -88,6 +106,7 @@ interface CreatePrContext {
   actorId: string;
   actorName: string;
   divisionName: string;
+  scope?: AuthScope;
 }
 
 function toNumber(value: unknown, fallback = 0): number {
@@ -171,7 +190,7 @@ function mapPrHeaderRow(row: PrHeaderRow): PrRecord {
   const accTracking = normalizePrApprovalStage(row.accTracking);
   const risk = computePrRisk({
     accTracking,
-    status: row.status ?? "OPEN",
+    status: row.processingStatus==="CLOSED"?"ARRIVED":row.status ?? "OPEN",
     agingDays,
     totalItems: Number(row.totalItems ?? 0),
     latestArrivalDate: row.latestArrivalDate,
@@ -179,6 +198,10 @@ function mapPrHeaderRow(row: PrHeaderRow): PrRecord {
 
   return {
     prId: row.prId,
+    documentVersion: Number(row.documentVersion ?? 1),
+    submittedBy: row.submittedBy == null ? null : String(row.submittedBy),
+    receivedBy: row.receivedBy == null ? null : String(row.receivedBy),
+    targetDivisionId: row.targetDivisionId == null ? null : Number(row.targetDivisionId),
     prNumber: row.prNumber,
     carId: row.carId,
     unitName: row.unitName ?? row.carId ?? "-",
@@ -188,6 +211,7 @@ function mapPrHeaderRow(row: PrHeaderRow): PrRecord {
     requestedByName: row.requestedByName ?? row.requestedBy,
     accTracking,
     status: (row.status ?? "OPEN") as PrRecord["status"],
+    processingStatus:row.processingStatus as PrRecord["processingStatus"],
     targetDate: row.targetDate,
     priority: row.priority,
     notes: row.notes,
@@ -208,11 +232,27 @@ function mapPrHeaderRow(row: PrHeaderRow): PrRecord {
 function mapPrItemRow(row: PrItemRow): PrItemRecord {
   return {
     itemId: row.itemId,
+    masterItemId: row.masterItemId ?? null,
+    panelId: row.panelId == null ? null : Number(row.panelId),
+    panelName: row.panelName ?? null,
+    countdownId: row.countdownId ?? null,
+    sourceTransactionItemId: row.sourceTransactionItemId ?? null,
+    sourceRequestId: row.sourceRequestId ?? null,
+    sourceRequestNumber: row.sourceRequestNumber ?? null,
     prId: row.prId,
     itemName: row.itemName,
     description: row.description,
     originType: row.originType,
+    intent:row.intent,
     qty: toNumber(row.qty),
+    originalQuantity:row.originalQuantity,
+    cancelledQuantity:row.cancelledQuantity,
+    effectiveQuantity:row.effectiveQuantity,
+    receivedQuantity:row.receivedQuantity,
+    processingResult:row.processingResult,
+    completedAt:row.completedAt,
+    processingVersion:row.processingVersion==null?undefined:Number(row.processingVersion),
+    processingStatus:row.completedAt?"COMPLETED":row.status??"HUNTING",
     uom: row.uom ?? "-",
     estimatedPrice: row.estimatedPrice === null ? null : Number(row.estimatedPrice),
     actualPrice: row.actualPrice === null ? null : Number(row.actualPrice),
@@ -294,6 +334,10 @@ function buildPrHeaderSelectSql(purchaseDb: string, coreDb: string): string {
   return `
     SELECT
       h.id AS prId,
+      h.document_version AS documentVersion,
+      h.submitted_by AS submittedBy,
+      h.purchase_received_by AS receivedBy,
+      h.request_division_id AS targetDivisionId,
       h.pr_number AS prNumber,
       h.car_id AS carId,
       COALESCE(c.unit_name, h.car_name, h.car_id) AS unitName,
@@ -303,6 +347,7 @@ function buildPrHeaderSelectSql(purchaseDb: string, coreDb: string): string {
       COALESCE(h.requested_by_name, req.full_name, h.requested_by) AS requestedByName,
       h.acc_tracking AS accTracking,
       COALESCE(h.status, 'OPEN') AS status,
+      ${prProcessingStatusSql} AS processingStatus,
       DATE_FORMAT(h.target_date, '%Y-%m-%d') AS targetDate,
       h.priority AS priority,
       h.notes AS notes,
@@ -319,6 +364,7 @@ function buildPrHeaderSelectSql(purchaseDb: string, coreDb: string): string {
     LEFT JOIN ${carsTable} c ON c.id = h.car_id
     LEFT JOIN ${employeeTable} req ON req.employee_id = h.requested_by
     LEFT JOIN ${divisionTable} d ON d.id = req.division_id
+    LEFT JOIN (${prProgressSource(purchaseDb)}) progress ON progress.pr_id=h.id
     LEFT JOIN (
       SELECT
         i.pr_id,
@@ -394,11 +440,11 @@ function buildFilterClauses(query: PrGridQuery, params: unknown[]): string[] {
 
 function buildViewModeClause(viewMode: PrGridQuery["viewMode"]): string {
   if (viewMode === "active") {
-    return `COALESCE(h.status, 'OPEN') NOT IN ('ARRIVED', 'REJECTED', 'CANCELLED')`;
+    return `(${prProcessingStatusSql}) NOT IN ('CLOSED', 'REJECTED', 'CANCELLED')`;
   }
 
   if (viewMode === "closed") {
-    return `COALESCE(h.status, 'OPEN') IN ('ARRIVED', 'REJECTED', 'CANCELLED')`;
+    return `(${prProcessingStatusSql}) IN ('CLOSED', 'REJECTED', 'CANCELLED')`;
   }
 
   return "";
@@ -424,31 +470,6 @@ function buildOrderBy(sortBy: PrGridQuery["sortBy"], direction: "asc" | "desc"):
   return `${columnMap[sortBy] ?? "h.created_at"} ${direction.toUpperCase()}, h.created_at DESC`;
 }
 
-async function nextPrNumber(
-  connection: PoolConnection,
-  purchaseDb: string,
-  prefix: string,
-): Promise<string> {
-  const month = String(new Date().getMonth() + 1).padStart(2, "0");
-  const year = String(new Date().getFullYear());
-  const likePattern = `${prefix}/%/${month}/${year}`;
-  const [rows] = await connection.query<RowDataPacket[]>(
-    `SELECT pr_number AS code FROM ${qualifyTable(purchaseDb, "pur_pr_header")} WHERE pr_number LIKE ?`,
-    [likePattern],
-  );
-
-  let maxSequence = 0;
-  for (const row of rows) {
-    const code = String(row.code ?? "");
-    const parts = code.split("/");
-    const parsed = Number.parseInt(parts[1] ?? "0", 10);
-    if (Number.isFinite(parsed)) {
-      maxSequence = Math.max(maxSequence, parsed);
-    }
-  }
-
-  return `${prefix}/${String(maxSequence + 1).padStart(3, "0")}/${month}/${year}`;
-}
 
 async function assertUnitMasterPanel(
   connection: PoolConnection,
@@ -462,6 +483,7 @@ async function assertUnitMasterPanel(
       FROM ${qualifyTable(coreDb, "master_panels")}
       WHERE id = ? AND car_id = ?
       LIMIT 1
+      FOR SHARE
     `,
     [panelId, carId],
   );
@@ -472,19 +494,54 @@ async function assertUnitMasterPanel(
   return Number(panelRows[0]?.id);
 }
 
+async function assertPrCountdown(connection:PoolConnection,coreDb:string,carId:string,countdownId:string,panelId:number|null):Promise<void>{
+  const [rows]=await connection.query<RowDataPacket[]>(`SELECT id,panel_id FROM ${qualifyTable(coreDb,"sm_jobdesc_countdown")} WHERE id=? AND car_id=? FOR SHARE`,[countdownId,carId]);
+  if(!rows[0]||(panelId!==null&&rows[0].panel_id!==null&&Number(rows[0].panel_id)!==panelId))throw new Error("PR_COUNTDOWN_PARENT_MISMATCH");
+}
+
+async function resolvePrWarehouseSources(connection:PoolConnection,env:Pick<ApiEnv,"WAREHOUSE_DB_NAME">,
+  carId:string,divisionId:number,items:CreatePrRequest["items"],headerPanelId:number|null):Promise<CreatePrRequest["items"]>{
+  const ids=[...new Set(items.map(item=>item.sourceTransactionItemId).filter((id):id is string=>Boolean(id)))].sort();
+  if(!ids.length)return items;
+  const [sources]=await connection.query<RowDataPacket[]>(`SELECT i.id,i.item_id,i.master_panel_id,i.countdown_id,i.purpose,
+    CAST(i.revised_qty-i.fulfilled_qty-i.baseline_fulfilled_qty AS CHAR) outstanding_qty,
+    t.id request_id,t.car_id,t.division_id,t.requester_id,t.employee_id,t.document_status
+    FROM ${qualifyTable(env.WAREHOUSE_DB_NAME,"wh_transaction_items")} i
+    JOIN ${qualifyTable(env.WAREHOUSE_DB_NAME,"wh_transactions")} t ON t.id=i.transaction_id
+    WHERE i.id IN (${ids.map(()=>"?").join(",")}) ORDER BY t.id,i.id FOR SHARE`,ids);
+  return items.map(item=>{
+    if(!item.sourceTransactionItemId)return item;
+    const source=sources.find(row=>row.id===item.sourceTransactionItemId);
+    if(!source)throw new PurchaseError("PR_WAREHOUSE_SOURCE_NOT_FOUND",404);
+    if(source.car_id!==carId||Number(source.division_id)!==divisionId||!String(source.requester_id??source.employee_id??"").trim())throw new PurchaseError("PR_WAREHOUSE_SOURCE_SCOPE_MISMATCH",403);
+    if(["CANCELLED","REJECTED","CLOSED"].includes(String(source.document_status))||source.purpose==="STORE"||parseQuantity(String(source.outstanding_qty))<=0n)throw new PurchaseError("PR_WAREHOUSE_SOURCE_CLOSED");
+    if(item.masterItemId!=null&&item.masterItemId!==source.item_id)throw new PurchaseError("PR_WAREHOUSE_SOURCE_ITEM_MISMATCH");
+    const panelId=item.panelId??headerPanelId??(source.master_panel_id==null?null:Number(source.master_panel_id));
+    const countdownId=item.countdownId??source.countdown_id??null;
+    if(source.master_panel_id!=null&&Number(source.master_panel_id)!==panelId||source.countdown_id!=null&&source.countdown_id!==countdownId)throw new PurchaseError("PR_WAREHOUSE_SOURCE_PARENT_MISMATCH");
+    return {...item,masterItemId:String(source.item_id),panelId,countdownId};
+  });
+}
+
 export interface PrRepository {
   list(params: PrListParams): Promise<{ rows: PrRecord[]; total: number; summary: PrSummary }>;
   listCritical(params: ScopeParams): Promise<PrRecord[]>;
   listReferences(params: ScopeParams): Promise<PrGridReference>;
   create(context: CreatePrContext, input: CreatePrRequest): Promise<PrMutationResult>;
-  update(prId: string, input: CreatePrRequest): Promise<PrMutationResult>;
+  update(prId: string, input: CreatePrRequest, context?: CreatePrContext): Promise<PrMutationResult>;
   findById(
     params: ScopeParams & { prId: string },
   ): Promise<{ header: PrRecord; items: PrItemRecord[] } | null>;
   advanceApproval(prId: string, notes: string | null): Promise<PrMutationResult>;
   markOrdered(prId: string, input: OrderPrRequest): Promise<PrMutationResult>;
   markReceived(prId: string, input: ReceivePrRequest): Promise<PrMutationResult>;
-  cancel(prId: string, reason: string): Promise<PrMutationResult>;
+  cancel(prId: string, reason: string, context?:RequestCancellationContext): Promise<PrMutationResult>;
+}
+
+async function lockPrMasterItems(connection:PoolConnection,warehouseDb:string,items:CreatePrRequest["items"]){
+  for(const item of [...items].sort((a,b)=>(a.masterItemId??"").localeCompare(b.masterItemId??""))){
+    await validateMasterItem(connection,warehouseDb,item.masterItemId,item.uom);
+  }
 }
 
 export class MySqlPrRepository implements PrRepository {
@@ -540,11 +597,11 @@ export class MySqlPrRepository implements PrRepository {
         `
           SELECT
             SUM(CASE WHEN accTracking <> 'APPROVED' THEN 1 ELSE 0 END) AS pendingApproval,
-            SUM(CASE WHEN status = 'HUNTING' THEN 1 ELSE 0 END) AS huntingCount,
-            SUM(CASE WHEN status = 'ORDERED' THEN 1 ELSE 0 END) AS orderedCount,
+            SUM(CASE WHEN status = 'HUNTING' AND processingStatus<>'CLOSED' THEN 1 ELSE 0 END) AS huntingCount,
+            SUM(CASE WHEN status = 'ORDERED' AND processingStatus<>'CLOSED' THEN 1 ELSE 0 END) AS orderedCount,
             SUM(
               CASE
-                WHEN status IN ('OPEN', 'HUNTING', 'ORDERED')
+                WHEN status IN ('OPEN', 'HUNTING', 'ORDERED') AND processingStatus<>'CLOSED'
                   AND (agingDays >= 3 OR (accTracking <> 'APPROVED' AND agingDays >= 2))
                 THEN 1 ELSE 0
               END
@@ -686,10 +743,14 @@ export class MySqlPrRepository implements PrRepository {
 
   async create(context: CreatePrContext, input: CreatePrRequest): Promise<PrMutationResult> {
     const pool = this.poolFactory(this.env);
-    const connection = await pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
+    const {operationKey,businessEventKey,...request}=input;
+    if(!operationKey||!businessEventKey)throw new Error("REQUEST_OPERATION_IDENTITY_REQUIRED");
+    return runBusinessTransaction(pool,this.env,{operationKey,businessEventKey,operationType:"pr.create",actorId:context.actorId,request},async connection=>{
+      await validateRequestScope(connection,this.env,context,input.carId);
+      const requestDivisionId=await resolveRequestDivision(connection,this.env,context.actorId,input.targetDivisionId,context.scope);
+      const items=await resolvePrWarehouseSources(connection,this.env,input.carId,requestDivisionId,input.items,input.panelId);
+      await lockPrMasterItems(connection,this.env.WAREHOUSE_DB_NAME,items);
+      await validateRequestParents(connection,this.env,{carId:input.carId,masterPanelId:input.panelId});
       let masterPanelId: number | null = null;
       if (input.panelId) {
         masterPanelId = await assertUnitMasterPanel(
@@ -699,8 +760,12 @@ export class MySqlPrRepository implements PrRepository {
           input.panelId,
         );
       }
+      for(const panelId of [...new Set(items.map(item=>item.panelId).filter((id):id is number=>id!=null))].sort((a,b)=>a-b)){
+        if(panelId!==masterPanelId)await assertUnitMasterPanel(connection,this.env.CORE_DB_NAME,input.carId,panelId);
+      }
+      for(const item of [...items].sort((a,b)=>(a.countdownId??"").localeCompare(b.countdownId??"")))if(item.countdownId)await assertPrCountdown(connection,this.env.CORE_DB_NAME,input.carId,item.countdownId,item.panelId??masterPanelId);
       const prefix = derivePrPrefix(input.divisionName ?? context.divisionName);
-      const prNumber = await nextPrNumber(connection, this.env.PURCHASE_DB_NAME, prefix);
+      const prNumber = await nextRequestNumber(connection,this.env,"PR",prefix);
       const prId = randomUUID();
 
       await connection.execute(
@@ -734,12 +799,15 @@ export class MySqlPrRepository implements PrRepository {
         ],
       );
 
-      for (const item of input.items) {
+      await connection.execute(`UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_pr_header")} SET request_division_id=? WHERE id=?`,[requestDivisionId,prId]);
+
+      for (const item of items) {
         await connection.execute(
           `
             INSERT INTO ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_items")} (
               id,
               pr_id,
+              item_id,
               item_name,
               description,
               origin_type,
@@ -747,87 +815,77 @@ export class MySqlPrRepository implements PrRepository {
               uom,
               estimated_price,
               photo_url,
-              status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'HUNTING')
+              status,
+              intent,
+              source_transaction_item_id,
+              countdown_id,
+              master_panel_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'HUNTING', ?, ?, ?, ?)
           `,
           [
             randomUUID(),
             prId,
+            item.masterItemId??null,
             item.itemName,
             item.description,
             item.originType,
-            item.qty,
+            compatibilityDecimal(item.qty),
             item.uom,
-            item.estimatedPrice,
+            item.estimatedPrice===null?null:compatibilityDecimal(item.estimatedPrice),
             item.photoUrl ?? null,
+            item.intent??"PURCHASE",
+            item.sourceTransactionItemId??null,
+            item.countdownId??null,
+            item.panelId??masterPanelId,
           ],
         );
       }
 
-      await connection.commit();
       return {
         prId,
         accTracking: "PENDING_ADV",
         status: "OPEN",
       };
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    });
   }
 
-  async update(prId: string, input: CreatePrRequest): Promise<PrMutationResult> {
-    const item = input.items[0];
-    const pool = this.poolFactory(this.env);
-    const connection = await pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
-      const [headerResult] = await connection.execute(
-        `
-          UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_header")}
-          SET car_id = ?,
-              division_name = ?,
-              target_date = ?,
-              priority = ?,
-              notes = ?
-          WHERE id = ?
-        `,
-        [input.carId, input.divisionName ?? null, input.targetDate ?? null, input.priority ?? "NORMAL", input.notes ?? null, prId],
-      );
-      if ("affectedRows" in headerResult && Number(headerResult.affectedRows) === 0) {
-        throw new Error("PR_NOT_FOUND");
+  async update(prId:string,input:CreatePrRequest,context?:CreatePrContext):Promise<PrMutationResult>{
+    const {operationKey,businessEventKey,...document}=input;
+    if(!context||!operationKey||!businessEventKey)throw new Error("REQUEST_OPERATION_IDENTITY_REQUIRED");
+    if(input.expectedVersion===undefined)throw new Error("DOCUMENT_VERSION_REQUIRED");
+    return runBusinessTransaction(this.poolFactory(this.env),this.env,{operationKey,businessEventKey,operationType:"pr.update",actorId:context.actorId,request:{prId,...document}},async connection=>{
+      const [headers]=await connection.query<RowDataPacket[]>(`SELECT * FROM ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_pr_header")} WHERE id=? FOR UPDATE`,[prId]);const header=headers[0];if(!header)throw new Error("PR_NOT_FOUND");
+      if(header.requested_by!==context.actorId)throw new Error("REQUEST_MAKER_FORBIDDEN");
+      await validateRequestScope(connection,this.env,context,input.carId);
+      const requestDivisionId=await resolveRequestDivision(connection,this.env,context.actorId,input.targetDivisionId,context.scope);
+      if(!["OPEN","HUNTING"].includes(header.status))throw new Error("REQUEST_ALREADY_PROCESSED");
+      if(input.expectedVersion!==undefined&&input.expectedVersion!==Number(header.document_version))throw new Error("DOCUMENT_VERSION_CONFLICT");
+      await validateRequestParents(connection,this.env,{carId:input.carId,masterPanelId:input.panelId});
+      const [existing]=await connection.query<RowDataPacket[]>(`SELECT * FROM ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_pr_items")} WHERE pr_id=? ORDER BY item_name,id FOR UPDATE`,[prId]);
+      if(existing.some(item=>item.completed_at||parseQuantity(String(item.cancelled_qty??0))>0n))throw new Error("REQUEST_ALREADY_PROCESSED");
+      const [allocated]=await connection.query<RowDataPacket[]>(`SELECT a.id FROM ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_pr_po_allocations")} a JOIN ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_pr_items")} i ON i.id=a.pr_item_id WHERE i.pr_id=? LIMIT 1`,[prId]);if(allocated.length)throw new Error("REQUEST_ALREADY_ALLOCATED");
+      if(input.items.some(item=>!item.detailId)&&existing.length!==input.items.length)throw new Error("STABLE_DETAIL_IDS_REQUIRED");
+      const items=await resolvePrWarehouseSources(connection,this.env,input.carId,requestDivisionId,input.items.map((item,index)=>{
+        const stored=existing.find(row=>row.id===(item.detailId??existing[index]?.id));
+        return {...item,panelId:item.panelId===undefined?stored?.master_panel_id??input.panelId:item.panelId,
+          countdownId:item.countdownId===undefined?stored?.countdown_id??null:item.countdownId,
+          sourceTransactionItemId:item.sourceTransactionItemId===undefined?stored?.source_transaction_item_id??null:item.sourceTransactionItemId};
+      }),input.panelId);
+      await lockPrMasterItems(connection,this.env.WAREHOUSE_DB_NAME,items);
+      const panelIds=items.map(item=>item.panelId??null);
+      const countdownIds=items.map(item=>item.countdownId??null);
+      for(const panelId of [...new Set(panelIds.filter((id):id is number=>id!=null).map(Number))].sort((a,b)=>a-b))await assertUnitMasterPanel(connection,this.env.CORE_DB_NAME,input.carId,panelId);
+      for(const row of countdownIds.map((id,index)=>({id,panelId:panelIds[index]})).sort((a,b)=>(a.id??"").localeCompare(b.id??"")))if(row.id)await assertPrCountdown(connection,this.env.CORE_DB_NAME,input.carId,row.id,row.panelId);
+      const used=new Set<string>();
+      for(const [index,item] of items.entries()){
+        const id=item.detailId??String(existing[index]?.id??randomUUID());
+        if(used.has(id)||(item.detailId&&!existing.some(row=>row.id===id)))throw new Error("REQUEST_DETAIL_ID_MISMATCH");used.add(id);
+        await connection.execute(`INSERT INTO ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_pr_items")} (id,pr_id,item_id,item_name,description,origin_type,qty,uom,estimated_price,photo_url,status,intent,source_transaction_item_id,countdown_id,master_panel_id) VALUES (?,?,?,?,?,?,?,?,?,?,'HUNTING',?,?,?,?) ON DUPLICATE KEY UPDATE item_id=VALUES(item_id),item_name=VALUES(item_name),description=VALUES(description),origin_type=VALUES(origin_type),qty=VALUES(qty),uom=VALUES(uom),estimated_price=VALUES(estimated_price),photo_url=VALUES(photo_url),intent=VALUES(intent),source_transaction_item_id=VALUES(source_transaction_item_id),countdown_id=VALUES(countdown_id),master_panel_id=VALUES(master_panel_id)`,[id,prId,item.masterItemId??null,item.itemName,item.description,item.originType,compatibilityDecimal(item.qty),item.uom,item.estimatedPrice===null?null:compatibilityDecimal(item.estimatedPrice),item.photoUrl,item.intent??"PURCHASE",item.sourceTransactionItemId??null,countdownIds[index],panelIds[index]]);
       }
-
-      if (item) {
-        await connection.execute(
-          `
-            UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_items")}
-            SET item_name = ?,
-                description = ?,
-                origin_type = ?,
-                qty = ?,
-                uom = ?,
-                estimated_price = ?,
-                photo_url = ?
-            WHERE pr_id = ?
-            ORDER BY item_name ASC, id ASC
-            LIMIT 1
-          `,
-          [item.itemName, item.description ?? null, item.originType, item.qty, item.uom, item.estimatedPrice ?? null, item.photoUrl ?? null, prId],
-        );
-      }
-
-      await connection.commit();
-      return { prId, accTracking: "PENDING_ADV", status: "OPEN" };
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+      for(const row of existing)if(!used.has(String(row.id)))await connection.execute(`DELETE FROM ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_pr_items")} WHERE id=? AND pr_id=?`,[row.id,prId]);
+      await connection.execute(`UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_pr_header")} SET car_id=?,master_panel_id=?,division_name=?,target_date=?,priority=?,notes=?,request_division_id=?,submitted_by=NULL,submitted_at=NULL,purchase_received_by=NULL,purchase_received_at=NULL,purchase_received_version=NULL,document_version=document_version+1,acc_tracking='PENDING_ADV' WHERE id=?`,[input.carId,input.panelId,input.divisionName??header.division_name,input.targetDate,input.priority,input.notes,requestDivisionId,prId]);
+      return {prId,accTracking:"PENDING_ADV",status:"OPEN"};
+    });
   }
 
   async findById(
@@ -861,11 +919,23 @@ export class MySqlPrRepository implements PrRepository {
         `
           SELECT
             i.id AS itemId,
+            i.item_id AS masterItemId,
+            COALESCE(i.master_panel_id,h.master_panel_id) AS panelId,
+            COALESCE(NULLIF(TRIM(panel.name_part),''),NULLIF(TRIM(panel.panel_name),'')) AS panelName,
+            i.countdown_id AS countdownId,
+            i.source_transaction_item_id AS sourceTransactionItemId,
+            source_request.id AS sourceRequestId,
+            source_request.request_number AS sourceRequestNumber,
             i.pr_id AS prId,
             i.item_name AS itemName,
             i.description AS description,
             i.origin_type AS originType,
             i.qty AS qty,
+            CAST(i.qty AS CHAR) originalQuantity,
+            CAST(i.cancelled_qty AS CHAR) cancelledQuantity,
+            CAST(i.qty-i.cancelled_qty AS CHAR) effectiveQuantity,
+            CAST(COALESCE((SELECT SUM(g.qty-g.returned_qty) FROM ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_gr_allocations")} g JOIN ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_pr_po_allocations")} a ON a.id=g.pr_po_allocation_id WHERE a.pr_item_id=i.id),0) AS CHAR) receivedQuantity,
+            i.intent,i.processing_result processingResult,i.completed_at completedAt,i.processing_version processingVersion,
             i.uom AS uom,
             i.estimated_price AS estimatedPrice,
             i.actual_price AS actualPrice,
@@ -876,6 +946,10 @@ export class MySqlPrRepository implements PrRepository {
             i.hunting_notes AS huntingNotes,
             DATE_FORMAT(i.arrival_date, '%Y-%m-%d') AS arrivalDate
           FROM ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_items")} i
+          JOIN ${qualifyTable(this.env.PURCHASE_DB_NAME,"pur_pr_header")} h ON h.id=i.pr_id
+          LEFT JOIN ${qualifyTable(this.env.CORE_DB_NAME,"master_panels")} panel ON panel.id=COALESCE(i.master_panel_id,h.master_panel_id)
+          LEFT JOIN ${qualifyTable(this.env.WAREHOUSE_DB_NAME,"wh_transaction_items")} source_item ON source_item.id=i.source_transaction_item_id
+          LEFT JOIN ${qualifyTable(this.env.WAREHOUSE_DB_NAME,"wh_transactions")} source_request ON source_request.id=source_item.transaction_id
           WHERE i.pr_id = ?
           ORDER BY i.item_name ASC, i.id ASC
         `,
@@ -895,258 +969,19 @@ export class MySqlPrRepository implements PrRepository {
   }
 
   async advanceApproval(prId: string, notes: string | null): Promise<PrMutationResult> {
-    const pool = this.poolFactory(this.env);
-    const connection = await pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
-      const [rows] = await connection.query<RowDataPacket[]>(
-        `SELECT acc_tracking AS accTracking, COALESCE(status, 'OPEN') AS status FROM ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_header")} WHERE id = ? FOR UPDATE`,
-        [prId],
-      );
-      const row = rows[0];
-      if (!row) {
-        throw new Error("PR_NOT_FOUND");
-      }
-
-      const currentStage = normalizePrApprovalStage(row.accTracking);
-      let nextStage: PrMutationResult["accTracking"];
-      let nextStatus = String(row.status) as PrMutationResult["status"];
-
-      if (currentStage === "PENDING_ADV") {
-        nextStage = "PENDING_KP";
-      } else if (currentStage === "PENDING_KP") {
-        nextStage = "PENDING_MP";
-      } else if (currentStage === "PENDING_MP") {
-        nextStage = "PENDING_PUR";
-      } else if (currentStage === "PENDING_PUR") {
-        nextStage = "APPROVED";
-        nextStatus = "HUNTING";
-      } else {
-        throw new Error("INVALID_APPROVAL_STATE");
-      }
-
-      await connection.execute(
-        `
-          UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_header")}
-          SET acc_tracking = ?,
-              status = ?,
-              notes = CASE
-                WHEN ? IS NULL OR ? = '' THEN notes
-                WHEN notes IS NULL OR notes = '' THEN ?
-                ELSE CONCAT(notes, '\n', ?)
-              END,
-              updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `,
-        [nextStage, nextStatus, notes, notes, notes, notes, prId],
-      );
-
-      if (nextStage === "APPROVED") {
-        await connection.execute(
-          `
-            UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_items")}
-            SET status = COALESCE(status, 'HUNTING')
-            WHERE pr_id = ?
-          `,
-          [prId],
-        );
-      }
-
-      await connection.commit();
-      return {
-        prId,
-        accTracking: nextStage,
-        status: nextStatus,
-      };
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    throw new Error("CANONICAL_APPROVAL_PROTOCOL_REQUIRED");
   }
 
   async markOrdered(prId: string, input: OrderPrRequest): Promise<PrMutationResult> {
-    const pool = this.poolFactory(this.env);
-    const connection = await pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
-      for (const item of input.items) {
-        await connection.execute(
-          `
-            UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_items")}
-            SET vendor_id = ?,
-                vendor_name = ?,
-                actual_price = ?,
-                hunting_notes = CASE
-                  WHEN ? IS NULL OR ? = '' THEN hunting_notes
-                  WHEN hunting_notes IS NULL OR hunting_notes = '' THEN ?
-                  ELSE CONCAT(hunting_notes, '\n', ?)
-                END,
-                status = 'ORDERED'
-            WHERE id = ? AND pr_id = ?
-          `,
-          [
-            item.vendorId,
-            item.vendorName,
-            item.actualPrice,
-            item.notes,
-            item.notes,
-            item.notes,
-            item.notes,
-            item.itemId,
-            prId,
-          ],
-        );
-      }
-
-      await connection.execute(
-        `
-          UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_header")}
-          SET status = 'ORDERED',
-              notes = CASE
-                WHEN ? IS NULL OR ? = '' THEN notes
-                WHEN notes IS NULL OR notes = '' THEN ?
-                ELSE CONCAT(notes, '\n', ?)
-              END,
-              updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `,
-        [input.notes, input.notes, input.notes, input.notes, prId],
-      );
-
-      await connection.commit();
-      return {
-        prId,
-        accTracking: "APPROVED",
-        status: "ORDERED",
-      };
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    throw new Error("CANONICAL_PURCHASE_COMMAND_REQUIRED");
   }
 
   async markReceived(prId: string, input: ReceivePrRequest): Promise<PrMutationResult> {
-    const pool = this.poolFactory(this.env);
-    const connection = await pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
-      for (const item of input.items) {
-        await connection.execute(
-          `
-            UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_items")}
-            SET arrival_date = ?,
-                actual_price = COALESCE(?, actual_price),
-                hunting_notes = CASE
-                  WHEN ? IS NULL OR ? = '' THEN hunting_notes
-                  WHEN hunting_notes IS NULL OR hunting_notes = '' THEN ?
-                  ELSE CONCAT(hunting_notes, '\n', ?)
-                END,
-                status = 'ARRIVED'
-            WHERE id = ? AND pr_id = ?
-          `,
-          [
-            item.arrivalDate,
-            item.actualPrice,
-            item.notes,
-            item.notes,
-            item.notes,
-            item.notes,
-            item.itemId,
-            prId,
-          ],
-        );
-      }
-
-      const [pendingRows] = await connection.query<CountRow[]>(
-        `
-          SELECT COUNT(*) AS total
-          FROM ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_items")}
-          WHERE pr_id = ?
-            AND COALESCE(status, 'HUNTING') <> 'ARRIVED'
-        `,
-        [prId],
-      );
-
-      const nextStatus: PrMutationResult["status"] =
-        Number(pendingRows[0]?.total ?? 0) === 0 ? "ARRIVED" : "ORDERED";
-
-      await connection.execute(
-        `
-          UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_header")}
-          SET status = ?,
-              notes = CASE
-                WHEN ? IS NULL OR ? = '' THEN notes
-                WHEN notes IS NULL OR notes = '' THEN ?
-                ELSE CONCAT(notes, '\n', ?)
-              END,
-              updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `,
-        [nextStatus, input.notes, input.notes, input.notes, input.notes, prId],
-      );
-
-      await connection.commit();
-      return {
-        prId,
-        accTracking: "APPROVED",
-        status: nextStatus,
-      };
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+    throw new Error("CANONICAL_PURCHASE_COMMAND_REQUIRED");
   }
 
-  async cancel(prId: string, reason: string): Promise<PrMutationResult> {
-    const pool = this.poolFactory(this.env);
-    const connection = await pool.getConnection();
-
-    try {
-      await connection.beginTransaction();
-      await connection.execute(
-        `
-          UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_header")}
-          SET status = 'CANCELLED',
-              notes = CASE
-                WHEN notes IS NULL OR notes = '' THEN ?
-                ELSE CONCAT(notes, '\n', ?)
-              END,
-              updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `,
-        [reason, reason, prId],
-      );
-      await connection.execute(
-        `
-          UPDATE ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_items")}
-          SET status = CASE
-            WHEN status = 'ARRIVED' THEN status
-            ELSE 'CANCELLED'
-          END
-          WHERE pr_id = ?
-        `,
-        [prId],
-      );
-      await connection.commit();
-      return {
-        prId,
-        accTracking: "APPROVED",
-        status: "CANCELLED",
-      };
-    } catch (error) {
-      await connection.rollback();
-      throw error;
-    } finally {
-      connection.release();
-    }
+  async cancel(prId: string, reason: string, context?:RequestCancellationContext): Promise<PrMutationResult> {
+    const result=await cancelProcurementRequest(this.poolFactory(this.env),this.env,"PR",prId,reason,context);
+    return{prId,status:result.status,accTracking:normalizePrApprovalStage(result.accTracking)};
   }
 }

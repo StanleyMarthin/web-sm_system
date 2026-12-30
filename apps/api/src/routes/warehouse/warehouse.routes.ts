@@ -1,4 +1,5 @@
 import {
+  saveWarehouseMasterSchema,
   createWarehouseStockCardSchema,
   createWarehouseStorageLocationSchema,
   createWarehouseStockAdjustmentSchema,
@@ -6,6 +7,7 @@ import {
   createWarehouseItemSchema,
   createWarehouseRequestSchema,
   updateWarehouseItemSchema,
+  warehouseItemLifecycleSchema,
   updateWarehouseStockCardSchema,
   updateWarehouseStorageLocationSchema,
   warehouseApproveRequestSchema,
@@ -30,6 +32,7 @@ import {
 } from "@/services/warehouse/query";
 import { applyDefaultDivisionIdFilter } from "@/services/grid/division-default";
 import { parseUploadContentLength } from "@/security/upload-ticket";
+import { InventoryItemLifecycleService, ItemLifecycleError } from "@/services/inventory/inventory-item-lifecycle.service";
 
 function withShortSharedCache(response: Response): Response {
   response.headers.set("Cache-Control", "s-maxage=60, stale-while-revalidate=300");
@@ -62,6 +65,16 @@ async function requireWarehouseSession(
 
 function mapWarehouseError(request: Request, error: unknown): Response {
   if (error instanceof Error) {
+    if(error.message==="FORBIDDEN")return errorResponse(request,"Anda tidak memiliki akses untuk mengubah gudang.",403,"FORBIDDEN");
+    if(error instanceof ItemLifecycleError){
+      const messages:Record<string,string>={ITEM_NOT_FOUND:"Barang tidak ditemukan.",ITEM_CANONICAL_NOT_FOUND:"Barang tujuan tidak ditemukan.",ITEM_DOCUMENT_CHANGED:"Data barang sudah berubah. Muat ulang lalu coba kembali.",ITEM_NOT_PROVISIONAL:"Hanya barang sementara yang aktif dapat diverifikasi atau diarahkan.",ITEM_UOM_REQUIRED:"Isi satuan barang sebelum verifikasi.",ITEM_CANONICAL_NOT_VERIFIED:"Pilih barang tujuan yang aktif dan sudah diverifikasi.",ITEM_REDIRECT_CYCLE:"Barang tidak dapat diarahkan ke dirinya sendiri.",ITEM_REDIRECT_HAS_DEPENDENTS:"Barang ini sudah menjadi tujuan SKU lain. Verifikasi kembali identitasnya sebelum digunakan.",ITEM_REDIRECT_INCOMPATIBLE:"Kategori, satuan, dan cara pelacakan kedua barang harus sama.",ITEM_REDIRECT_STOCK_REQUIRES_RECONCILIATION:"Barang masih memiliki stok atau fisik aktif. Selesaikan rekonsiliasi sebelum mengarahkan SKU.",ITEM_REDIRECT_OUTSTANDING_DEMAND:"Masih ada permintaan, reservasi, pinjaman, atau pesanan berjalan. Selesaikan terlebih dahulu.",ITEM_LIFECYCLE_FORBIDDEN:"Anda tidak memiliki akses untuk memverifikasi barang."};
+      return errorResponse(request,messages[error.message]??"Perubahan identitas barang belum dapat diproses.",error.status,error.message);
+    }
+    if(["WAREHOUSE_ITEM_CHANGED","WAREHOUSE_ITEM_IDENTITY_IN_USE","WAREHOUSE_ITEM_REDIRECTED"].includes(error.message))return errorResponse(request,error.message==="WAREHOUSE_ITEM_CHANGED"?"Data barang sudah berubah. Muat ulang lalu coba kembali.":error.message==="WAREHOUSE_ITEM_REDIRECTED"?"Barang sudah diarahkan ke SKU lain. Gunakan barang tujuan.":"Kategori, satuan, atau cara pelacakan tidak dapat diubah setelah barang digunakan.",409,error.message);
+    if(error.message==="INVENTORY_UOM_NOT_CONFIGURED")return errorResponse(request,"Satuan barang belum terdaftar atau tidak aktif. Pilih satuan aktif pada Katalog Gudang sebelum menyimpan atau memverifikasi barang.",409,error.message);
+    if (error.message.startsWith("INVENTORY_")) {
+      return errorResponse(request,"Aksi ini memerlukan detail dan workflow Inventory. Buka workspace Warehouse untuk melanjutkan.",409,error.message);
+    }
     if (error.message === "WAREHOUSE_TRANSACTION_NOT_FOUND") {
       return errorResponse(
         request,
@@ -262,6 +275,11 @@ function mapWarehouseError(request: Request, error: unknown): Response {
         "WAREHOUSE_LOCATION_NOT_FOUND",
       );
     }
+    if(error.message==="WAREHOUSE_MASTER_NOT_ACTIVE")return errorResponse(request,"Pilih gudang yang aktif. Muat ulang daftar gudang lalu coba kembali.",409,"WAREHOUSE_MASTER_NOT_ACTIVE");
+    if(error.message==="WAREHOUSE_LOCATION_STOCK_PRESENT")return errorResponse(request,"Gudang lokasi belum dapat diganti karena masih berisi stok atau barang fisik. Pindahkan barang melalui transaksi gudang terlebih dahulu.",409,"WAREHOUSE_LOCATION_STOCK_PRESENT");
+    const masterMessages:Record<string,string>={WAREHOUSE_ITEM_CODE_EXISTS:"Kode barang sudah dipakai. Cari barang yang sudah ada atau gunakan kode lain.",WAREHOUSE_MASTER_NOT_FOUND:"Gudang tidak ditemukan. Muat ulang daftar gudang.",WAREHOUSE_MASTER_CHANGED:"Data gudang sudah berubah. Muat ulang sebelum menyimpan kembali.",WAREHOUSE_MASTER_CODE_EXISTS:"Kode gudang sudah dipakai. Gunakan kode lain.",WAREHOUSE_MASTER_OCCUPIED:"Gudang masih berisi stok atau barang fisik. Pindahkan barang melalui transaksi gudang sebelum mengganti jenis atau menonaktifkannya.",WAREHOUSE_MASTER_ACTIVE_LOCATIONS:"Masih ada lokasi aktif pada gudang ini. Nonaktifkan lokasi yang sudah kosong terlebih dahulu.",WAREHOUSE_LOCATION_CHANGED:"Lokasi sudah berubah. Muat ulang sebelum menyimpan kembali.",OPERATION_CONFLICT:"Identitas transaksi sudah dipakai untuk perubahan lain. Muat ulang formulir."};
+    if(masterMessages[error.message])return errorResponse(request,masterMessages[error.message],error.message==="WAREHOUSE_MASTER_NOT_FOUND"?404:409,error.message);
+    if(error.message==="WAREHOUSE_MASTER_UNAVAILABLE")return errorResponse(request,"Layanan master gudang belum tersedia. Coba kembali beberapa saat lagi.",503,error.message);
 
     if (
       error.message === "WAREHOUSE_INVALID_APPROVAL_STATE" ||
@@ -472,6 +490,7 @@ async function handleWarehouseGridRoute(
       hasPrev: boolean;
     };
     query: ReturnType<typeof sanitizeWarehouseGenericGridQuery>;
+    references?: unknown;
   }>,
   cacheResponse = false,
   defaultToday = false,
@@ -502,6 +521,7 @@ async function handleWarehouseGridRoute(
       data: result.data,
       meta: result.meta,
       query: result.query,
+      ...(result.references?{references:result.references}:{}),
     });
     return withCors(
       request,
@@ -596,13 +616,14 @@ export function handleWarehouseItemUpdateRoute(
   request: Request,
   authService: AuthService,
   warehouseService: WarehouseService,
+  lifecycle: Pick<InventoryItemLifecycleService,"execute">={execute:(input,actor)=>new InventoryItemLifecycleService().execute(input,actor)},
 ) {
   return handleWarehouseMutationRoute(
     request,
     authService,
     permissionCodes.warehouseStockCardManage,
-    updateWarehouseItemSchema,
-    warehouseService.updateItem.bind(warehouseService),
+    updateWarehouseItemSchema.or(warehouseItemLifecycleSchema),
+    (session,input)=>"action" in input?lifecycle.execute(input,session.user):warehouseService.updateItem(session,input),
     "Master barang berhasil diperbarui.",
   );
 }
@@ -666,6 +687,14 @@ export function handleWarehouseStorageLocationsRoute(
     warehouseService.listStorageLocations.bind(warehouseService),
     true,
   );
+}
+
+export function handleWarehouseMastersRoute(request:Request,authService:AuthService,warehouseService:WarehouseService){
+  return handleWarehouseGridRoute(request,authService,permissionCodes.warehouseView,"warehouseName",warehouseService.listWarehouses.bind(warehouseService));
+}
+
+export function handleWarehouseMasterSaveRoute(request:Request,authService:AuthService,warehouseService:WarehouseService){
+  return handleWarehouseMutationRoute(request,authService,permissionCodes.warehouseLocationManage,saveWarehouseMasterSchema,warehouseService.saveWarehouse.bind(warehouseService),"Data gudang berhasil disimpan.");
 }
 
 async function handleWarehouseGridWithReferencesRoute(

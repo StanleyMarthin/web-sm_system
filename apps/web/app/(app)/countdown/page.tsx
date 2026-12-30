@@ -57,6 +57,11 @@ async function CountdownPageContent({ searchParams }: CountdownPageProps) {
         }
       }
       canManage={payload.canManage ?? false}
+      canCreate={payload.canCreate ?? false}
+      canUpdate={payload.canUpdate ?? false}
+      canDelete={payload.canDelete ?? false}
+      canImport={payload.canImport ?? false}
+      canExport={payload.canExport ?? false}
       meta={payload.meta}
       state={payload.query}
     />

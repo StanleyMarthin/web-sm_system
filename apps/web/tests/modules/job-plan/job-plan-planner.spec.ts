@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { jobPlanRuntimeReadItemSchema } from "@smsystem/contracts/job-plan-runtime";
 import {
+  applyJobPlanDraftCascade,
   buildCountdownPanelOptions,
   jobActualQcLabel,
   jobActualQcStatus,
@@ -12,6 +13,7 @@ import {
   buildManualExecutionJobPlanRuntimePayload,
   calculateJobPlanDeadlineDate,
   createJobPlanRuntimeDraft,
+  compareJobPlanRows,
   createEditDraftFromRow,
   createManualExecutionDraft,
   findJobPlanPanelValue,
@@ -27,9 +29,12 @@ import {
   liveJobPlanActualMinutes,
   liveJobPlanUnverifiedMinutes,
   isJobPlanCountdownPlannable,
+  isBlankJobPlanRuntimeDraft,
   minutesToDuration,
   minutesToTime,
   mergeJobPlanDraftDisplayRows,
+  partitionJobPlanDeleteTargets,
+  reconcileJobPlanSelectedRows,
   resolveAdditionalJobTargetMinutes,
   splitJobPlanRuntimeDraftForSchedule,
   toJobPlanDraftDisplayRows,
@@ -39,6 +44,7 @@ import {
   validateJobPlanRuntimeDraft,
   canPerformJobPlanAction,
 } from "../../../modules/job-plan/job-plan-planner";
+import { resolveSmartSelectInputValue } from "../../../modules/units/components/master-panel-smart-select-editor";
 
 test("runtime display retains per-actor capabilities and missing actions deny mutations", () => {
   const item = jobPlanRuntimeReadItemSchema.parse({
@@ -49,6 +55,8 @@ test("runtime display retains per-actor capabilities and missing actions deny mu
     note: null, source: "V2_REDIS", available_actions: ["approve", "reject"],
   });
   const [row] = toJobPlanRuntimeDisplayRows([item], [], []);
+  expect(toJobPlanRuntimeDisplayRows([{ ...item, approval_stage_code: "KP", approval_stage_label: "Review KP" }], [], [])[0]?.approval).toBe("Review KP");
+  expect(toJobPlanRuntimeDisplayRows([{ ...item, approval_stage_code: "QA", approval_stage_label: "Review QA" }], [], [])[0]?.approval).toBe("Review QA");
   expect(canPerformJobPlanAction(row!, "approve")).toBe(true);
   expect(canPerformJobPlanAction(row!, "monitor")).toBe(false);
   const [denied] = toJobPlanRuntimeDisplayRows([{...item, available_actions: []}], [], []);
@@ -99,6 +107,33 @@ const employee = {
   divisionId: 7,
   divisionName: "BODY",
 };
+
+test("Countdown target berlaku takes priority over a stale saved draft target", () => {
+  const draft = {
+    planId: "DRAFT-TARGET", coreId: countdown.value, status: "DRAFT",
+    assignedUserId: employee.value, assignedUserName: employee.label,
+    taskDate: "2026-12-23", targetHours: 2, targetTotalHours: 5,
+    startTime: "08:00", finishTime: "10:00",
+  } as never;
+  expect(toJobPlanDraftDisplayRows([draft], [{ ...countdown, targetTotalHours: 8 }], [employee])[0]?.targetTotalText).toBe("08:00");
+  expect(toJobPlanDraftDisplayRows([draft], [{ ...countdown, targetTotalHours: 4 }], [employee])[0]?.targetTotalText).toBe("04:00");
+  expect(toJobPlanDraftDisplayRows([draft], [{ ...countdown, targetTotalHours: 0 }], [employee])[0]?.targetTotalText).toBe("00:00");
+  expect(toJobPlanDraftDisplayRows([draft], [], [employee])[0]?.targetTotalText).toBe("05:00");
+});
+
+test("Plan and Actual defaults group by personnel name then numeric start time across units", () => {
+  const rows = [
+    { employeeName: "Bobi", startTime: "08:00", unitName: "A", id: "BOBI" },
+    { employeeName: "Agus", startTime: "13:00", unitName: "A", id: "LATE" },
+    { employeeName: "Agus", startTime: "-", unitName: "A", id: "NO-TIME" },
+    { employeeName: "Agus", startTime: "8:30", unitName: "Z", id: "EARLY" },
+    { employeeName: "Agus", startTime: "10:00", unitName: "B", id: "MIDDLE" },
+  ];
+  expect([...rows].sort(compareJobPlanRows).map(row => row.id)).toEqual(["EARLY", "MIDDLE", "LATE", "NO-TIME", "BOBI"]);
+  expect(compareJobPlanRows({ employeeName: "agus", startTime: "08:30" }, rows[3]!)).toBe(0);
+  expect(compareJobPlanRows(rows[2]!, rows[2]!)).toBe(0);
+  expect(rows[0]?.id).toBe("BOBI");
+});
 
 test("personnel labels show only names without changing employee IDs or name punctuation", () => {
   expect(jobPlanEmployeeName("EMP-1 · Asep", "EMP-1")).toBe("Asep");
@@ -285,9 +320,9 @@ describe("Job Plan planner helpers", () => {
   });
 
   test("formats runtime states without collapsing domains", () => {
-    expect(formatJobPlanRuntimeApproval("DIVISION_REVIEW")).toBe("Review QA");
-    expect(formatJobPlanRuntimeApproval("UNIT_REVIEW")).toBe("Review KP");
-    expect(formatJobPlanRuntimeApproval("MANAGEMENT_REVIEW")).toBe("Review PM");
+    expect(formatJobPlanRuntimeApproval("DIVISION_REVIEW")).toBe("Review tahap 1");
+    expect(formatJobPlanRuntimeApproval("UNIT_REVIEW")).toBe("Review tahap 2");
+    expect(formatJobPlanRuntimeApproval("MANAGEMENT_REVIEW")).toBe("Review tahap 3");
     expect(formatJobPlanRuntimeExecution("FINISHED_PENDING_VALIDATION")).toBe("Menunggu Validasi");
   });
 
@@ -338,7 +373,7 @@ describe("Job Plan planner helpers", () => {
       unitName: "MB 220S",
       panelName: "Front Bumper",
       employeeName: "Asep",
-      approval: "Review QA",
+      approval: "Review tahap 1",
       execution: "Belum Mulai",
       ledger: "Belum Diproses",
       sync: "Synced",
@@ -687,7 +722,7 @@ describe("Job Plan planner helpers", () => {
     expect(validateJobPlanRuntimeDraft(draft)).toBeNull();
   });
 
-  test("keeps unit and part requirements for nontechnical additional work", () => {
+  test("keeps PIC and schedule required while nontechnical unit and panel are optional", () => {
     const draft = {
       ...createJobPlanRuntimeDraft(null),
       sourceType: "additional" as const,
@@ -707,8 +742,53 @@ describe("Job Plan planner helpers", () => {
     expect(validateJobPlanRuntimeDraft({ ...draft, jobTypeName: "", jobDescription: "" })).not.toBeNull();
     expect(validateJobPlanRuntimeDraft({ ...draft, taskDate: "wrong" })).not.toBeNull();
     expect(validateJobPlanRuntimeDraft({ ...draft, durationText: "wrong" })).not.toBeNull();
-    expect(validateJobPlanRuntimeDraft({ ...draft, carId: "" })).toBe("Unit wajib dipilih.");
-    expect(validateJobPlanRuntimeDraft({ ...draft, panelId: null })).toBe("Panel wajib dipilih.");
+    expect(validateJobPlanRuntimeDraft({ ...draft, carId: "" })).toBeNull();
+    expect(validateJobPlanRuntimeDraft({ ...draft, panelId: null })).toBeNull();
+  });
+
+  test("treats only untouched new rows as blank and never weakens validation", () => {
+    const empty = createJobPlanRuntimeDraft(null);
+    const complete = { ...empty, coreId: "CORE-1", divisionId: 1, carId: "CAR-1", panelId: 10, employeeId: "EMP-1", jobDescription: "Repair bumper" };
+    expect(isBlankJobPlanRuntimeDraft(empty)).toBe(true);
+    expect(isBlankJobPlanRuntimeDraft(complete)).toBe(false);
+    expect([complete, empty].filter((row) => !isBlankJobPlanRuntimeDraft(row))).toEqual([complete]);
+    expect(validateJobPlanRuntimeDraft(complete)).toBeNull();
+    expect(validateJobPlanRuntimeDraft(empty)).toBe("Countdown wajib dipilih.");
+  });
+
+  test("ignores scheduling and boolean defaults when detecting blank rows", () => {
+    const empty = createJobPlanRuntimeDraft(null);
+    expect(isBlankJobPlanRuntimeDraft({
+      ...empty, taskDate: "2026-12-12", startTime: "17:00", durationText: "08:00",
+      workMode: "overtime", isOvertime: true, isRework: true, isPriority: true, urgent: true, isNonTechnicalJob: true,
+    })).toBe(true);
+  });
+
+  test("keeps partially filled rows so validation reports what is missing", () => {
+    const empty = createJobPlanRuntimeDraft(null);
+    for (const patch of [
+      { divisionId: 1 }, { carId: "CAR-1" }, { panelId: 10 }, { coreId: "CORE-1" }, { employeeId: "EMP-1" },
+      { jobDescription: "Repair" }, { initialFinding: "Retak" }, { note: "Catatan" }, { jobTypeName: "Briefing" },
+      { targetTotalText: "08:00" }, { replacesPlanId: "PLAN-1" }, { sharedDraftId: "SHARED-1" },
+    ]) {
+      expect(isBlankJobPlanRuntimeDraft({ ...empty, ...patch })).toBe(false);
+    }
+    expect(validateJobPlanRuntimeDraft({ ...empty, employeeId: "EMP-1" })).toBe("Countdown wajib dipilih.");
+  });
+
+  test("ignores only the generated own PIC and supplemental reason defaults", () => {
+    const empty = createJobPlanRuntimeDraft(null);
+    const defaults = { employeeId: "USER-1", note: "[Tambahan] Temuan dadakan" };
+    expect(isBlankJobPlanRuntimeDraft({ ...empty, employeeId: "USER-1", note: defaults.note, urgent: true }, defaults)).toBe(true);
+    expect(isBlankJobPlanRuntimeDraft({ ...empty, employeeId: "EMP-2" }, defaults)).toBe(false);
+    expect(isBlankJobPlanRuntimeDraft({ ...empty, note: "Catatan lain" }, defaults)).toBe(false);
+    expect(isBlankJobPlanRuntimeDraft({ ...empty, employeeId: "USER-1" })).toBe(false);
+  });
+
+  test("keeps additional-task rows that have no Countdown yet", () => {
+    const row = { ...createJobPlanRuntimeDraft(null), sourceType: "additional" as const, jobTypeName: "Briefing pagi" };
+    expect(isBlankJobPlanRuntimeDraft(row)).toBe(false);
+    expect(validateJobPlanRuntimeDraft(row)).toBe("Team wajib dipilih.");
   });
 
   test("retains nontechnical classification and the exact additional Countdown context", () => {
@@ -935,4 +1015,134 @@ test("supplemental workflow survives draft storage and canonical create without 
   expect(record.targetHours).toBe(2);
   const payload = buildCreateJobPlanRuntimePayload(row, "KD-1", "additional-1");
   expect(payload).toMatchObject({ urgent: true, plannedWorkMinutes: 120, note: row.note });
+});
+
+describe("SmartSelectCellEditor inline input resolution", () => {
+  const people = [
+    { value: "YUDHA", label: "Yudha" },
+    { value: "ANGGOTA", label: "Anggota lain" },
+  ];
+
+  test("clears empty input instead of matching missing option codes or falling back to prior value", () => {
+    expect(resolveSmartSelectInputValue("", people, "YUDHA")).toBe("");
+    expect(resolveSmartSelectInputValue("   ", people, "YUDHA")).toBe("");
+  });
+
+  test("selects another option by label, value, code, or unique partial match and rejects ambiguous/unknown input", () => {
+    expect(resolveSmartSelectInputValue("Anggota lain", people, "YUDHA")).toBe("ANGGOTA");
+    expect(resolveSmartSelectInputValue("ANGGOTA", people, "YUDHA")).toBe("ANGGOTA");
+    expect(resolveSmartSelectInputValue("anggota", people, "YUDHA")).toBe("ANGGOTA");
+    expect(resolveSmartSelectInputValue("a", people, "YUDHA")).toBe("YUDHA");
+    expect(resolveSmartSelectInputValue("tidak ada", people, "YUDHA")).toBe("YUDHA");
+    expect(resolveSmartSelectInputValue("MCH", [{ value: "7", label: "Mechanic", code: "MCH" }], "")).toBe("7");
+  });
+});
+
+describe("Job Plan draft cascade and selection state", () => {
+  test("clears dependent PIC, unit, panel, and jobdesc when division changes or clears", () => {
+    const populated = {
+      ...createJobPlanRuntimeDraft(countdown),
+      divisionId: 8,
+      employeeId: "YUDHA",
+      jobTypeId: "JT-1",
+      jobTypeName: "Custom",
+      initialFinding: "Retak",
+    };
+
+    expect(applyJobPlanDraftCascade(populated, "divisionId")).toMatchObject({
+      divisionId: 8,
+      employeeId: "",
+      carId: "",
+      panelId: null,
+      panelName: "",
+      coreId: "",
+      jobTypeId: "",
+      jobTypeName: "",
+      jobDescription: "",
+      initialFinding: "",
+    });
+  });
+
+  test("clears dependent panel and jobdesc on unit change, and clears jobdesc when coreId is cleared", () => {
+    const populated = {
+      ...createJobPlanRuntimeDraft(countdown),
+      employeeId: "YUDHA",
+      panelName: "Front Bumper",
+      initialFinding: "Retak",
+    };
+
+    expect(applyJobPlanDraftCascade({ ...populated, carId: "UNIT-2" }, "carId")).toMatchObject({
+      carId: "UNIT-2",
+      employeeId: "YUDHA",
+      panelId: null,
+      panelName: "",
+      coreId: "",
+      jobDescription: "",
+      initialFinding: "",
+    });
+
+    expect(applyJobPlanDraftCascade({ ...populated, panelId: 22 }, "panelId", "Rear Door")).toMatchObject({
+      panelId: 22,
+      panelName: "Rear Door",
+      coreId: "",
+      jobDescription: "",
+      initialFinding: "",
+    });
+
+    expect(applyJobPlanDraftCascade({ ...populated, coreId: "" }, "coreId")).toMatchObject({
+      coreId: "",
+      jobDescription: "",
+      initialFinding: "",
+    });
+  });
+
+  test("reconciles stale selected rows after deletion and separates local vs permitted persisted delete targets", () => {
+    const draft1 = { clientId: "draft-1", isNew: true as const };
+    const draft2 = { clientId: "draft-2", isNew: true as const };
+    const persistedAllowed = { clientId: "plan-1", isNew: false as const, canCancel: true };
+    const persistedDenied = { clientId: "plan-2", isNew: false as const, canCancel: false };
+
+    const targets = partitionJobPlanDeleteTargets(
+      [draft1, persistedAllowed, persistedDenied],
+      (row) => row.canCancel,
+    );
+    expect(targets.localRows).toEqual([draft1]);
+    expect(targets.persistedRows).toEqual([persistedAllowed]);
+
+    const afterDelete = reconcileJobPlanSelectedRows([draft1, draft2], [draft2]);
+    expect(afterDelete).toEqual([draft2]);
+    expect(reconcileJobPlanSelectedRows([draft1], [])).toEqual([]);
+
+    const persistedV1 = { clientId: "plan-1", version: 1 };
+    const persistedV2 = { clientId: "plan-1", version: 2 };
+    const currentSelection = [persistedV1];
+    expect(reconcileJobPlanSelectedRows(currentSelection, [persistedV1])).toBe(currentSelection);
+    const updatedSelection = reconcileJobPlanSelectedRows(currentSelection, [persistedV2]);
+    expect(updatedSelection).toEqual([persistedV2]);
+    expect(updatedSelection[0]).toBe(persistedV2);
+  });
+});
+
+
+test("replacement draft retains original task through reload and edit without changing daily target", () => {
+  const draft = { ...createJobPlanRuntimeDraft(countdown), employeeId: employee.value, durationText: "02:00", targetTotalText: "08:00", replacesPlanId: "OLD-PLAN", urgent: true };
+  const references = { countdowns: [countdown], employees: [employee], divisions: [], panels: [], jobTypes: [] };
+  const saved = buildJobPlanDraftRecord(draft, references);
+  expect(buildCreateJobPlanRuntimePayload(draft, "USER-1", "command")).toMatchObject({ replacesPlanId: "OLD-PLAN" });
+  expect(saved).toMatchObject({ replacesPlanId: "OLD-PLAN", targetHours: 2, coreId: "CORE-1" });
+  const [row] = toJobPlanDraftDisplayRows([{ ...saved, planId: "DRAFT-NEW", status: "DRAFT", draftReplacesPlanId: saved.replacesPlanId } as never], [countdown], [employee]);
+  const edited = createEditDraftFromRow(row!);
+  expect(buildJobPlanDraftRecord(edited, references)).toMatchObject({ replacesPlanId: "OLD-PLAN", targetHours: 2 });
+  const ordinary = buildJobPlanDraftRecord({ ...draft, replacesPlanId: undefined }, references);
+  expect(ordinary).not.toHaveProperty("replacesPlanId");
+});
+
+
+test("daily clock window deducts only the intersecting break", () => {
+ expect(jobPlanBreakMinutesForWindow("2026-12-10", "12:30", "14:00")).toBe(30);
+ expect(jobPlanBreakMinutesForWindow("2026-12-10", "11:30", "12:15")).toBe(15);
+});
+test("saved daily finish includes the scheduled break while target remains work hours", () => {
+ const record = buildJobPlanDraftRecord({...createJobPlanRuntimeDraft(countdown), taskDate:"2026-12-10", employeeId:employee.value, startTime:"08:00", durationText:"08:00"}, {countdowns:[countdown],employees:[employee],divisions:[],panels:[],jobTypes:[]});
+ expect(record.targetHours).toBe(8);expect(record.finishTime).toBe("17:00");
 });

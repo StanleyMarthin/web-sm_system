@@ -10,10 +10,17 @@ const warehouseItemFormSchema = z.object({
   itemId: z.string().nullable(),
   itemCode: z.string().optional(),
   itemName: z.string().min(1, "Nama barang wajib diisi"),
-  itemCategory: z.enum(["BAHAN", "TOOLS"]),
+  itemCategory: z.enum(["BAHAN", "TOOLS", "SPARE_PART", "CONSUMABLE"]),
   uom: z.string().optional(),
   description: z.string().optional(),
   isActive: z.boolean(),
+  partNumber:z.string().optional(),
+  brandName:z.string().trim().max(100,"Merek maksimal 100 karakter").optional(),
+  specification:z.string().trim().max(4000,"Spesifikasi maksimal 4.000 karakter").optional(),
+  trackingPolicy:z.enum(["QUANTITY","INDIVIDUAL","CONTAINER"]),
+  qcRequired:z.boolean(),
+  returnRequired:z.boolean(),
+  documentVersion:z.number().optional(),
 });
 
 export type WarehouseItemFormValues = z.infer<typeof warehouseItemFormSchema>;
@@ -45,6 +52,8 @@ export function WarehouseItemForm({
       uom: "pcs",
       description: "",
       isActive: true,
+      partNumber:"",trackingPolicy:"QUANTITY",qcRequired:false,returnRequired:false,
+      brandName:"",specification:"",
     },
     mode: "onChange",
   });
@@ -52,12 +61,17 @@ export function WarehouseItemForm({
 
   return (
     <form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
+      <p className="text-sm text-muted-foreground">Barang disimpan sebagai sementara. Verifikasi setelah identitasnya dipastikan.</p>
       <div className="grid gap-3 md:grid-cols-2">
         <label><FieldLabel>Kategori</FieldLabel><CompactSelect {...register("itemCategory")} value={itemCategory}>
-          <option value="BAHAN">Bahan</option><option value="TOOLS">Tools</option>
+          <option value="BAHAN">Bahan</option><option value="TOOLS">Tools</option><option value="SPARE_PART">Sparepart</option><option value="CONSUMABLE">Kebutuhan rutin</option>
         </CompactSelect></label>
 
         <label><FieldLabel>Kode</FieldLabel><CompactInput {...register("itemCode")} /></label>
+
+        <label className="md:col-span-2"><FieldLabel>Part number (jika ada)</FieldLabel><CompactInput {...register("partNumber")} maxLength={100} /></label>
+        <label className="md:col-span-2"><FieldLabel>Merek (jika ada)</FieldLabel><CompactInput {...register("brandName")} maxLength={100}/>{errors.brandName?<span className="text-xs text-destructive">{errors.brandName.message}</span>:null}</label>
+        <label className="md:col-span-2"><FieldLabel>Spesifikasi (jika ada)</FieldLabel><CompactInput {...register("specification")} maxLength={4000}/>{errors.specification?<span className="text-xs text-destructive">{errors.specification.message}</span>:null}</label>
 
         <label className="md:col-span-2"><FieldLabel required>Nama barang</FieldLabel><CompactInput {...register("itemName")} />
           {errors.itemName ? <span className="text-xs text-destructive">{errors.itemName.message}</span> : null}
@@ -65,10 +79,15 @@ export function WarehouseItemForm({
 
         <label><FieldLabel>Satuan</FieldLabel><CompactInput {...register("uom")} /></label>
 
-        <label className="flex h-9 items-center gap-2 self-end rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 text-sm text-foreground/75">
+        <label><FieldLabel>Pelacakan</FieldLabel><CompactSelect {...register("trackingPolicy")} value={watch("trackingPolicy")}><option value="QUANTITY">Jumlah barang</option><option value="INDIVIDUAL">Setiap barang fisik</option><option value="CONTAINER">Wadah dan isinya</option></CompactSelect></label>
+
+        <label className="flex min-h-11 items-center gap-2 border border-border bg-muted/30 px-3 text-sm">
           <input type="checkbox" {...register("isActive")} />
           Aktif
         </label>
+
+        <label className="flex min-h-11 items-center gap-2 border border-border bg-muted/30 px-3 text-sm"><input type="checkbox" {...register("qcRequired")} />Perlu pemeriksaan QC</label>
+        <label className="flex min-h-11 items-center gap-2 border border-border bg-muted/30 px-3 text-sm"><input type="checkbox" {...register("returnRequired")} />Sisa barang wajib dikembalikan</label>
 
         <label className="md:col-span-2"><FieldLabel>Keterangan</FieldLabel><CompactInput {...register("description")} /></label>
       </div>

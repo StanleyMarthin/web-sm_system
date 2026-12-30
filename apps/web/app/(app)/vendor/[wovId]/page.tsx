@@ -1,6 +1,6 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { permissionCodes } from "@smsystem/permissions";
+import { businessRole, permissionCodes } from "@smsystem/permissions";
 import { VendorDetailShell } from "@/modules/vendor/components/vendor-detail-shell";
 import { fetchCurrentUser } from "@/shared/auth/server";
 import { fetchVendorDetail } from "@/shared/api/vendor/vendor";
@@ -46,9 +46,11 @@ async function VendorDetailPageContent({ params }: VendorDetailPageProps) {
   return (
     <VendorDetailShell
       ticket={payload.data.ticket}
-      canApprove={user.permissions.includes(permissionCodes.vendorApprove)}
-      canUpdateStatus={user.permissions.includes(permissionCodes.vendorUpdateStatus)}
-      canReceive={user.permissions.includes(permissionCodes.vendorReceive)}
+      items={payload.data.items}
+      currentEmployeeId={user.employeeId}
+      canSubmit={["KD", "KP"].includes(businessRole(user.roleName) ?? "") && user.permissions.includes(permissionCodes.vendorCreate)}
+      canCancel={user.permissions.includes(permissionCodes.vendorUpdateStatus)}
+      canPurchase={user.permissions.includes(permissionCodes.purchaseView)}
     />
   );
 }

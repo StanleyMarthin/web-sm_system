@@ -6,7 +6,7 @@ import type {
 } from "@smsystem/contracts/bubut-invoice";
 import type { AuthScope } from "@smsystem/contracts/auth";
 import type { Pool, RowDataPacket, ResultSetHeader } from "mysql2/promise";
-import { getApiEnv } from "@/config/env";
+import { getApiEnv, type ApiEnv } from "@/config/env";
 import { qualifyTable } from "@/db/identifier";
 import { getMySqlPool } from "@/db/mysql";
 
@@ -131,6 +131,7 @@ export interface BubutInvoiceRepository {
     total: number;
     warehouseTransactionId: string | null;
     stockCardId: string | null;
+    hasPrice?: boolean;
   }>>;
   findPicturesByWo(sourceWoId: string): Promise<Array<{
     url: string;
@@ -172,9 +173,8 @@ export class MySqlBubutInvoiceRepository implements BubutInvoiceRepository {
   private readonly coreDb: string;
   private readonly warehouseDb: string;
 
-  constructor() {
-    const env = getApiEnv();
-    this.pool = getMySqlPool(env);
+  constructor(pool?: Pool, env: ApiEnv = getApiEnv()) {
+    this.pool = pool ?? getMySqlPool(env);
     this.coreDb = env.CORE_DB_NAME;
     this.warehouseDb = env.WAREHOUSE_DB_NAME;
   }
@@ -185,6 +185,7 @@ export class MySqlBubutInvoiceRepository implements BubutInvoiceRepository {
       actual: qualifyTable(this.coreDb, "sm_jobdesc_actual"),
       cars: qualifyTable(this.coreDb, "cars"),
       countdown: qualifyTable(this.coreDb, "sm_jobdesc_countdown"),
+      masterPanels: qualifyTable(this.coreDb, "master_panels"),
       countdownDetail: qualifyTable(this.coreDb, "sm_jobdesc_countdown_detail"),
       divisions: qualifyTable(this.coreDb, "sm_divisi"),
       employees: qualifyTable(this.coreDb, "sm_employee"),
@@ -606,7 +607,8 @@ export class MySqlBubutInvoiceRepository implements BubutInvoiceRepository {
           COALESCE(usage_tbl.price_per_unit, price_tbl.price_per_unit, 0) AS price,
           COALESCE(usage_tbl.total_price, usage_tbl.qty * COALESCE(usage_tbl.price_per_unit, price_tbl.price_per_unit, 0), 0) AS total,
           usage_tbl.warehouse_trx_id AS warehouseTransactionId,
-          trx.stock_card_id AS stockCardId
+          trx.stock_card_id AS stockCardId,
+          (usage_tbl.total_price IS NOT NULL OR usage_tbl.price_per_unit IS NOT NULL OR price_tbl.price_per_unit IS NOT NULL) AS hasPrice
         FROM ${this.tables.countdown} core
         INNER JOIN ${this.tables.materialUsage} usage_tbl ON usage_tbl.countdown_id = core.id
         LEFT JOIN ${this.tables.transactions} trx ON trx.id = usage_tbl.warehouse_trx_id
@@ -629,6 +631,7 @@ export class MySqlBubutInvoiceRepository implements BubutInvoiceRepository {
         total: toNumber(row.total),
         warehouseTransactionId: toNullableString(row.warehouseTransactionId),
         stockCardId: toNullableString(row.stockCardId),
+        hasPrice: toNumber(row.hasPrice) > 0,
       }));
     }
 
@@ -641,7 +644,8 @@ export class MySqlBubutInvoiceRepository implements BubutInvoiceRepository {
           COALESCE(price_tbl.price_per_unit, 0) AS price,
           trx.qty * COALESCE(price_tbl.price_per_unit, 0) AS total,
           trx.id AS warehouseTransactionId,
-          trx.stock_card_id AS stockCardId
+          trx.stock_card_id AS stockCardId,
+          (price_tbl.price_per_unit IS NOT NULL) AS hasPrice
         FROM ${this.tables.countdown} core
         INNER JOIN ${this.tables.transactions} trx ON trx.core_id = core.id
         LEFT JOIN ${this.tables.materialPrices} price_tbl
@@ -665,6 +669,7 @@ export class MySqlBubutInvoiceRepository implements BubutInvoiceRepository {
       total: toNumber(row.total),
       warehouseTransactionId: toNullableString(row.warehouseTransactionId),
       stockCardId: toNullableString(row.stockCardId),
+      hasPrice: toNumber(row.hasPrice) > 0,
     }));
   }
 
@@ -708,12 +713,13 @@ export class MySqlBubutInvoiceRepository implements BubutInvoiceRepository {
           detail.billed_hours AS workingHourDecimal,
           detail.task_status AS resultStatus,
           detail.employee_name AS operatorName,
-          COALESCE(core.section_name, wo.panel_name) AS panelPartName,
+          COALESCE(NULLIF(mp.name_part, ''), mp.panel_name, wo.panel_name) AS panelPartName,
           COALESCE(plan_tbl.jobdescription, wo.job_detail) AS jobdesc,
           COALESCE(actual.daily_notes, plan_tbl.note, wo.job_detail) AS processDetail,
           COALESCE(temp_photos.urls, JSON_ARRAY()) AS tempPhotoUrls,
           COALESCE(ledger_photos.urls, JSON_ARRAY()) AS ledgerPhotoUrls
         FROM ${this.tables.countdown} core
+        LEFT JOIN ${this.tables.masterPanels} mp ON mp.id = core.panel_id
         INNER JOIN ${this.tables.wo} wo ON wo.id = core.ref_taks_id
         INNER JOIN ${this.tables.countdownDetail} detail ON detail.countdown_id = core.id
         LEFT JOIN ${this.tables.actual} actual ON actual.id = detail.ref_actual_id

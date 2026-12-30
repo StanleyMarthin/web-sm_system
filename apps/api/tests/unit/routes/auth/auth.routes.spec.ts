@@ -20,7 +20,7 @@ describe("handleLoginRoute", () => {
         }),
         {
           async login() {
-            throw new SmLoginAdapterError(upstreamMessage, 401, "AUTH_LOGIN_FAILED", {});
+            throw new SmLoginAdapterError(upstreamMessage, 401, "INVALID_CREDENTIALS", {});
           },
         } as any,
       );

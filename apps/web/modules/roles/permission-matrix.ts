@@ -1,7 +1,16 @@
 import type { PermissionRecord } from "@smsystem/contracts/rbac";
+import { getPermissionMeta } from "@smsystem/permissions";
 import { permissionPresentation } from "./permission-registry";
 
 export type PermissionAction = "View" | "Create" | "Approve" | "Process" | "Other";
+export type PermissionViewFilter = "ALL" | "WEB" | "MOBILE";
+
+export function filterPermissions(permissions: PermissionRecord[], platform: PermissionViewFilter = "ALL"): PermissionRecord[] {
+  return permissions.filter((permission) => platform === "ALL"
+    || (permission.platforms ?? getPermissionMeta(permission.permissionCode).platforms).includes(platform))
+    .sort((left, right) => permissionModule(left).localeCompare(permissionModule(right))
+      || permissionLabel(left).localeCompare(permissionLabel(right)));
+}
 
 export function permissionAction(permissionCode: string): PermissionAction {
   const presentation = permissionPresentation(permissionCode);

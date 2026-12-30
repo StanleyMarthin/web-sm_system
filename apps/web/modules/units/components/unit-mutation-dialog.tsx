@@ -6,6 +6,7 @@ import { X } from "lucide-react";
 export type VehicleDocumentAvailability = "" | "yes" | "no";
 
 export interface UnitFormState {
+  unitType: "PHYSICAL" | "VIRTUAL";
   unitId: string;
   unitName: string;
   plateNumber: string;
@@ -46,6 +47,7 @@ export const emptyUnitMutationReferences: UnitMutationReferences = {
 
 export function emptyUnitForm(): UnitFormState {
   return {
+    unitType: "PHYSICAL",
     unitId: "",
     unitName: "",
     plateNumber: "",
@@ -73,6 +75,7 @@ export function emptyUnitForm(): UnitFormState {
 
 export function unitFormFromRow(row: UnitBoardRow): UnitFormState {
   return {
+    unitType: row.unitType ?? "PHYSICAL",
     unitId: row.unitId,
     unitName: row.unitName,
     plateNumber: row.plateNumber ?? "",
@@ -114,6 +117,7 @@ function nullableDocumentAvailability(value: VehicleDocumentAvailability): boole
 
 export function buildUnitMutationInput(form: UnitFormState): Omit<UpdateUnitRequest, "status"> {
   return {
+    unitType: form.unitType,
     unitName: form.unitName.trim(),
     plateNumber: nullableText(form.plateNumber),
     policeNumber: nullableText(form.policeNumber),
@@ -132,7 +136,7 @@ export function buildUnitMutationInput(form: UnitFormState): Omit<UpdateUnitRequ
     targetTdAwal: nullableText(form.targetTdAwal),
     targetTdCoo: nullableText(form.targetTdCoo),
     targetDelivery: nullableText(form.targetDelivery),
-    kpId: form.kpId,
+    kpId: form.kpId || undefined,
     kdId: nullableText(form.kdId),
   };
 }
@@ -140,13 +144,8 @@ export function buildUnitMutationInput(form: UnitFormState): Omit<UpdateUnitRequ
 export function buildCreateUnitInput(form: UnitFormState): CreateUnitRequest {
   return {
     ...buildUnitMutationInput(form),
-    unitId: nullableText(form.unitId),
+    unitId: form.unitType === "VIRTUAL" ? nullableText(form.unitId) : null,
   };
-}
-
-function suggestedUnitId(unitName: string, customerName: string): string {
-  const normalize = (value: string) => value.trim().toUpperCase().replace(/[^A-Z0-9]+/gu, "-").replace(/^-+|-+$/gu, "");
-  return [normalize(unitName), normalize(customerName)].filter(Boolean).join("_").slice(0, 36);
 }
 
 interface UnitMutationDialogProps {
@@ -176,11 +175,6 @@ export function UnitMutationDialog({
   const fieldClass = "h-9 w-full border border-border bg-card px-3 text-sm text-foreground outline-none focus:border-primary/40 disabled:cursor-not-allowed disabled:bg-muted dark:[color-scheme:dark]";
   const labelClass = "space-y-1.5";
   const captionClass = "block text-[11px] font-mono uppercase tracking-[0.08em] text-muted-foreground";
-  const updateAutoUnitId = (unitName: string, customerName: string) => (
-    mode === "create" && !form.unitId.trim() && unitName.trim() && customerName.trim()
-      ? suggestedUnitId(unitName, customerName)
-      : form.unitId
-  );
 
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center bg-background/80 p-4 backdrop-blur-sm" role="dialog" aria-modal="true" aria-labelledby="unit-mutation-title" onKeyDown={(event) => { if (event.key === "Escape") onClose(); }}>
@@ -194,13 +188,23 @@ export function UnitMutationDialog({
         </div>
 
         <div className="grid gap-3 px-4 py-4 md:grid-cols-2">
+          {!isVehicleEditor ? <label className={labelClass}><span className={captionClass}>Jenis unit</span><select value={form.unitType} disabled={mode === "edit" || pending} onChange={(event) => { const unitType = event.target.value === "VIRTUAL" ? "VIRTUAL" : "PHYSICAL"; onChange({ ...form, unitType, unitId: unitType === "PHYSICAL" ? "" : form.unitId }); }} className={fieldClass}><option value="PHYSICAL">Kendaraan fisik</option><option value="VIRTUAL">Unit virtual / keperluan internal</option></select><span className="block text-xs text-muted-foreground">Jenis unit ditetapkan saat dibuat. Unit virtual tidak masuk KPI kendaraan.</span></label> : null}
+          {mode === "create" && form.unitType === "PHYSICAL" ? (
+            <div className={labelClass}>
+              <span className={captionClass}>ID Unit</span>
+              <div className="flex min-h-9 items-center border border-border bg-muted/40 px-3 py-1.5 text-sm text-muted-foreground">
+                Dibuat otomatis
+              </div>
+            </div>
+          ) : (
+            <label className={labelClass}>
+              <span className={captionClass}>ID Unit</span>
+              <input value={form.unitId} disabled={mode === "edit"} readOnly={mode === "edit"} maxLength={36} onChange={(event) => onChange({ ...form, unitId: event.target.value })} placeholder="Opsional (mis. OFFICE), kosong untuk otomatis" className={fieldClass} />
+            </label>
+          )}
           <label className={labelClass}>
-            <span className={captionClass}>ID Unit</span>
-            <input value={form.unitId} disabled={mode === "edit"} onChange={(event) => onChange({ ...form, unitId: event.target.value })} placeholder="Otomatis dari nama unit dan pemilik" className={fieldClass} />
-          </label>
-          <label className={labelClass}>
-            <span className={captionClass}>Jenis kendaraan</span>
-            <input value={form.unitName} onChange={(event) => { const unitName = event.target.value; onChange({ ...form, unitName, unitId: updateAutoUnitId(unitName, form.customerName) }); }} placeholder="Contoh: MB 190 SL" className={fieldClass} />
+            <span className={captionClass}>{form.unitType === "VIRTUAL" ? "Nama unit" : "Jenis kendaraan"}</span>
+            <input value={form.unitName} onChange={(event) => onChange({ ...form, unitName: event.target.value })} placeholder="Contoh: MB 190 SL" className={fieldClass} />
           </label>
           <label className={labelClass}>
             <span className={captionClass}>No. rangka / VIN</span>
@@ -208,7 +212,7 @@ export function UnitMutationDialog({
           </label>
           <label className={labelClass}>
             <span className={captionClass}>Pemilik</span>
-            <input list="unit-customers" value={form.customerName} onChange={(event) => { const customerName = event.target.value; onChange({ ...form, customerName, unitId: updateAutoUnitId(form.unitName, customerName) }); }} placeholder="Pilih atau ketik pemilik" className={fieldClass} />
+            <input list="unit-customers" value={form.customerName} onChange={(event) => onChange({ ...form, customerName: event.target.value })} placeholder="Pilih atau ketik pemilik" className={fieldClass} />
             <datalist id="unit-customers">{references.customers.map((customer) => <option key={customer.value} value={customer.value} />)}</datalist>
           </label>
           <label className={labelClass}>
@@ -260,7 +264,7 @@ export function UnitMutationDialog({
               </select>
             </label>
             <label className={labelClass}>
-              <span className={captionClass}>KP</span>
+              <span className={captionClass}>KP{form.unitType === "VIRTUAL" ? " (opsional)" : ""}</span>
               <select value={form.kpId} disabled={referencesLoading} onChange={(event) => onChange({ ...form, kpId: event.target.value })} className={fieldClass}>
                 <option value="">Pilih KP</option>{references.kps.map((kp) => <option key={kp.value} value={kp.value}>{kp.label}</option>)}
               </select>
@@ -291,7 +295,7 @@ export function UnitMutationDialog({
 
         <div className="flex justify-end gap-2 border-t border-border bg-background px-4 py-3">
           <button type="button" onClick={onClose} className="border border-border px-4 py-2 text-xs font-medium text-muted-foreground hover:text-foreground">Batal</button>
-          <button type="button" disabled={pending || !form.unitName.trim() || !form.kpId} onClick={onSubmit} className="border border-primary/40 bg-primary/10 px-4 py-2 text-xs font-medium text-app-accent-ink disabled:cursor-not-allowed disabled:opacity-45">{pending ? "Menyimpan..." : "Simpan"}</button>
+          <button type="button" disabled={pending || !form.unitName.trim() || form.unitType === "PHYSICAL" && !form.kpId} onClick={onSubmit} className="border border-primary/40 bg-primary/10 px-4 py-2 text-xs font-medium text-app-accent-ink disabled:cursor-not-allowed disabled:opacity-45">{pending ? "Menyimpan..." : "Simpan"}</button>
         </div>
       </div>
     </div>

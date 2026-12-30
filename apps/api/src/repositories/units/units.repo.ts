@@ -1,4 +1,8 @@
+import { PanelFindingsRepository, recordLegacyPanelFinding, type FindingAccess } from "./panel-findings.repo";
+import type { PanelFindingInput } from "@smsystem/contracts/panel-finding";
 import { createHash, randomUUID } from "node:crypto";
+import { findPartMaterials } from "./part-materials";
+import { findPartInventory } from "./part-inventory";
 import type { AuthScope } from "@smsystem/contracts/auth";
 import type {
   CreateUnitMediaFolderRequest,
@@ -36,6 +40,7 @@ import type {
   UnitPanelCollection,
   UnitPanelRecord,
   UpdateUnitPanelRequest,
+  UpdateUnitPanelSurveyRequest,
 } from "@smsystem/contracts/unit-panel";
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { getApiEnv, type ApiEnv } from "@/config/env";
@@ -43,9 +48,14 @@ import { qualifyTable } from "@/db/identifier";
 import { getMySqlPool } from "@/db/mysql";
 import type { UnitGridQuery } from "@/services/units/query";
 import { _build_workday_alias } from "@/services/shared/workday-alias";
+import {registerAdditionalPartMaster} from "@/services/inventory/inventory-item-lifecycle.service";
+import {runBusinessTransaction,type BusinessOperation} from "@/services/transactions/business-transaction";
+import { getAvailability } from "@/services/inventory/inventory-engine";
+import { parseQuantity } from "@/services/transactions/decimal";
 
 interface UnitBoardRowPacket extends RowDataPacket {
   unitId: string;
+  unitType?: "PHYSICAL" | "VIRTUAL";
   unitName: string;
   plateNumber: string | null;
   policeNumber: string | null;
@@ -222,6 +232,18 @@ interface BomReadyStockRow extends RowDataPacket {
   entryNo: number | null;
 }
 
+interface BomInventoryPositionRow extends RowDataPacket {
+  panelId: number;
+  balanceId: string | null;
+  currentPosition: number;
+  locationName: string | null;
+  locationType: string | null;
+  conditionCode: string | null;
+  custodianName: string | null;
+  stockCardId: string | null;
+  entryNo: number | null;
+}
+
 interface BomTransferRow extends RowDataPacket {
   transactionId: string;
   itemName: string;
@@ -279,6 +301,7 @@ interface UnitPanelRow extends RowDataPacket {
   notes: string | null;
   totalJobdesc: number | string | null;
   totalHours: number | string | null;
+  totalActualHours?: number | string | null;
   remainingHours: number | string | null;
   parentId: number | null;
   sourceGeneralId: number | null;
@@ -334,8 +357,10 @@ interface UnitPanelActivityRow extends RowDataPacket {
   woNumber?: string | null;
   unitName?: string | null;
   carId?: string | null;
+  divisionId?: number | null;
   divisionName?: string | null;
   picPlan?: string | null;
+  picName?: string | null;
   sectionName?: string | null;
   panelName?: string | null;
   jobTypeName?: string | null;
@@ -543,6 +568,7 @@ function buildScopeWhereClause(
 
 function buildFilterClauses(query: UnitGridQuery, params: unknown[]): string[] {
   const clauses: string[] = [];
+  if (!query.filters.some(filter => filter.field === "unitType")) clauses.push("ub.unitType = 'PHYSICAL'");
 
   if (query.search) {
     const value = `%${query.search}%`;
@@ -561,6 +587,11 @@ function buildFilterClauses(query: UnitGridQuery, params: unknown[]): string[] {
   }
 
   for (const filter of query.filters) {
+    if (filter.field === "unitType") {
+      clauses.push("ub.unitType = ?");
+      params.push(filter.value);
+      continue;
+    }
     if (filter.field === "riskLevel") {
       clauses.push("ub.riskLevel = ?");
       params.push(filter.value);
@@ -649,8 +680,11 @@ function mapUnitPanelRecord(row: UnitPanelRow): UnitPanelRecord {
     progressPercent: Math.max(0, Math.min(100, Number(row.progressPercent ?? 0))),
     location: toNullableText(row.location),
     notes: toNullableText(row.notes),
+    notesVersion: createHash("sha256").update(JSON.stringify(row.notes ?? null)).digest("hex"),
+    surveyVersion: createHash("sha256").update(JSON.stringify([row.notes ?? null, toNullableText(row.partNumber), Number(row.qty ?? 1), toNullableText(row.initialCondition), toNullableText(row.currentStatus)])).digest("hex"),
     totalJobdesc: Number(row.totalJobdesc ?? 0),
     totalHours: Number(row.totalHours ?? 0),
+    totalActualHours: Number(row.totalActualHours ?? 0),
     remainingHours: Number(row.remainingHours ?? 0),
     sourceGeneralId: null,
     parentId: row.parentId === null || row.parentId === undefined ? null : Number(row.parentId),
@@ -1035,6 +1069,7 @@ function unitBoardBaseSql(): string {
   return `
     SELECT
       c.id AS unitId,
+      c.unit_type AS unitType,
       c.unit_name AS unitName,
       c.vin_number AS plateNumber,
       c.police_number AS policeNumber,
@@ -1060,6 +1095,7 @@ function unitBoardBaseSql(): string {
       kd.full_name AS kdName,
       COALESCE(advisor.full_name, '-') AS advisorName,
       CASE
+        WHEN c.unit_type = 'VIRTUAL' THEN NULL
         WHEN UPPER(COALESCE(c.status, '')) = 'DONE'
           THEN DATE_FORMAT(COALESCE(c.target_delivery_date, c.revision_contract, c.contract_delivery_date), '%Y-%m-%d')
         WHEN cd.remainingHours > 0
@@ -1067,6 +1103,7 @@ function unitBoardBaseSql(): string {
         ELSE DATE_FORMAT(COALESCE(c.target_delivery_date, c.revision_contract, c.contract_delivery_date), '%Y-%m-%d')
       END AS etaDate,
       CASE
+        WHEN c.unit_type = 'VIRTUAL' THEN 'UNKNOWN'
         WHEN UPPER(COALESCE(c.status, '')) = 'DONE' THEN 'DELIVERED'
         WHEN COALESCE(c.target_delivery_date, c.revision_contract, c.contract_delivery_date) IS NULL THEN 'UNKNOWN'
         WHEN COALESCE(c.target_delivery_date, c.revision_contract, c.contract_delivery_date) < CURDATE() THEN 'RED'
@@ -1138,6 +1175,7 @@ function unitBoardBaseSql(): string {
 function mapUnitBoardRow(row: UnitBoardRowPacket): UnitBoardRow {
   return {
     unitId: row.unitId,
+    unitType: row.unitType ?? "PHYSICAL",
     unitName: row.unitName,
     plateNumber: row.plateNumber,
     policeNumber: row.policeNumber,
@@ -1208,11 +1246,8 @@ function toUnitIdFragment(value: string): string {
     .slice(0, 32);
 }
 
-function defaultUnitId(unitName: string, customerName: string | null): string {
-  return [toUnitIdFragment(unitName), toUnitIdFragment(customerName ?? "")]
-    .filter(Boolean)
-    .join("_")
-    .slice(0, 36) || `UNIT-${randomUUID().slice(0, 8).toUpperCase()}`;
+function defaultUnitId(): string {
+  return randomUUID();
 }
 
 function defaultOwnerSlug(ownerName: string): string {
@@ -1268,17 +1303,23 @@ export class UnitsRepository {
   }
 
   private async resolveUnitId(connection: PoolConnection, input: CreateUnitRequest): Promise<string> {
-    const requested = input.unitId?.trim();
-    const base = requested || defaultUnitId(input.unitName, input.customerName);
-    for (let index = 1; index <= 99; index += 1) {
-      const suffix = index === 1 ? "" : `-${index}`;
-      const candidate = `${base.slice(0, 36 - suffix.length)}${suffix}`;
+    const requested = input.unitType === "VIRTUAL" ? input.unitId?.trim() : undefined;
+    if (requested) {
+      const [rows] = await connection.query<RowDataPacket[]>(
+        "SELECT id FROM cars WHERE id = ? LIMIT 1 FOR UPDATE",
+        [requested],
+      );
+      if (rows.length > 0) throw new Error("UNIT_ALREADY_EXISTS");
+      return requested;
+    }
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const candidate = defaultUnitId();
       const [rows] = await connection.query<RowDataPacket[]>(
         "SELECT id FROM cars WHERE id = ? LIMIT 1 FOR UPDATE",
         [candidate],
       );
       if (rows.length === 0) return candidate;
-      if (requested) throw new Error("UNIT_ALREADY_EXISTS");
     }
     throw new Error("UNIT_ID_GENERATION_FAILED");
   }
@@ -1290,9 +1331,10 @@ export class UnitsRepository {
     if (!customerName) return null;
     const accounts = qualifyTable(this.clientDb, "sm_portal_accounts");
     const [existing] = await connection.query<RowDataPacket[]>(
-      `SELECT id, owner_name AS ownerName FROM ${accounts} WHERE LOWER(owner_name) = LOWER(?) LIMIT 1 FOR UPDATE`,
+      `SELECT id, owner_name AS ownerName FROM ${accounts} WHERE LOWER(owner_name) = LOWER(?) ORDER BY id LIMIT 2 FOR UPDATE`,
       [customerName],
     );
+    if (existing.length > 1) throw new Error("UNIT_CUSTOMER_AMBIGUOUS");
     if (existing[0]) {
       return { id: String(existing[0].id), ownerName: String(existing[0].ownerName) };
     }
@@ -1427,6 +1469,7 @@ export class UnitsRepository {
     actorId: string;
     input: CreateUnitRequest;
   }): Promise<UnitBoardRow> {
+    if (params.input.unitType !== "VIRTUAL" && !params.input.kpId) throw new Error("UNIT_KP_REQUIRED");
     const pool = this.poolFactory();
     const connection = await pool.getConnection();
     let unitId = "";
@@ -1439,8 +1482,8 @@ export class UnitsRepository {
           INSERT INTO cars (
             id, unit_name, vin_number, police_number, customer_name, vehicle_year, engine_number, vehicle_color, vehicle_notes,
             has_bpkb, has_stnk, stnk_tax_due_date, bpkb_tax_due_date, restoration_type, is_margin,
-            contract_delivery_date, incoming_date, revision_contract, target_delivery_date, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PLAN')
+            contract_delivery_date, incoming_date, revision_contract, target_delivery_date, unit_type, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PLAN')
         `,
         [
           unitId,
@@ -1462,6 +1505,7 @@ export class UnitsRepository {
           params.input.incomingDate,
           params.input.targetTdCoo,
           params.input.targetDelivery,
+          params.input.unitType ?? "PHYSICAL",
         ],
       );
       if (account) {
@@ -1471,7 +1515,7 @@ export class UnitsRepository {
           [account.id, unitId],
         );
       }
-      await this.ensureUnitAssignment(connection, {
+      if (params.input.kpId) await this.ensureUnitAssignment(connection, {
         carId: unitId,
         kpId: params.input.kpId,
         kdId: params.input.kdId,
@@ -1507,6 +1551,8 @@ export class UnitsRepository {
     if (params.input.status === "DONE") {
       throw new Error("UNIT_DELIVERY_REQUIRED");
     }
+    if (params.input.unitType && params.input.unitType !== before.unitType) throw new Error("UNIT_TYPE_IMMUTABLE");
+    if (before.unitType !== "VIRTUAL" && !params.input.kpId) throw new Error("UNIT_KP_REQUIRED");
     const pool = this.poolFactory();
     const connection = await pool.getConnection();
     try {
@@ -1555,7 +1601,7 @@ export class UnitsRepository {
           [account.id, params.unitId],
         );
       }
-      await this.ensureUnitAssignment(connection, {
+      if (params.input.kpId) await this.ensureUnitAssignment(connection, {
         carId: params.unitId,
         kpId: params.input.kpId,
         kdId: params.input.kdId,
@@ -1679,7 +1725,7 @@ export class UnitsRepository {
   }> {
     const pool = this.poolFactory();
     const listParams: unknown[] = [];
-    const clauses = ["NULLIF(TRIM(ub.customerName), '') IS NOT NULL"];
+    const clauses = ["NULLIF(TRIM(ub.customerName), '') IS NOT NULL", "ub.unitType = 'PHYSICAL'"];
     const scopeClause = buildScopeWhereClause(params.scope, params.employeeId, listParams);
     if (scopeClause) clauses.push(scopeClause);
     if (params.search?.trim()) {
@@ -1702,7 +1748,7 @@ export class UnitsRepository {
     if (!params.selected?.trim()) return { clients: clients.map((row) => ({ name: row.name, unitCount: Number(row.unitCount) })), selectedClient: null };
 
     const detailParams: unknown[] = [];
-    const detailClauses = ["LOWER(TRIM(ub.customerName)) = LOWER(TRIM(?))"];
+    const detailClauses = ["LOWER(TRIM(ub.customerName)) = LOWER(TRIM(?))", "ub.unitType = 'PHYSICAL'"];
     detailParams.push(params.selected.trim());
     const detailScope = buildScopeWhereClause(params.scope, params.employeeId, detailParams);
     if (detailScope) detailClauses.push(detailScope);
@@ -2129,7 +2175,7 @@ export class UnitsRepository {
             COALESCE(d.name, 'Tanpa Divisi') AS divisionName,
             cd.panel_id AS panelId,
             COALESCE(mp.panel_name, mp.name_part) AS panelName,
-            cd.section_name AS sectionName,
+            mp.panel_name AS sectionName,
             cd.task_category AS taskCategory,
             cd.job_type_id AS jobTypeId,
             jt.job_name AS jobTypeName,
@@ -2152,7 +2198,7 @@ export class UnitsRepository {
           LEFT JOIN master_panels mp ON mp.id = cd.panel_id
           LEFT JOIN master_job_types jt ON jt.id = cd.job_type_id
           WHERE cd.car_id = ?
-          ORDER BY d.name ASC, COALESCE(mp.panel_name, cd.section_name, mp.name_part, '') ASC, cd.deadline_date ASC, cd.updated_at DESC
+          ORDER BY d.name ASC, COALESCE(mp.panel_name, mp.name_part, '') ASC, cd.deadline_date ASC, cd.updated_at DESC
         `,
         [params.unitId],
       ),
@@ -2273,6 +2319,7 @@ export class UnitsRepository {
       vendorRowsResult,
       timelineRowsResult,
       photoSlotRowsResult,
+      inventoryPositionRowsResult,
     ] =
       await Promise.all([
         pool.query<BomPanelRow[]>(
@@ -2316,7 +2363,7 @@ export class UnitsRepository {
                 1
               ) AS activeCountdownId,
               SUBSTRING_INDEX(
-                GROUP_CONCAT(COALESCE(panel_jt.job_name, cd.section_name, mp.name_part) ORDER BY cd.updated_at DESC SEPARATOR ','),
+                GROUP_CONCAT(COALESCE(panel_jt.job_name, cd.work_description, mp.name_part) ORDER BY cd.updated_at DESC SEPARATOR ','),
                 ',',
                 1
               ) AS activeJobName,
@@ -2499,8 +2546,8 @@ export class UnitsRepository {
               cd.id AS countdownId,
               cd.panel_id AS panelId,
               DATE_FORMAT(COALESCE(a.finish_time, a.start_time, a.created_at, p.task_date, cd.updated_at, cd.start_date, cd.deadline_date), '%Y-%m-%d %H:%i:%s') AS occurredAt,
-              COALESCE(mjt.job_name, cd.section_name, 'Job Plan') AS jobName,
-              COALESCE(NULLIF(TRIM(p.jobdescription), ''), cd.section_name, mjt.job_name, '-') AS jobDescription,
+              COALESCE(mjt.job_name, cd.work_description, 'Job Plan') AS jobName,
+              COALESCE(NULLIF(TRIM(p.jobdescription), ''), cd.work_description, mjt.job_name, '-') AS jobDescription,
               COALESCE(e.full_name, p.assigned_user_id) AS employeeName,
               ROUND(COALESCE(TIME_TO_SEC(p.dailyTargetHours) / 3600, cd.target_hours, cd.target_hours_initial, 0), 2) AS targetHours,
               COALESCE(a.status, p.status, cd.status, 'PLAN') AS statusLabel,
@@ -2576,6 +2623,35 @@ export class UnitsRepository {
           `,
           [params.unitId, params.unitId],
         ),
+        pool.query<BomInventoryPositionRow[]>(
+          `WITH canonical_links AS (
+            SELECT a.master_panel_id panelId,a.balance_id balanceId,a.ended_at IS NULL activeLink
+            FROM ${qualifyTable(this.warehouseDb, "wh_part_allocations")} a
+            JOIN master_panels p ON p.id=a.master_panel_id WHERE p.car_id=?
+            UNION ALL
+            SELECT ci.master_panel_id,b.id,
+              NOT EXISTS(SELECT 1 FROM ${qualifyTable(this.warehouseDb, "wh_part_allocations")} a WHERE a.balance_id=b.id AND a.ended_at IS NULL)
+            FROM ${qualifyTable(this.warehouseDb, "wh_stock_card_items")} ci
+            JOIN master_panels p ON p.id=ci.master_panel_id
+            LEFT JOIN ${qualifyTable(this.warehouseDb, "wh_inventory_balances")} b ON b.stock_card_item_id=ci.id
+            WHERE p.car_id=?
+          )
+          SELECT links.panelId,b.id balanceId,
+            CASE WHEN links.activeLink=1 AND (b.qty>0 OR b.presence_active=1)
+              AND (COALESCE(physical.current_car_id,sc.car_id) IS NULL OR COALESCE(physical.current_car_id,sc.car_id)=p.car_id)
+              THEN 1 ELSE 0 END currentPosition,
+            sl.label locationName,sl.location_type locationType,b.condition_code conditionCode,
+            custodian.name custodianName,sc.id stockCardId,sc.entry_no entryNo
+          FROM canonical_links links JOIN master_panels p ON p.id=links.panelId
+          LEFT JOIN ${qualifyTable(this.warehouseDb, "wh_inventory_balances")} b ON b.id=links.balanceId
+          LEFT JOIN ${qualifyTable(this.warehouseDb, "wh_inventory_items")} physical ON physical.id=b.inventory_item_id
+          LEFT JOIN ${qualifyTable(this.warehouseDb, "wh_stock_card_items")} ci ON ci.id=b.stock_card_item_id
+          LEFT JOIN ${warehouseStockCard} sc ON sc.id=ci.stock_card_id
+          LEFT JOIN ${warehouseLocations} sl ON sl.id=b.location_id
+          LEFT JOIN ${qualifyTable(this.warehouseDb, "wh_inventory_parties")} custodian ON custodian.id=b.custodian_party_id
+          ORDER BY links.panelId,b.id`,
+          [params.unitId, params.unitId],
+        ),
       ]);
 
     const panelRows = panelRowsResult[0];
@@ -2586,6 +2662,22 @@ export class UnitsRepository {
     const vendorRows = vendorRowsResult[0];
     const timelineRows = timelineRowsResult[0];
     const photoSlotRows = photoSlotRowsResult[0];
+    const inventoryByPanel = new Map<number, BomInventoryPositionRow[]>();
+    for (const row of inventoryPositionRowsResult[0]) {
+      const positions = inventoryByPanel.get(row.panelId) ?? [];
+      if (!positions.some(position => position.balanceId === row.balanceId && position.currentPosition === row.currentPosition)) positions.push(row);
+      inventoryByPanel.set(row.panelId, positions);
+    }
+    const balanceIds = [...new Set(inventoryPositionRowsResult[0].filter(row => Number(row.currentPosition) === 1 && row.balanceId).map(row => row.balanceId!))];
+    const readyBalanceIds = new Set<string>();
+    if (balanceIds.length) {
+      const connection = await pool.getConnection();
+      try {
+        for (const row of await getAvailability(connection, balanceIds, this.warehouseDb)) {
+          if (parseQuantity(row.free_qty) > 0n) readyBalanceIds.add(row.id);
+        }
+      } finally { connection.release(); }
+    }
 
     const actualByPanel = new Map<number, string>();
     for (const row of actualRows) {
@@ -2641,6 +2733,17 @@ export class UnitsRepository {
     }
 
     const parts: BomFlatPart[] = panelRows.map((row) => {
+      const canonical = inventoryByPanel.get(row.panelId);
+      const positions = canonical?.filter(position => Number(position.currentPosition) === 1) ?? [];
+      if (canonical) {
+        const names = (field: "locationName" | "custodianName") => [...new Set(positions.map(position => position[field]).filter((name): name is string => Boolean(name)))].sort().join(" · ") || null;
+        const conditions = [...new Set(positions.map(position => position.conditionCode))];
+        row = { ...row,
+          stockStatus: !positions.length ? null : positions.every(position => position.locationType === "GUDANG") ? "IN_STORAGE" : positions.every(position => position.locationType === "UNIT") ? "INSTALLED" : "RETRIEVED",
+          locationName: names("locationName"), takenByName: names("custodianName"), locationDetail: null, dateOut: null,
+          conditionType: conditions.length === 1 && ["BARU", "RESTORE", "BEKAS"].includes(conditions[0] ?? "") ? conditions[0] as BomPanelRow["conditionType"] : null,
+        };
+      }
       const category = row.category?.trim() || "Lainnya";
       const section = row.section?.trim() || "Tanpa Section";
       const label = row.partName?.trim() || "-";
@@ -2653,8 +2756,8 @@ export class UnitsRepository {
       let logisticPath: string | null = null;
 
       if (physicalStatus === "DISASSEMBLED") {
-        const transfer = transferByPart.get(partKey);
-        const readyStock = readyStockByPart.get(partKey);
+        const transfer = canonical ? undefined : transferByPart.get(partKey);
+        const readyStock = canonical ? positions.find(position => position.locationType === "GUDANG" && position.balanceId && readyBalanceIds.has(position.balanceId)) : readyStockByPart.get(partKey);
         const vendor = vendorByPart.get(partKey);
         const pr = prByPart.get(partKey);
 
@@ -2666,8 +2769,9 @@ export class UnitsRepository {
           logisticPath = `/warehouse?section=stock-movements&tab=transactions&search=${encodeURIComponent(label)}`;
         } else if (readyStock) {
           logisticStatus = "READY_GUDANG";
-          logisticReference = readyStock.locationLabel
-            ? `Ready Gudang · ${readyStock.locationLabel}`
+          const location = "locationName" in readyStock ? readyStock.locationName : readyStock.locationLabel;
+          logisticReference = location
+            ? `Ready Gudang · ${location}`
             : `Ready Gudang · SC/${readyStock.entryNo ?? "-"}`;
           logisticPath = `/warehouse?section=stock-card&tab=stock-card&search=${encodeURIComponent(label)}`;
         } else if (vendor) {
@@ -2809,6 +2913,7 @@ export class UnitsRepository {
           mp.notes AS notes,
           COALESCE(countdown_summary.totalJobdesc, 0) AS totalJobdesc,
           COALESCE(countdown_summary.totalHours, 0) AS totalHours,
+          COALESCE(countdown_summary.totalActualHours, 0) AS totalActualHours,
           COALESCE(countdown_summary.remainingHours, 0) AS remainingHours,
           COALESCE(countdown_summary.progressPercent, 0) AS progressPercent,
           ${schema.hasParent ? "mp.parent_id" : "NULL"} AS parentId,
@@ -2834,13 +2939,14 @@ export class UnitsRepository {
             COUNT(*) AS totalJobdesc,
             SUM(CASE WHEN UPPER(COALESCE(status, 'PLAN')) NOT IN ('DONE', 'CANCEL', 'CANCELLED') THEN 1 ELSE 0 END) AS activeJobdesc,
             ROUND(SUM(COALESCE(target_hours, target_hours_initial, 0)), 2) AS totalHours,
+            ROUND(SUM(COALESCE(total_actual_hours, 0)), 2) AS totalActualHours,
             ROUND(SUM(COALESCE(remaining_hours, 0)), 2) AS remainingHours,
             ROUND(CASE
               WHEN COUNT(*) = 0 THEN 0
               WHEN SUM(CASE WHEN UPPER(COALESCE(status, 'PLAN')) = 'DONE' THEN 1 ELSE 0 END) = COUNT(*) THEN 100
               WHEN SUM(COALESCE(target_hours, target_hours_initial, 0)) > 0 THEN 100 * SUM(CASE
                 WHEN UPPER(COALESCE(status, 'PLAN')) = 'DONE' THEN COALESCE(target_hours, target_hours_initial, 0)
-                ELSE GREATEST(COALESCE(target_hours, target_hours_initial, 0) - COALESCE(remaining_hours, 0), 0)
+                ELSE COALESCE(target_hours, target_hours_initial, 0) * LEAST(100, GREATEST(0, COALESCE(actual_progress_percent, 0))) / 100
               END) / SUM(COALESCE(target_hours, target_hours_initial, 0))
               ELSE AVG(CASE
                 WHEN UPPER(COALESCE(status, 'PLAN')) = 'DONE' THEN 100
@@ -2870,6 +2976,7 @@ export class UnitsRepository {
           countdown_summary.totalJobdesc,
           countdown_summary.activeJobdesc,
           countdown_summary.totalHours,
+          countdown_summary.totalActualHours,
           countdown_summary.remainingHours,
           countdown_summary.progressPercent,
           mp.panel_name,
@@ -2889,7 +2996,7 @@ export class UnitsRepository {
 
   async findUnitPanels(params: ScopeParams & { unitId: string }): Promise<UnitPanelCollection | null> {
     const unitSummary = await this.findUnitSummary(params);
-    if (!unitSummary) {
+    if (!unitSummary || unitSummary.unitType === "VIRTUAL") {
       return null;
     }
 
@@ -2915,6 +3022,7 @@ export class UnitsRepository {
           mp.notes AS notes,
           COALESCE(countdown_summary.totalJobdesc, 0) AS totalJobdesc,
           COALESCE(countdown_summary.totalHours, 0) AS totalHours,
+          COALESCE(countdown_summary.totalActualHours, 0) AS totalActualHours,
           COALESCE(countdown_summary.remainingHours, 0) AS remainingHours,
           COALESCE(countdown_summary.progressPercent, 0) AS progressPercent,
           ${schema.hasParent ? "mp.parent_id" : "NULL"} AS parentId,
@@ -2940,13 +3048,14 @@ export class UnitsRepository {
             COUNT(*) AS totalJobdesc,
             SUM(CASE WHEN UPPER(COALESCE(status, 'PLAN')) NOT IN ('DONE', 'CANCEL', 'CANCELLED') THEN 1 ELSE 0 END) AS activeJobdesc,
             ROUND(SUM(COALESCE(target_hours, target_hours_initial, 0)), 2) AS totalHours,
+            ROUND(SUM(COALESCE(total_actual_hours, 0)), 2) AS totalActualHours,
             ROUND(SUM(COALESCE(remaining_hours, 0)), 2) AS remainingHours,
             ROUND(CASE
               WHEN COUNT(*) = 0 THEN 0
               WHEN SUM(CASE WHEN UPPER(COALESCE(status, 'PLAN')) = 'DONE' THEN 1 ELSE 0 END) = COUNT(*) THEN 100
               WHEN SUM(COALESCE(target_hours, target_hours_initial, 0)) > 0 THEN 100 * SUM(CASE
                 WHEN UPPER(COALESCE(status, 'PLAN')) = 'DONE' THEN COALESCE(target_hours, target_hours_initial, 0)
-                ELSE GREATEST(COALESCE(target_hours, target_hours_initial, 0) - COALESCE(remaining_hours, 0), 0)
+                ELSE COALESCE(target_hours, target_hours_initial, 0) * LEAST(100, GREATEST(0, COALESCE(actual_progress_percent, 0))) / 100
               END) / SUM(COALESCE(target_hours, target_hours_initial, 0))
               ELSE AVG(CASE
                 WHEN UPPER(COALESCE(status, 'PLAN')) = 'DONE' THEN 100
@@ -2975,6 +3084,7 @@ export class UnitsRepository {
           countdown_summary.totalJobdesc,
           countdown_summary.activeJobdesc,
           countdown_summary.totalHours,
+          countdown_summary.totalActualHours,
           countdown_summary.remainingHours,
           countdown_summary.progressPercent,
           mp.panel_name,
@@ -2999,9 +3109,9 @@ export class UnitsRepository {
     };
   }
 
-  async findUnitPanelDetail(params: ScopeParams & { unitId: string; panelId: number }): Promise<UnitPanelDetail | null> {
-    const unitSummary = await this.findUnitSummary(params);
-    if (!unitSummary) {
+  async findUnitPanelDetail(params: ScopeParams & { unitId: string; panelId: number; canViewMaterials?: boolean; canViewInventory?: boolean; unitAccessScope?: AuthScope }): Promise<UnitPanelDetail | null> {
+    const unitSummary = await this.findUnitSummary({ ...params, scope: params.unitAccessScope ?? params.scope });
+    if (!unitSummary || unitSummary.unitType === "VIRTUAL") {
       return null;
     }
 
@@ -3055,7 +3165,7 @@ export class UnitsRepository {
           SELECT
             'COUNTDOWN' AS type,
             cd.id AS id,
-            COALESCE(mjt.job_name, cd.section_name, 'Countdown') AS title,
+            COALESCE(mjt.job_name, cd.work_description, 'Countdown') AS title,
             COALESCE(cd.status, 'PLAN') AS status,
             DATE_FORMAT(COALESCE(cd.updated_at, cd.created_at), '%Y-%m-%d %H:%i:%s') AS date,
             CONCAT('/countdown/', cd.id) AS url,
@@ -3066,7 +3176,8 @@ export class UnitsRepository {
             ? AS unitName,
             division.name AS divisionName,
             cd.pic_plan AS picPlan,
-            cd.section_name AS sectionName,
+            pic.full_name AS picName,
+            mp.panel_name AS sectionName,
             mp.name_part AS panelName,
             mjt.job_name AS jobTypeName,
             cd.temuan_awal AS temuanAwal,
@@ -3079,6 +3190,7 @@ export class UnitsRepository {
           LEFT JOIN master_job_types mjt ON mjt.id = cd.job_type_id
           LEFT JOIN sm_divisi division ON division.id = cd.division_id
           LEFT JOIN master_panels mp ON mp.id = cd.panel_id
+          LEFT JOIN sm_employee pic ON pic.employee_id = cd.pic_plan
           WHERE cd.car_id = ?
             AND cd.panel_id = ?
         `,
@@ -3089,10 +3201,11 @@ export class UnitsRepository {
           SELECT
             'JOBDESC' AS type,
             p.id AS id,
-            COALESCE(NULLIF(TRIM(p.jobdescription), ''), mjt.job_name, cd.section_name, 'Jobdesc') AS title,
+            COALESCE(NULLIF(TRIM(p.jobdescription), ''), mjt.job_name, cd.work_description, 'Jobdesc') AS title,
             COALESCE(p.status, cd.status, 'PLAN') AS status,
             DATE_FORMAT(COALESCE(p.created_at, cd.updated_at, cd.created_at), '%Y-%m-%d %H:%i:%s') AS date,
             CONCAT('/job-plan?planId=', p.id) AS url,
+            cd.division_id AS divisionId,
             ROUND(COALESCE(TIME_TO_SEC(p.dailyTargetHours) / 3600, cd.target_hours, cd.target_hours_initial, 0), 2) AS targetHours,
             ROUND(COALESCE(cd.remaining_hours, 0), 2) AS remainingHours,
             ROUND(COALESCE(cd.actual_progress_percent, 0), 2) AS progressPercent
@@ -3300,6 +3413,7 @@ export class UnitsRepository {
         date: activity.date,
         url: activity.url,
         metadata: {
+          divisionId: activity.divisionId == null ? null : Number(activity.divisionId),
           targetHours: activity.targetHours === null ? null : Number(activity.targetHours),
           remainingHours: activity.remainingHours === null ? null : Number(activity.remainingHours),
           progressPercent: activity.progressPercent === null ? null : Number(activity.progressPercent),
@@ -3321,6 +3435,7 @@ export class UnitsRepository {
             unitName: activity.unitName ?? null,
             divisionName: activity.divisionName ?? null,
             picPlan: activity.picPlan ?? null,
+            picName: activity.picName ?? null,
             sectionName: activity.sectionName ?? null,
             panelName: activity.panelName ?? null,
             jobTypeName: activity.jobTypeName ?? null,
@@ -3385,7 +3500,14 @@ export class UnitsRepository {
       { countdown: 0, jobdesc: 0, pr: 0, wo: 0, wov: 0, totalHours: 0, remainingHours: 0, progressSamples: 0, progressTotal: 0 },
     );
 
+    const [materials, inventory] = await Promise.all([
+      findPartMaterials(pool, this.warehouseDb, params),
+      findPartInventory(pool, this.warehouseDb, params),
+    ]);
     return {
+      ...materials,
+      ...inventory,
+      ...((materials.warnings?.length || inventory.warnings?.length) ? { warnings: [...(materials.warnings ?? []), ...(inventory.warnings ?? [])] } : {}),
       unitId: params.unitId,
       panel,
       images: imageRows[0].map((image) => ({
@@ -3402,9 +3524,9 @@ export class UnitsRepository {
         pr: summary.pr,
         wo: summary.wo,
         wov: summary.wov,
-        totalHours: Number(summary.totalHours.toFixed(2)),
-        remainingHours: Number(summary.remainingHours.toFixed(2)),
-        progressPercent: summary.progressSamples > 0 ? Number((summary.progressTotal / summary.progressSamples).toFixed(2)) : 0,
+        totalHours: panel.totalHours ?? 0,
+        remainingHours: panel.remainingHours ?? 0,
+        progressPercent: panel.progressPercent,
       },
       activities,
       countdownReferences: {
@@ -3483,15 +3605,17 @@ export class UnitsRepository {
     }
   }
 
-  private async withUnitPanelTransaction<T>(unitId: string, action: (connection: PoolConnection) => Promise<T>): Promise<T> {
+  private async withUnitPanelTransaction<T>(unitId: string, action: (connection: PoolConnection) => Promise<T>,operation?:BusinessOperation): Promise<T> {
+    const perform=async(connection:PoolConnection)=>{
+      const [units]=await connection.query<Array<RowDataPacket & {id:string}>>("SELECT id FROM cars WHERE id = ? FOR UPDATE",[unitId]);
+      if(!units.length)throw new Error("UNIT_NOT_FOUND");
+      return action(connection);
+    };
+    if(operation)return runBusinessTransaction(this.poolFactory(),this.env,operation,perform);
     const connection = await this.poolFactory().getConnection();
     try {
       await connection.beginTransaction();
-      const [units] = await connection.query<Array<RowDataPacket & { id: string }>>(
-        "SELECT id FROM cars WHERE id = ? FOR UPDATE", [unitId],
-      );
-      if (!units.length) throw new Error("UNIT_NOT_FOUND");
-      const result = await action(connection);
+      const result = await perform(connection);
       await connection.commit();
       return result;
     } catch (error) {
@@ -3537,10 +3661,10 @@ export class UnitsRepository {
     },
   ): Promise<UnitPanelRecord> {
     const unitSummary = await this.findUnitSummary(params);
-    if (!unitSummary) {
+    if (!unitSummary || unitSummary.unitType === "VIRTUAL") {
       throw new Error("UNIT_NOT_FOUND");
     }
-
+    const {operationKey,businessEventKey,...document}=params.input;
     return this.withUnitPanelTransaction(params.unitId, async (pool) => {
       const schema = await this.getMasterPanelInventorySchema(pool);
       const input = normalizeUnitPanelInventoryInput(params.input);
@@ -3605,12 +3729,55 @@ export class UnitsRepository {
         );
       }
 
+      await recordLegacyPanelFinding(pool, panelId, params.actorId, input.notes, `panel-create:${panelId}`);
+      if(parentId!==null)await registerAdditionalPartMaster(pool,this.env,{actorId:params.actorId,unitId:params.unitId,name:input.name.trim(),partNumber:toNullableText(input.partNumber),masterPanelId:panelId});
       const row = await this.findUnitPanelRow(pool, params.unitId, panelId);
       if (!row) {
         throw new Error("UNIT_PANEL_NOT_FOUND");
       }
 
       return mapUnitPanelRecord(row);
+    },operationKey&&businessEventKey?{operationKey,businessEventKey,actorId:params.actorId,operationType:"unit_panel.create",request:{unitId:params.unitId,...document}}:undefined);
+  }
+
+  async listPanelFindings(params: ScopeParams & { unitId: string; panelId: number; access: FindingAccess }) {
+    if (!await this.findUnitSummary(params)) throw new Error("UNIT_NOT_FOUND");
+    return new PanelFindingsRepository(this.poolFactory).list(params.unitId, params.panelId, params.access);
+  }
+
+  async savePanelFinding(params: ScopeParams & { unitId: string; panelId: number; access: FindingAccess; input: PanelFindingInput }) {
+    if (!await this.findUnitSummary(params)) throw new Error("UNIT_NOT_FOUND");
+    return new PanelFindingsRepository(this.poolFactory).save(params.unitId, params.panelId, params.input, params.access);
+  }
+
+  async updateUnitPanelSurvey(params: ScopeParams & {
+    unitId: string; panelId: number; actorId: string;
+    input: UpdateUnitPanelSurveyRequest;
+  }): Promise<{ before: UnitPanelRecord; after: UnitPanelRecord }> {
+    const unit = await this.findUnitSummary(params);
+    if (!unit || unit.unitType === "VIRTUAL") throw new Error("UNIT_NOT_FOUND");
+    return this.withUnitPanelTransaction(params.unitId, async connection => {
+      const [locked] = await connection.query<Array<RowDataPacket & { notes: string | null }>>(
+        "SELECT notes FROM master_panels WHERE id = ? AND car_id = ? FOR UPDATE", [params.panelId, params.unitId],
+      );
+      if (!locked.length) throw new Error("UNIT_PANEL_NOT_FOUND");
+      if (createHash("sha256").update(JSON.stringify(locked[0].notes ?? null)).digest("hex") !== params.input.expectedNotesVersion) throw new Error("UNIT_PANEL_SURVEY_CONFLICT");
+      const before = await this.findUnitPanelRow(connection, params.unitId, params.panelId);
+      if (!before) throw new Error("UNIT_PANEL_NOT_FOUND");
+      if (params.input.expectedSurveyVersion && mapUnitPanelRecord(before).surveyVersion !== params.input.expectedSurveyVersion) throw new Error("UNIT_PANEL_SURVEY_CONFLICT");
+      const fields = ["notes = ?"];
+      const values: Array<string | number | null> = [params.input.notes?.trim() || null];
+      for (const [field, column] of [["partNumber", "part_number"], ["qty", "qty"], ["initialCondition", "initial_condition"], ["currentStatus", "current_status"]] as const) {
+        if (params.input[field] !== undefined) { fields.push(`${column} = ?`); values.push(params.input[field]); }
+      }
+      await connection.execute(
+        `UPDATE master_panels SET ${fields.join(", ")}, updated_by = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND car_id = ?`,
+        [...values, params.actorId, params.panelId, params.unitId],
+      );
+      await recordLegacyPanelFinding(connection, params.panelId, params.actorId, params.input.notes, `panel-survey:${params.panelId}`);
+      const after = await this.findUnitPanelRow(connection, params.unitId, params.panelId);
+      if (!after) throw new Error("UNIT_PANEL_NOT_FOUND");
+      return { before: mapUnitPanelRecord(before), after: mapUnitPanelRecord(after) };
     });
   }
 
@@ -3692,6 +3859,7 @@ export class UnitsRepository {
         ],
       );
 
+      await recordLegacyPanelFinding(pool, params.panelId, params.actorId, input.notes, `panel-edit:${params.panelId}`);
       const updatedRow = await this.findUnitPanelRow(pool, params.unitId, params.panelId);
       if (!updatedRow) {
         throw new Error("UNIT_PANEL_NOT_FOUND");
@@ -3780,117 +3948,22 @@ export class UnitsRepository {
   }
 
   async upsertWarehouseStockCardFromPanel(
-    params: ScopeParams & {
-      unitId: string;
-      record: UnitPanelRecord;
-    },
+    params: ScopeParams & { unitId: string; record: UnitPanelRecord },
   ): Promise<void> {
-    const unitSummary = await this.findUnitSummary(params);
-    if (!unitSummary) {
-      throw new Error("UNIT_NOT_FOUND");
-    }
-
-    const pool = this.poolFactory();
-    const stockCardTable = qualifyTable(this.warehouseDb, "wh_stock_card");
-    const partCode = `MP-${params.record.id}`;
-    const uom = "pcs";
-
-    const [existingRows] = await pool.query<Array<RowDataPacket & { id: string }>>(
-      `SELECT id FROM ${stockCardTable} WHERE car_id = ? AND part_code = ? LIMIT 1`,
-      [params.unitId, partCode],
-    );
-
-    if (existingRows.length > 0) {
-      await pool.execute(
-        `
-          UPDATE ${stockCardTable}
-          SET
-            car_name = ?,
-            master_panel_id = ?,
-            panel_section = ?,
-            part_name = ?,
-            condition_type = ?,
-            qty = ?,
-            uom = ?,
-            status = ?,
-            updated_at = CURRENT_TIMESTAMP
-          WHERE car_id = ?
-            AND part_code = ?
-        `,
-        [
-          unitSummary.unitName,
-          params.record.id,
-          params.record.section,
-          params.record.name,
-          params.record.defaultConditionType,
-          params.record.qty,
-          uom,
-          params.record.defaultStockStatus,
-          params.unitId,
-          partCode,
-        ],
-      );
-      return;
-    }
-
-    await pool.execute(
-      `
-        INSERT INTO ${stockCardTable} (
-          id,
-          car_id,
-          car_name,
-          master_panel_id,
-          part_code,
-          panel_section,
-          part_name,
-          condition_type,
-          qty,
-          uom,
-          storage_location_id,
-          location_detail,
-          date_in,
-          status,
-          is_labeled,
-          created_at,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, CURRENT_DATE, ?, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-      `,
-      [
-        randomUUID(),
-        params.unitId,
-        unitSummary.unitName,
-        params.record.id,
-        partCode,
-        params.record.section,
-        params.record.name,
-        params.record.defaultConditionType,
-        params.record.qty,
-        uom,
-        params.record.defaultStockStatus,
-      ],
+    const unit = await this.findUnitSummary(params);
+    if (!unit) throw new Error("UNIT_NOT_FOUND");
+    await this.poolFactory().execute(
+      `UPDATE ${qualifyTable(this.warehouseDb, "wh_stock_card")}
+       SET car_name=?,panel_section=?,part_name=?,updated_at=CURRENT_TIMESTAMP
+       WHERE car_id=? AND part_code=?`,
+      [unit.unitName,params.record.section,params.record.name,params.unitId,`MP-${params.record.id}`],
     );
   }
 
   async markWarehouseStockCardLostForPanel(
-    params: ScopeParams & {
-      unitId: string;
-      panelId: number;
-    },
+    _params: ScopeParams & { unitId: string; panelId: number },
   ): Promise<void> {
-    const pool = this.poolFactory();
-    const stockCardTable = qualifyTable(this.warehouseDb, "wh_stock_card");
-    await pool.execute(
-      `
-        UPDATE ${stockCardTable}
-        SET
-          status = 'LOST',
-          updated_at = CURRENT_TIMESTAMP
-        WHERE car_id = ?
-          AND part_code = ?
-        LIMIT 1
-      `,
-      [params.unitId, `MP-${params.panelId}`],
-    );
+    throw new Error("INVENTORY_INCIDENT_COMMAND_REQUIRED");
   }
 
 }

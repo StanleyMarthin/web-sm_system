@@ -10,7 +10,7 @@ import type {
   RoleScopePreset,
   RoleUnitScopeMode,
 } from "@smsystem/contracts/rbac";
-import { permissionCodes } from "@smsystem/permissions";
+import { getPermissionMeta, permissionCodes } from "@smsystem/permissions";
 import {
   CheckCircle2,
   ChevronRight,
@@ -27,7 +27,7 @@ import {
   fetchRoleHistory,
   updateRole,
 } from "@/shared/api/roles/roles";
-import { describeHistoryChange, permissionAction, permissionChanges, permissionLabel, permissionModule, type PermissionAction } from "../permission-matrix";
+import { describeHistoryChange, filterPermissions, permissionAction, permissionChanges, permissionLabel, permissionModule, type PermissionAction, type PermissionViewFilter } from "../permission-matrix";
 import { permissionPresentation } from "../permission-registry";
 import { approvalBlueprints, closestApprovalBlueprint, resolveApprovalBlueprintKey, type ApprovalBlueprint } from "../approval-mapping";
 
@@ -276,11 +276,6 @@ const approvalPermissionControls = [
     note: "Boleh menyetujui permintaan barang gudang.",
   },
 ] as const;
-
-const scopePermissionCodes: ReadonlySet<string> = new Set([
-  permissionCodes.viewAllUnits,
-  permissionCodes.viewAssignedUnits,
-]);
 
 function mapIdsToLabels(values: string[], options: RoleReferenceOption[]): string[] {
   if (values.length === 0) {
@@ -582,9 +577,7 @@ export function RoleMatrixShell({
   const [roleSearch, setRoleSearch] = useState("");
   const [scopeDialog, setScopeDialog] = useState<"division" | "unit" | null>(null);
   const [activeTab, setActiveTab] = useState<RoleTab>("summary");
-  const [permissionViewFilter, setPermissionViewFilter] = useState<
-    "WEB" | "MOBILE"
-  >("WEB");
+  const [permissionViewFilter, setPermissionViewFilter] = useState<PermissionViewFilter>("ALL");
   const [permissionSearch, setPermissionSearch] = useState("");
   const [compareRoleId, setCompareRoleId] = useState(0);
   const [compareIds, setCompareIds] = useState<number[] | null>(null);
@@ -608,6 +601,8 @@ export function RoleMatrixShell({
   const profileChanges = editorMode === "create" ? ["Role baru"] : [
     ["Nama role", form.roleName, originalForm.roleName],
     ["Keterangan", form.description, originalForm.description],
+    ["Akses Web", form.webEnabled, originalForm.webEnabled],
+    ["Akses Mobile", form.mobileEnabled, originalForm.mobileEnabled],
     ["Tahap approval", `${form.roleLevel}:${form.approvalRank}`, `${originalForm.roleLevel}:${originalForm.approvalRank}`],
     ["Cakupan data", JSON.stringify(form.scopePreset), JSON.stringify(originalForm.scopePreset)],
     ["Catatan internal", form.notes, originalForm.notes],
@@ -639,23 +634,7 @@ export function RoleMatrixShell({
     return roleCatalog.filter((role) => role.roleName.toLowerCase().includes(keyword));
   }, [roleCatalog, roleSearch]);
 
-  const permissionRows = useMemo(() => {
-    return [...permissions]
-      .filter((permission) => {
-        return (permission.platforms?.includes(permissionViewFilter) ?? false)
-          && !scopePermissionCodes.has(permission.permissionCode);
-      })
-      .sort((left, right) => {
-        const moduleCompare = (left.moduleName ?? "general").localeCompare(
-          right.moduleName ?? "general",
-        );
-        if (moduleCompare !== 0) {
-          return moduleCompare;
-        }
-
-        return left.permissionCode.localeCompare(right.permissionCode);
-      });
-  }, [permissions, permissionViewFilter]);
+  const permissionRows = useMemo(() => filterPermissions(permissions, permissionViewFilter), [permissions, permissionViewFilter]);
 
   const permissionGroups = useMemo(() => {
     const grouped = new Map<string, PermissionRecord[]>();
@@ -1059,6 +1038,7 @@ export function RoleMatrixShell({
               <div><dt className="text-muted-foreground">Data yang boleh dibuka</dt><dd className="mt-1 font-medium">{humanizeDerivedScope(derivedScopeBasis)}</dd></div>
               <div><dt className="text-muted-foreground">Boleh menyetujui</dt><dd className="mt-1">{enabledApprovalControls.length ? enabledApprovalControls.map((control) => control.label).join(", ") : "Belum ada"}</dd></div>
               <div><dt className="text-muted-foreground">Dipakai oleh</dt><dd className="mt-1">{selectedRole?.userCount ?? 0} pegawai</dd></div>
+              <div><dt className="text-muted-foreground">Akses aplikasi</dt><dd className="mt-1">{[form.webEnabled && "Web", form.mobileEnabled && "Mobile"].filter(Boolean).join(" · ") || "Dinonaktifkan"}</dd></div>
             </dl>
             {selectedApprovalKey === "legacy" && <div className="border border-warning/40 bg-warning/10 p-3"><p className="font-medium text-warning">Posisi utama belum dipilih</p><p className="mt-1 text-muted-foreground">Data role lama belum memakai pilihan posisi yang sekarang. Buka Pengaturan lalu pilih posisi utama.</p></div>}
           </div>}
@@ -1068,6 +1048,12 @@ export function RoleMatrixShell({
               <label className="space-y-1 text-sm"><span className="text-muted-foreground">Nama role</span>{canEditProfile ? <input value={form.roleName} onChange={(event) => setForm((value) => ({ ...value, roleName: event.target.value }))} className="h-10 w-full border border-border bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-primary" /> : <span className="block py-2">{form.roleName}</span>}</label>
               <label className="space-y-1 text-sm"><span className="text-muted-foreground">Keterangan</span>{canEditProfile ? <input value={form.description} onChange={(event) => setForm((value) => ({ ...value, description: event.target.value }))} className="h-10 w-full border border-border bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-primary" /> : <span className="block py-2">{form.description || "-"}</span>}</label>
             </div>
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-semibold">Akses aplikasi</legend>
+              <div className="flex flex-wrap gap-x-6 gap-y-2">
+                {([['webEnabled', 'Web'], ['mobileEnabled', 'Mobile']] as const).map(([key, label]) => <label key={key} className="flex min-h-10 items-center gap-2 text-sm"><input type="checkbox" checked={form[key]} disabled={!canEditProfile || isPending} onChange={(event) => setForm((value) => ({ ...value, [key]: event.target.checked }))} className="h-4 w-4 accent-primary" />Izinkan akses {label}</label>)}
+              </div>
+            </fieldset>
             <section className="space-y-3">
               <div><h3 className="text-sm font-semibold">Posisi utama</h3><p className="mt-1 text-sm text-muted-foreground">Pilih satu posisi agar pekerjaan tahu urutan pemeriksaannya. Hak approval tambahan dapat dicentang di bawah.</p></div>
               {selectedApprovalKey === "legacy" && <div className="flex flex-wrap items-center justify-between gap-3 border border-warning/40 bg-warning/10 p-3"><div><p className="font-medium text-warning">Posisi belum dipilih</p><p className="mt-1 text-sm text-muted-foreground">Role lama ini belum memakai pilihan posisi yang baru.</p></div>{canEditProfile && <button type="button" onClick={() => applyApprovalBlueprint(closestApproval)} className="h-9 border border-warning/50 px-3 text-sm text-warning hover:bg-warning/10">Pakai {closestApproval.label}</button>}</div>}
@@ -1097,11 +1083,12 @@ export function RoleMatrixShell({
 
           {activeTab === "permissions" && <div className="space-y-3 p-4">
             <div className="flex flex-wrap items-center gap-2">
-              {(["WEB", "MOBILE"] as const).map((platform) => <button key={platform} type="button" onClick={() => setPermissionViewFilter(platform)} aria-pressed={platform === permissionViewFilter} className={["border px-3 py-2 text-sm", platform === permissionViewFilter ? "border-primary bg-primary/10" : "border-border hover:bg-muted"].join(" ")}>{platform === "WEB" ? "Web" : "Mobile"}</button>)}
+              {(["ALL", "WEB", "MOBILE"] as const).map((platform) => <button key={platform} type="button" onClick={() => setPermissionViewFilter(platform)} aria-pressed={platform === permissionViewFilter} className={["border px-3 py-2 text-sm", platform === permissionViewFilter ? "border-primary bg-primary/10" : "border-border hover:bg-muted"].join(" ")}>{platform === "ALL" ? "Semua" : platform === "WEB" ? "Web" : "Mobile"}</button>)}
               <input aria-label="Cari izin" value={permissionSearch} onChange={(event) => setPermissionSearch(event.target.value)} placeholder="Cari modul atau izin" className="h-10 min-w-[180px] flex-1 border border-border bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-primary" />
               <select aria-label="Bandingkan dengan role lain" value={compareRoleId} onChange={(event) => setCompareRoleId(Number(event.target.value))} className="h-10 max-w-full border border-border bg-background px-3 text-sm"><option value={0}>Bandingkan role</option>{roleCatalog.filter((role) => role.id !== selectedRoleId).map((role) => <option key={role.id} value={role.id}>{role.roleName}</option>)}</select>
             </div>
             <p className="text-xs text-muted-foreground">Centang berarti akses diberikan langsung ke role ini. Akses divisi dan unit diatur dari tab Pengaturan.</p>
+            <p className="text-xs text-muted-foreground">Menampilkan {filteredPermissionGroups.reduce((total, group) => total + group.items.length, 0)} dari {permissions.length} izin. Filter hanya mengubah tampilan; izin lain tetap tersimpan.</p>
             {isFetchingPermissions && <p role="status" className="text-sm">Memuat izin...</p>}
             {!permissionsLoaded && !isFetchingPermissions && <p className="text-sm text-destructive">Izin belum dimuat. <button type="button" onClick={() => setPermissionRetry((value) => value + 1)} className="underline">Coba lagi</button></p>}
             <div className="overflow-x-auto border border-border">
@@ -1114,7 +1101,7 @@ export function RoleMatrixShell({
                     const differs = compareIds !== null && checked !== compareIds.includes(permission.id);
                     return <label key={permission.id} title={permission.permissionCode} className={["mb-1 flex min-h-10 cursor-pointer items-start gap-2 p-1.5 focus-within:ring-2 focus-within:ring-primary", differs ? "bg-primary/10" : "hover:bg-muted"].join(" ")}>
                       <input type="checkbox" checked={checked} disabled={!canEditProfile || !permissionsLoaded || isPending} onChange={() => togglePermission(permission.id)} className="mt-0.5 h-4 w-4 shrink-0 accent-primary" />
-                      <span className="min-w-0 break-words text-xs leading-5">{permissionLabel(permission)}{permissionPresentation(permission.permissionCode)?.[3] && <span title="Izin penting" className="ml-1 font-semibold text-warning">!</span>}{differs && <span className="block text-muted-foreground">Role pembanding: {compareIds?.includes(permission.id) ? "diberikan" : "tidak ada"}</span>}</span>
+                      <span className="min-w-0 break-words text-xs leading-5">{permissionLabel(permission)}{permissionPresentation(permission.permissionCode)?.[3] && <span title="Izin penting" className="ml-1 font-semibold text-warning">!</span>}{permissionViewFilter === "ALL" && <span className="block text-muted-foreground">{(permission.platforms ?? getPermissionMeta(permission.permissionCode).platforms).map((platform) => platform === "WEB" ? "Web" : "Mobile").join(" · ")}</span>}{differs && <span className="block text-muted-foreground">Role pembanding: {compareIds?.includes(permission.id) ? "diberikan" : "tidak ada"}</span>}</span>
                     </label>;
                   })}</td>)}
                 </tr>)}</tbody>

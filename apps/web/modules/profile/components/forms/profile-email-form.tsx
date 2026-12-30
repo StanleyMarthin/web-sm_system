@@ -16,14 +16,17 @@ type EmailFormValues = z.infer<typeof emailSchema>;
 
 interface ProfileEmailFormProps {
   user: AuthUser;
+  apiBase?: string;
+  csrfToken?: string;
+  standalone?: boolean;
+  onCancel?: () => void;
   onSuccess: (message: string) => void;
   onError: (message: string) => void;
 }
 
-export function ProfileEmailForm({ user, onSuccess, onError }: ProfileEmailFormProps) {
-  const [isEditing, setIsEditing] = useState(false);
+export function ProfileEmailForm({ user, onSuccess, onError, apiBase = getApiBaseUrl(), csrfToken, standalone=false, onCancel }: ProfileEmailFormProps) {
+  const [isEditing, setIsEditing] = useState(standalone);
   const [isPending, startTransition] = useTransition();
-  const apiBase = getApiBaseUrl();
 
   const {
     register,
@@ -38,7 +41,7 @@ export function ProfileEmailForm({ user, onSuccess, onError }: ProfileEmailFormP
 
   const onSubmit = (data: EmailFormValues) => {
     if (data.email === user.email) {
-      setIsEditing(false);
+      if(onCancel)onCancel();else setIsEditing(false);
       return;
     }
 
@@ -46,15 +49,16 @@ export function ProfileEmailForm({ user, onSuccess, onError }: ProfileEmailFormP
       try {
         const res = await fetch(`${apiBase}/api/profile/me`, {
           method: "PUT",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...(csrfToken ? { "x-profile-csrf": csrfToken } : {}) },
           credentials: "include",
           body: JSON.stringify({ email: data.email?.trim() || "" }),
         });
         const result = await res.json();
         
-        if (!result.success) throw new Error(result.message || "Gagal memperbarui email");
+        if (!res.ok || !result.success) throw new Error(result.message || "Gagal memperbarui email");
         
         setIsEditing(false);
+        reset({ email: data.email?.trim() || "" });
         onSuccess("Email berhasil diperbarui!");
       } catch (err: unknown) {
         onError(err instanceof Error ? err.message : "Terjadi kesalahan");
@@ -62,26 +66,26 @@ export function ProfileEmailForm({ user, onSuccess, onError }: ProfileEmailFormP
     });
   };
 
-  if (!isEditing) {
+  if (!isEditing && !standalone) {
     return (
-      <div className="bg-card border border-white/[0.06] rounded-xl p-6">
+      <div className="bg-card border border-border rounded-xl p-6">
         <div className="flex items-center justify-between mb-5">
           <h3 className="text-base font-medium text-foreground">Informasi Kontak</h3>
           <button
             type="button"
             onClick={() => setIsEditing(true)}
-            className="flex items-center gap-1.5 text-xs text-app-accent-ink/80 hover:text-app-accent-ink transition-colors"
+            className="flex min-h-11 items-center gap-1.5 text-sm text-app-accent-ink/80 hover:text-app-accent-ink transition-colors"
           >
             <Pencil className="w-3 h-3" />
             Edit
           </button>
         </div>
         <div>
-          <label className="block text-xs font-medium text-foreground/40 mb-1.5 uppercase tracking-wider">
+          <label htmlFor="profile-email" className="block text-xs font-medium text-muted-foreground mb-1.5 uppercase tracking-wider">
             Email
           </label>
-          <div className="px-4 py-2.5 bg-black/40 border border-white/[0.06] rounded-lg text-foreground/80 text-sm">
-            {user.email || <span className="text-foreground/25 italic">—</span>}
+          <div className="px-4 py-2.5 bg-background border border-border rounded-lg text-foreground text-sm">
+            {user.email || <span className="text-muted-foreground italic">—</span>}
           </div>
         </div>
       </div>
@@ -89,16 +93,18 @@ export function ProfileEmailForm({ user, onSuccess, onError }: ProfileEmailFormP
   }
 
   return (
-    <div className="bg-card border border-white/[0.06] rounded-xl p-6">
-      <h3 className="text-base font-medium text-foreground mb-5">Informasi Kontak</h3>
+    <div className={`bg-card border border-border rounded-xl ${standalone ? "p-4" : "p-6"}`}>
+      {!standalone && <h3 className="text-base font-medium text-foreground mb-5">Informasi Kontak</h3>}
       <form onSubmit={handleSubmit(onSubmit)} className="space-y-3">
         <div>
-          <label className="block text-xs font-medium text-foreground/40 mb-1.5 uppercase tracking-wider">
+          <label htmlFor="profile-email" className="block text-xs font-medium text-muted-foreground mb-1.5 uppercase tracking-wider">
             Email
           </label>
           <input
+            id="profile-email"
+            autoComplete="email"
             {...register("email")}
-            className="w-full px-4 py-2.5 bg-black/60 border border-white/10 rounded-lg text-foreground text-sm outline-none focus:border-primary/50 transition-colors"
+            className="w-full px-4 py-2.5 bg-background border border-border rounded-lg text-foreground text-sm outline-none focus:border-primary/50 transition-colors"
             placeholder="nama@email.com"
             autoFocus
           />
@@ -108,11 +114,12 @@ export function ProfileEmailForm({ user, onSuccess, onError }: ProfileEmailFormP
           <button
             type="button"
             onClick={() => {
+              if(onCancel){onCancel();return;}
               setIsEditing(false);
               reset();
             }}
             disabled={isPending}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-foreground/40 hover:text-foreground/70 transition-colors rounded-lg border border-white/[0.06] hover:border-white/10"
+            className="flex min-h-11 items-center gap-1.5 px-3 py-1.5 text-xs text-muted-foreground hover:text-muted-foreground transition-colors rounded-lg border border-border hover:border-border"
           >
             <X className="w-3 h-3" />
             Batal
@@ -120,7 +127,7 @@ export function ProfileEmailForm({ user, onSuccess, onError }: ProfileEmailFormP
           <button
             type="submit"
             disabled={isPending || !isValid}
-            className="flex items-center gap-1.5 px-4 py-1.5 text-xs bg-primary text-primary-foreground font-medium rounded-lg hover:bg-primary transition-colors disabled:opacity-60"
+            className="flex min-h-11 items-center gap-1.5 px-4 py-1.5 text-sm bg-primary text-primary-foreground font-medium rounded-lg hover:bg-primary transition-colors disabled:opacity-60"
           >
             {isPending ? <Loader2 className="w-3 h-3 animate-spin" /> : <CheckCircle2 className="w-3 h-3" />}
             Simpan

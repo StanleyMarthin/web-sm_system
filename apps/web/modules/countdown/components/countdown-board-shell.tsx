@@ -3,8 +3,9 @@
 import type { CountdownBoardRow } from "@smsystem/contracts/countdown";
 import type { GridQueryState } from "@smsystem/contracts/grid";
 import type { ColDef, GridApi, IDatasource, ICellRendererParams } from "ag-grid-community";
-import {
+import { fetchCountdownFilterValues,
   createCountdownRecord,
+  fetchCountdownDetail,
   deleteCountdownRecord,
   downloadCountdownTemplate,
   downloadCountdownWorkbook,
@@ -12,6 +13,7 @@ import {
   updateCountdownRecord,
   uploadCountdownWorkbook,
 } from "@/shared/api/countdown/countdown";
+import type { SpreadsheetFilterValues } from "@/shared/datagrid/spreadsheet-filter";
 import { SmsAgGrid } from "@/shared/datagrid/sms-ag-grid";
 import { useDataGridState } from "@/shared/datagrid/use-data-grid-state";
 import {
@@ -22,16 +24,20 @@ import { CountdownBoardForm, emptyCountdownFormValues, type CountdownFormValues 
 import { Download, FileText, FileUp, Pencil, Plus, Printer, RefreshCcw, Search, Trash2, Upload, X } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSweetAlert } from "@/shared/ui/sweet-alert";
 import { formatCountdownImportIssue, formatCountdownStatus } from "../countdown-copy";
-import { buildCountdownGridRequest, COUNTDOWN_BLOCK_SIZE, loadCountdownPrintRows, type CountdownGridSnapshot } from "../countdown-grid";
+import { buildCountdownFilterValuesRequest, buildCountdownGridRequest, COUNTDOWN_BLOCK_SIZE, loadCountdownPrintRows, type CountdownGridSnapshot } from "../countdown-grid";
 import { buildCountdownPrintHtml } from "../countdown-print";
 import {
   buildCountdownExportParams,
   resolveCountdownEntryMode,
   type CountdownEntryMode,
 } from "../countdown-dialog";
+
+const countdownOrigins = [
+  ["", "Semua asal"], ["MAIN", "Countdown"], ["ADDITIONAL", "Jobdesc tambahan"], ["WO", "WO"], ["WOV", "WOV (vendor)"],
+] as const;
 
 /* ------------------------------------------------------------------ */
 /*  Types                                                               */
@@ -40,6 +46,9 @@ import {
 interface ReferenceOption {
   label: string;
   value: string;
+  carId?: string | null;
+  section?: string | null;
+  description?: string | null;
   code?: string | null;
   parentId?: number | null;
   parentName?: string | null;
@@ -64,6 +73,11 @@ interface CountdownBoardShellProps {
   rows: CountdownBoardRow[];
   references: CountdownReferences;
   canManage: boolean;
+  canCreate?: boolean;
+  canUpdate?: boolean;
+  canDelete?: boolean;
+  canImport?: boolean;
+  canExport?: boolean;
   meta: {
     page: number; limit: number; total: number;
     totalPages: number; hasNext: boolean; hasPrev: boolean;
@@ -94,7 +108,8 @@ function formatNumber(value: number): string {
 /* ------------------------------------------------------------------ */
 
 function buildCountdownColumns(
-  canManage: boolean,
+  canUpdate: boolean,
+  canDelete: boolean,
   onEdit: (row: CountdownBoardRow) => void,
   onDelete: (row: CountdownBoardRow) => void,
 ): ColDef<CountdownBoardRow>[] {
@@ -115,14 +130,14 @@ function buildCountdownColumns(
           </Link>
           <div className="flex items-center gap-1.5">
             <p className="text-[10px] text-foreground/30">{String(data?.carId ?? "-")}</p>
-            {canManage && data ? (
+            {data ? (
               <>
-                <button type="button" onClick={(event) => { event.stopPropagation(); onEdit(data); }} title="Edit Jobdesc" aria-label="Edit Jobdesc" className="text-foreground/35 transition-colors hover:text-app-accent-ink">
+                {canUpdate ? <button type="button" onClick={(event) => { event.stopPropagation(); onEdit(data); }} title="Edit Jobdesc" aria-label="Edit Jobdesc" className="text-foreground/35 transition-colors hover:text-app-accent-ink">
                   <Pencil className="h-3 w-3" />
-                </button>
-                <button type="button" onClick={(event) => { event.stopPropagation(); onDelete(data); }} title="Hapus Jobdesc" aria-label="Hapus Jobdesc" className="text-foreground/35 transition-colors hover:text-destructive">
+                </button> : null}
+                {canDelete ? <button type="button" onClick={(event) => { event.stopPropagation(); onDelete(data); }} title="Hapus Jobdesc" aria-label="Hapus Jobdesc" className="text-foreground/35 transition-colors hover:text-destructive">
                   <Trash2 className="h-3 w-3" />
-                </button>
+                </button> : null}
               </>
             ) : null}
           </div>
@@ -203,7 +218,7 @@ function buildCountdownColumns(
 /*  Main export                                                         */
 /* ------------------------------------------------------------------ */
 
-export function CountdownBoardShell({ rows, references, canManage, meta, state }: CountdownBoardShellProps) {
+export function CountdownBoardShell({ rows, references, canCreate = false, canUpdate = false, canDelete = false, canImport = false, canExport = false, meta, state }: CountdownBoardShellProps) {
   const router = useRouter();
   const pathname = usePathname();
   const searchParams = useSearchParams();
@@ -226,6 +241,7 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
   const [exportUnitId, setExportUnitId] = useState("");
   const [exportDivisionId, setExportDivisionId] = useState("");
   const [exportStatus, setExportStatus] = useState("");
+  const [exportOrigin, setExportOrigin] = useState("");
   const [initialFormValues, setInitialFormValues] = useState<CountdownFormValues | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isPrinting, setIsPrinting] = useState(false);
@@ -263,6 +279,14 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
     };
   }, [state, useLazyLoading]);
 
+  const getFilterValues = useCallback<SpreadsheetFilterValues>(async ({ field, search, signal }) => {
+    const filterModel = { ...(gridApi && !gridApi.isDestroyed() ? gridApi.getFilterModel() : columnState.filterModel) };
+    const result = await fetchCountdownFilterValues(buildCountdownFilterValuesRequest(state, { filterModel, sortModel: [] }, field), field, search, signal);
+    return { ...result, values: result.values.map(option => ({ ...option, label: option.value === "" ? "(Kosong)"
+      : ["targetHoursRevised", "totalActualHours", "remainingHours"].includes(field) ? formatDecimalToHHMM(Number(option.value)) || "00:00"
+      : field === "actualProgressPercent" ? `${formatNumber(Number(option.value))}%` : field === "status" ? formatCountdownStatus(option.value) : option.label })) };
+  }, [state, gridApi, columnState.filterModel]);
+
   function rememberGridState(api: GridApi<CountdownBoardRow>) {
     const next = { filterModel: api.getFilterModel(), sortModel: api.getState().sort?.sortModel ?? [] };
     setColumnState((current) => JSON.stringify(current) === JSON.stringify(next) ? current : next);
@@ -296,14 +320,18 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
     setError(null);
   }, [error, sweetAlert]);
 
-  function openCreateCountdown() {
+  function openCreateCountdown(mode: CountdownEntryMode = "manual") {
     setError(null); setMessage(null); setImportResult(null);
-    setEntryMode("manual"); setUploadUnitId(activeUnitId ?? "");
+    setEntryMode(mode); setUploadUnitId(activeUnitId ?? "");
     setSelectedFile(null); setEditorMode("create");
     setInitialFormValues({ ...emptyCountdownFormValues, carId: activeUnitId ?? "" });
   }
 
-  function openEditCountdown(row: CountdownBoardRow) {
+  async function openEditCountdown(row: CountdownBoardRow) {
+    const result = await fetchCountdownDetail("", row.countdownId);
+    if (!result.payload?.success) { setError("Detail Countdown belum dapat dimuat. Coba lagi."); return; }
+    const detail = result.payload.data.countdown;
+    row = detail;
     setError(null); setMessage(null); setImportResult(null);
     setEntryMode("manual"); setEditorMode("edit"); setInitialFormValues({
       countdownId: row.countdownId,
@@ -312,13 +340,14 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
       panelId: row.panelId ? String(row.panelId) : "",
       taskCategory: row.taskCategory,
       sectionName: row.sectionName ?? "",
+      workDescription: detail.workDescription ?? "",
+      workSteps: (detail.workSteps ?? []).slice().sort((a, b) => a.position - b.position).map(step => ({ instruction: step.instruction })),
       jobTypeId: row.jobTypeId ?? "",
       targetHoursInitial: Number.isFinite(row.targetHoursInitial) ? formatDecimalToHHMM(row.targetHoursInitial) : "",
       startDate: row.startDate ?? "",
       deadlineDate: row.deadlineDate ?? "",
       prerequisiteCoreId: row.prerequisiteCoreId ?? "",
       refWoId: row.refWoId ?? "",
-      note: row.note ?? "",
       temuanAwal: row.temuanAwal ?? "",
       keterangan: row.keterangan ?? "",
       status: row.status ?? "PLAN",
@@ -355,7 +384,7 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
   }
 
   async function handleCountdownDownload() {
-    const params = buildCountdownExportParams(exportUnitId, exportDivisionId, exportStatus);
+    const params = buildCountdownExportParams(exportUnitId, exportDivisionId, exportStatus, exportOrigin);
     if (!params) {
       setError("Pilih unit terlebih dahulu sebelum mengunduh countdown.");
       return;
@@ -383,14 +412,15 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
       divisionId: Number(data.divisionId),
       panelId: normalizeTextInput(data.panelId ?? "") ? Number(data.panelId) : null,
       taskCategory: data.taskCategory,
-      sectionName: data.sectionName.trim(),
+      sectionName: references.panels.find(panel => panel.value === data.panelId)?.section ?? null,
+      workDescription: data.workDescription?.trim() ?? "",
+      workSteps: data.workSteps,
       jobTypeId: normalizeTextInput(data.jobTypeId ?? ""),
       targetHoursInitial: parseHHMMToDecimal(data.targetHoursInitial),
       startDate: normalizeTextInput(data.startDate ?? ""),
       deadlineDate: data.deadlineDate.trim(),
       prerequisiteCoreId: normalizeTextInput(data.prerequisiteCoreId ?? ""),
       refWoId: normalizeTextInput(data.refWoId ?? ""),
-      note: normalizeTextInput(data.note ?? ""),
       temuanAwal: normalizeTextInput(data.temuanAwal ?? ""),
       keterangan: normalizeTextInput(data.keterangan ?? ""),
       status: data.status,
@@ -399,7 +429,6 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
     if (!payload.carId || !Number.isFinite(payload.divisionId) || payload.divisionId <= 0) {
       setError("Unit dan divisi wajib diisi."); return;
     }
-    if (!payload.sectionName) { setError("Section wajib dipilih dari master."); return; }
     if (!payload.jobTypeId) { setError("Jobdesc wajib dipilih dari master jobdesc."); return; }
     if (!Number.isFinite(payload.targetHoursInitial) || payload.targetHoursInitial < 0) {
       setError("Target jam awal tidak valid."); return;
@@ -443,7 +472,7 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
     router.refresh();
   }
 
-  const columns = buildCountdownColumns(canManage, openEditCountdown, handleDeleteCountdown)
+  const columns = buildCountdownColumns(canUpdate, canDelete, openEditCountdown, handleDeleteCountdown)
     .filter((column) => !activeUnitId || column.field !== "unitName");
   function pageHref(page: number) {
     const params = new URLSearchParams(searchParams.toString());
@@ -484,29 +513,31 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
         title="Daftar Countdown"
         actions={
           <>
-            {canManage ? (
+            <Link href={`/countdown/revisions?${new URLSearchParams({ ...(activeUnitId ? { unitId: activeUnitId } : {}), ...(activeDivisionId ? { divisionId: activeDivisionId } : {}) })}`} className="inline-flex min-h-8 items-center border border-border px-2.5 text-xs text-foreground hover:bg-muted">Pengajuan & persetujuan</Link>
+            {canCreate ? (
               <>
-                <ActionButton variant="success" onClick={openCreateCountdown}>
+                <ActionButton variant="success" onClick={() => openCreateCountdown()}>
                   <Plus className="h-3 w-3" />Tambah Jobdesc
                 </ActionButton>
               </>
             ) : null}
 
-            {/* Download Countdown — tombol baru */}
-            <ActionButton
+            {canImport ? <ActionButton onClick={() => openCreateCountdown("upload")}><Upload className="h-3 w-3" />Impor</ActionButton> : null}
+            {canExport ? <ActionButton
               onClick={() => {
                 setExportUnitId(activeUnitId ?? "");
                 setExportDivisionId(activeDivisionId ?? "");
                 setExportStatus(String(state.filters?.find((filter) => filter.field === "status")?.value ?? ""));
+                setExportOrigin(String(state.filters.find((filter) => filter.field === "taskCategory")?.value ?? ""));
                 setExportOpen(true);
               }}
             >
               <Download className="h-3 w-3" />Unduh
-            </ActionButton>
+            </ActionButton> : null}
 
-            <ActionButton disabled={!gridApi || isPrinting || gridState.isPending} onClick={() => void openReportPrint()}>
+            {canExport ? <ActionButton disabled={!gridApi || isPrinting || gridState.isPending} onClick={() => void openReportPrint()}>
               <Printer className="h-3 w-3" />{isPrinting ? "Menyiapkan..." : "Cetak"}
-            </ActionButton>
+            </ActionButton> : null}
 
             <ActionButton onClick={() => { setLoadError(null); if (useLazyLoading) gridApi?.purgeInfiniteCache(); else router.refresh(); }}>
               <RefreshCcw className="h-3 w-3" />Muat Ulang
@@ -517,7 +548,7 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
 
       {sweetAlert.alertElement}
 
-      {canManage && editorMode ? (
+      {editorMode && (editorMode === "create" ? canCreate || canImport : canUpdate) ? (
         <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/60 p-2 backdrop-blur-[1px] sm:p-4">
           <div role="dialog" aria-modal="true" aria-labelledby="countdown-entry-title" className="flex max-h-[calc(100svh-1rem)] w-full max-w-5xl flex-col overflow-hidden border border-border bg-card shadow-2xl sm:max-h-[calc(100svh-2rem)]">
             <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3 sm:px-5">
@@ -529,7 +560,7 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
               </div>
               <ActionButton onClick={closeEditor}><X className="h-3 w-3" />Tutup</ActionButton>
             </div>
-            {editorMode === "create" ? (
+            {editorMode === "create" && canCreate && canImport ? (
               <div className="flex shrink-0 gap-1 border-b border-border bg-background px-4 py-2 sm:px-5">
                 {(["manual", "upload"] as const).map((mode) => (
                   <ActionButton
@@ -545,7 +576,7 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
               </div>
             ) : null}
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 sm:p-5">
-            {resolveCountdownEntryMode(editorMode, entryMode) === "manual" ? (
+            {editorMode === "edit" || canCreate && resolveCountdownEntryMode(editorMode, entryMode) === "manual" ? (
               <CountdownBoardForm
                 initialValues={initialFormValues}
                 editorMode={editorMode}
@@ -614,6 +645,7 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
               <div><FieldLabel required>Unit</FieldLabel><CompactSelect value={exportUnitId} onChange={(event) => setExportUnitId(event.target.value)}><option value="">Pilih unit</option>{references.units.map((unit) => <option key={unit.value} value={unit.value}>{unit.label}</option>)}</CompactSelect></div>
               <div><FieldLabel>Divisi</FieldLabel><CompactSelect value={exportDivisionId} onChange={(event) => setExportDivisionId(event.target.value)}><option value="">Semua divisi</option>{references.divisions.map((division) => <option key={division.value} value={division.value}>{division.label}</option>)}</CompactSelect></div>
               <div><FieldLabel>Status</FieldLabel><CompactSelect value={exportStatus} onChange={(event) => setExportStatus(event.target.value)}><option value="">Semua status</option>{["PLAN", "PROSES", "QC_READY", "DONE"].map((status) => <option key={status} value={status}>{formatCountdownStatus(status)}</option>)}</CompactSelect></div>
+              <div><FieldLabel>Asal pekerjaan</FieldLabel><CompactSelect value={exportOrigin} onChange={(event) => setExportOrigin(event.target.value)}>{countdownOrigins.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</CompactSelect></div>
             </div>
             <div className="flex shrink-0 justify-end border-t border-border px-4 py-3">
               <ActionButton variant="primary" disabled={!exportUnitId} onClick={() => void handleCountdownDownload()}><Download className="h-3 w-3" />Unduh</ActionButton>
@@ -629,6 +661,16 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
           className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3"
           onSubmit={(event) => { event.preventDefault(); gridState.setSearch(searchInput.trim()); }}
         >
+          <label htmlFor="countdown-origin" className="text-xs text-muted-foreground">Asal</label>
+          <CompactSelect
+            id="countdown-origin"
+            value={String(state.filters.find((filter) => filter.field === "taskCategory")?.value ?? "")}
+            onChange={(event) => gridState.setFilter("taskCategory", event.target.value)}
+            disabled={gridState.isPending}
+            className="w-auto min-w-40"
+          >
+            {countdownOrigins.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </CompactSelect>
           <label htmlFor="countdown-search" className="sr-only">Cari semua data countdown</label>
           <CompactInput
             id="countdown-search"
@@ -689,6 +731,7 @@ export function CountdownBoardShell({ rows, references, canManage, meta, state }
           className="[&_.ag-row]:cursor-pointer"
           {...(useLazyLoading ? { rowModelType: "infinite" as const, datasource, cacheBlockSize: COUNTDOWN_BLOCK_SIZE, maxBlocksInCache: 5, maxConcurrentDatasourceRequests: 1 } : { rowData: rows })}
           columnDefs={columns}
+          getFilterValues={getFilterValues}
           defaultColDef={{ filter: "agTextColumnFilter", floatingFilter: true, filterParams: { filterOptions: ["contains"], maxNumConditions: 1, trimInput: true, debounceMs: 300 } }}
           initialState={{ filter: { filterModel: columnState.filterModel }, sort: { sortModel: columnState.sortModel } }}
           suppressMultiSort

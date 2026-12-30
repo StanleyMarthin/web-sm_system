@@ -1,6 +1,7 @@
 import { loginRequestSchema } from "@smsystem/contracts/auth";
 import type { AuthService } from "@/services/auth/auth.service";
 import { parseJsonBody } from "@/http/request";
+import { SmLoginAdapterError } from "@/services/auth/sm-login.adapter";
 import { errorResponse, noContentResponse, successResponse } from "@/http/response";
 import {
   isCredentialFailure,
@@ -110,7 +111,12 @@ export async function handleLogoutRoute(
   request: Request,
   authService: AuthService,
 ): Promise<Response> {
-  const cookies = await authService.logout(request);
+  let cookies: string[];
+  try { cookies = await authService.logout(request); }
+  catch (error) {
+    if (error instanceof SmLoginAdapterError) return errorResponse(request, error.message, error.status, error.errorCode, error.data);
+    throw error;
+  }
   const headers = new Headers();
   for (const cookie of cookies) {
     headers.append("Set-Cookie", cookie);

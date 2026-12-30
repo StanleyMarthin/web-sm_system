@@ -17,8 +17,7 @@ function createRedisConnection(env: ApiEnv): RedisClientType {
     socket: {
       connectTimeout: 1_000,
       socketTimeout: 3_000,
-      host: env.REDIS_HOST,
-      port: env.REDIS_PORT,
+      ...(env.REDIS_SOCKET_PATH?{path:env.REDIS_SOCKET_PATH}:{host:env.REDIS_HOST,port:env.REDIS_PORT}),
       reconnectStrategy: (retries) => (retries > 3 ? false : Math.min(retries * 200, 500)),
     },
   });

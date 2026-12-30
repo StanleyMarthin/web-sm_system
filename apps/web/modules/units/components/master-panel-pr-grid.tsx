@@ -3,8 +3,9 @@
 import type { CreatePrInput } from "@smsystem/contracts/pr";
 import type { UnitPanelActivity, UnitPanelDetail } from "@smsystem/contracts/unit-panel";
 import type { CellValueChangedEvent, ColDef, ICellRendererParams } from "ag-grid-community";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { createPr } from "@/shared/api/pr/pr";
+import { createCommandIntent, type CommandIntent } from "@/shared/api/command-intent";
 import { SmsAgGrid, SmsGridDraftActions } from "@/shared/datagrid/sms-ag-grid";
 import { SmartSelectCellEditor, type SmartSelectOption } from "./master-panel-smart-select-editor";
 
@@ -149,6 +150,7 @@ export function MasterPanelPrGrid({ detail, canCreatePr, onCreated }: MasterPane
   const [draftRows, setDraftRows] = useState<PrGridRow[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const commandIntents = useRef(new Map<string, CommandIntent>());
   const rows = useMemo(() => [...toExistingRows(detail), ...draftRows], [detail, draftRows]);
 
   const columnDefs = useMemo<ColDef<PrGridRow>[]>(() => [
@@ -204,13 +206,25 @@ export function MasterPanelPrGrid({ detail, canCreatePr, onCreated }: MasterPane
     setIsSaving(true);
     setError(null);
     for (const row of validated) {
-      const result = await createPr(buildPayload(detail, row));
+      const payload = buildPayload(detail, row);
+      const intent = commandIntents.current.get(row.clientId) ?? createCommandIntent();
+      commandIntents.current.set(row.clientId, intent);
+      const operationKey = intent.key(payload);
+      let result;
+      try { result = await createPr({ ...payload, operationKey, businessEventKey: operationKey }); }
+      catch {
+        setError("Layanan PR belum dapat dihubungi. Coba simpan kembali untuk melanjutkan draft yang sama.");
+        setIsSaving(false);
+        return;
+      }
       if (!result.success) {
         setDraftRows((current) => current.map((draft) => draft.clientId === row.clientId ? { ...draft, error: result.message } : draft));
         setError(result.message);
         setIsSaving(false);
         return;
       }
+      commandIntents.current.delete(row.clientId);
+      setDraftRows(current => current.filter(draft => draft.clientId !== row.clientId));
     }
     setDraftRows([]);
     await onCreated();

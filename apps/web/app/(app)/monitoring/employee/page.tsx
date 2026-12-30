@@ -52,17 +52,29 @@ async function JobActualPageContent({ searchParams }: JobActualPageProps) {
       userId={user.employeeId}
       canCreate={user.permissions.some((code) => code === permissionCodes.createTask || code === permissionCodes.taskExecute || code === permissionCodes.taskSubmit)}
       canApprove={user.permissions.includes(permissionCodes.reviewTask)}
+      canReduceTarget={user.permissions.includes(permissionCodes.countdownReduceTarget)}
       supplemental
       ownRequestsOnly={!user.permissions.includes(permissionCodes.createTask)}
       initialCoreId={null}
+      canCreatePanel={[permissionCodes.viewUnits, permissionCodes.unitDetailView].every((code) => user.permissions.includes(code))
+        && [permissionCodes.unitPanelManage, permissionCodes.countdownCreate].some((code) => user.permissions.includes(code))}
+      initialEmployeeId={resolveSingleSearchParam(resolvedSearchParams.employeeId)}
+      initialCarId={resolveSingleSearchParam(resolvedSearchParams.unitId)}
+      initialDivisionId={resolveSingleSearchParam(resolvedSearchParams.divisionId) ?? (user.divisionId == null ? null : String(user.divisionId))}
+      replacesPlanId={resolveSingleSearchParam(resolvedSearchParams.replacesPlanId)}
+      replacedJobDescription={resolveSingleSearchParam(resolvedSearchParams.replacedJobDescription)}
       initialDate={requestedDate}
       initialMode="planner"
       initialWorkMode="all"
       initialDraftRows={payload.data.filter((row) => row.status === "DRAFT")}
       defaultDivisionName={!user.scope.canViewAllUnits ? user.divisionName : null}
       countdowns={payload.references.countdowns}
-      employees={payload.references.employees}
-      divisions={payload.references.divisions}
+      employees={payload.references.employees.some((item) => item.value === user.employeeId) ? payload.references.employees : [...payload.references.employees, {
+        value: user.employeeId, label: user.fullName, divisionId: user.divisionId, divisionName: user.divisionName,
+      }]}
+      divisions={user.divisionId == null || payload.references.divisions.some((item) => item.value === String(user.divisionId)) ? payload.references.divisions : [...payload.references.divisions, {
+        value: String(user.divisionId), label: user.divisionName || "Divisi saya",
+      }]}
       panels={payload.references.panels}
       jobTypes={payload.references.jobTypes}
     />;

@@ -1,5 +1,6 @@
 import type {
   WoApproveRequest,
+  WoCommandIdentity,
   WoCreateRequest,
   WoGridQuery,
   WoLinkedCountdown,
@@ -18,10 +19,7 @@ import {
 import type { WebSession } from "@/services/auth/session.service";
 import { buildGridMeta } from "@/services/grid/paginate";
 import { permissionCodes } from "@smsystem/permissions";
-import {
-  notifyMobileEmployees,
-  resolveEmployeeIdsByPermission,
-} from "@/services/notifications/mobile-notification.service";
+import { ApprovalCoordinator, type ApprovalRun } from "@/services/approval/approval.service";
 
 interface WoListResult {
   data: WoRecord[];
@@ -74,15 +72,6 @@ function buildWoQueryCacheKey(
   });
 }
 
-const WO_APPROVER_PERMISSION: Partial<Record<WoStatus, string>> = {
-  OPEN: permissionCodes.woApprove,
-  SUBMITTED: permissionCodes.woApprove,
-  PENDING_TARGET_KD_APPROVAL: permissionCodes.woApprove,
-  PENDING_ADVISOR_APPROVAL: permissionCodes.woApproveAdvisor,
-  PENDING_KP_APPROVAL: permissionCodes.woApprove,
-  PENDING_PM_APPROVAL: permissionCodes.woApprovePm,
-};
-
 const WO_KD_QUEUE_STATUSES = new Set<WoStatus>([
   "OPEN",
   "SUBMITTED",
@@ -115,50 +104,6 @@ function filterTargetKdQueue(
   });
 }
 
-async function notifyWoApprovers(
-  status: WoStatus,
-  divisionId: number | null,
-  woId: string,
-  body: string,
-): Promise<void> {
-  const permission = WO_APPROVER_PERMISSION[status];
-  if (!permission) return;
-  const recipients = await resolveEmployeeIdsByPermission(
-    permission,
-    divisionId ?? undefined,
-  );
-  await notifyMobileEmployees(
-    recipients,
-    {
-      title: "Approval Work Order",
-      body,
-      data: { module: "wo", reqId: woId, woId, status },
-    },
-    "sm_wo",
-  );
-}
-
-async function notifyWoRequesterDivision(
-  divisionId: number | null,
-  woId: string,
-  status: WoStatus,
-  body: string,
-): Promise<void> {
-  const recipients = await resolveEmployeeIdsByPermission(
-    permissionCodes.woCreate,
-    divisionId ?? undefined,
-  );
-  await notifyMobileEmployees(
-    recipients,
-    {
-      title: "Update Work Order",
-      body,
-      data: { module: "wo", reqId: woId, woId, status },
-    },
-    "sm_wo",
-  );
-}
-
 export interface WoService {
   list(session: WebSession, query: WoGridQuery): Promise<WoListResult>;
   listPendingApproval(session: WebSession): Promise<WoListResult>;
@@ -167,7 +112,7 @@ export interface WoService {
   create(
     session: WebSession,
     input: WoCreateRequest,
-  ): Promise<{ woId: string }>;
+  ): Promise<{ woId: string; woIds?: string[] }>;
   update(
     session: WebSession,
     woId: string,
@@ -184,7 +129,7 @@ export interface WoService {
     woId: string,
     reason: string,
   ): Promise<WoMutationResult>;
-  markDone(session: WebSession, woId: string): Promise<WoMutationResult>;
+  markDone(session: WebSession, woId: string, identity?: WoCommandIdentity): Promise<WoMutationResult>;
   findLinkedCountdowns(
     session: WebSession,
     woId: string,
@@ -197,7 +142,28 @@ export class DefaultWoService implements WoService {
     private readonly auditService: AuditService = new DefaultAuditService(
       new MySqlAuditRepository(),
     ),
+    private readonly approvalRuntime?: Pick<ApprovalCoordinator, "start" | "findForSubject" | "decide" | "statusForSubject">,
   ) {}
+
+  private approvals() {
+    if (this.approvalRuntime) return this.approvalRuntime;
+    const adapter = this.repository.getApprovalAdapter?.();
+    if (!adapter) throw new Error("WO_TYPED_APPROVAL_REQUIRED");
+    return new ApprovalCoordinator({ WO: adapter });
+  }
+
+  private resultForRun(woId: string, run: ApprovalRun): WoMutationResult {
+    const status: WoStatus = run.status === "TERMINAL"
+      ? run.finalDecision === "APPROVED" ? "APPROVED" : "REJECTED"
+      : run.policy.stages[run.stageIndex]!.code as WoStatus;
+    return { woId, status, linkedCountdownId: null };
+  }
+
+  private async projectApproval(session: WebSession, row: WoRecord): Promise<WoRecord> {
+    if (["APPROVED", "REJECTED", "DONE", "CLOSED"].includes(row.status)) return row;
+    const state = await this.approvals().statusForSubject({ subjectType: "WO", subjectId: row.woId }, session.user);
+    return { ...row, status: (state.status === "TERMINAL" ? state.decision : state.stageCode ?? row.status) as WoStatus };
+  }
 
   private getReferences(session: WebSession) {
     return woReferenceCache.getOrCreate(buildWoScopeCacheKey(session), () =>
@@ -221,7 +187,7 @@ export class DefaultWoService implements WoService {
           this.getReferences(session),
         ]);
 
-        const rows = filterTargetKdQueue(session, listResult.rows);
+        const rows = filterTargetKdQueue(session, await Promise.all(listResult.rows.map(row => this.projectApproval(session, row))));
         return {
           data: rows,
           meta: buildGridMeta(listResult.total, query.page, query.limit),
@@ -256,7 +222,7 @@ export class DefaultWoService implements WoService {
         ]);
 
         return {
-          data: filterTargetKdQueue(session, listResult.rows),
+          data: filterTargetKdQueue(session, await Promise.all(listResult.rows.map(row => this.projectApproval(session, row)))),
           meta: buildGridMeta(listResult.total, query.page, query.limit),
           references,
           query,
@@ -289,7 +255,7 @@ export class DefaultWoService implements WoService {
         ]);
 
         return {
-          data: filterTargetKdQueue(session, listResult.rows),
+          data: filterTargetKdQueue(session, await Promise.all(listResult.rows.map(row => this.projectApproval(session, row)))),
           meta: buildGridMeta(listResult.total, query.page, query.limit),
           references,
           query,
@@ -304,13 +270,13 @@ export class DefaultWoService implements WoService {
       employeeId: session.user.employeeId,
       scope: session.user.scope,
     });
-    return filterTargetKdQueue(session, rows);
+    return filterTargetKdQueue(session, await Promise.all(rows.map(row => this.projectApproval(session, row))));
   }
 
   async create(
     session: WebSession,
     input: WoCreateRequest,
-  ): Promise<{ woId: string }> {
+  ): Promise<{ woId: string; woIds?: string[] }> {
     const fromDivisionId = session.user.divisionId;
     if (!fromDivisionId) {
       throw new Error("MISSING_DIVISION");
@@ -323,26 +289,10 @@ export class DefaultWoService implements WoService {
       },
       input,
     );
+    for (const woId of result.woIds ?? [result.woId]) {
+      await this.approvals().start({ subjectType: "WO", subjectId: woId }, session.user);
+    }
     woListCache.clear();
-
-    await this.auditService.log({
-      actorId: session.user.employeeId,
-      actorName: session.user.fullName,
-      action: "wo.create",
-      module: "wo",
-      recordId: result.woId,
-      newValue: {
-        ...input,
-        fromDivisionId,
-      },
-    });
-
-    await notifyWoApprovers(
-      "PENDING_TARGET_KD_APPROVAL",
-      input.toDivisionId,
-      result.woId,
-      `WO baru ${result.woId} menunggu persetujuan Anda.`,
-    );
 
     return result;
   }
@@ -354,32 +304,12 @@ export class DefaultWoService implements WoService {
   ): Promise<{ woId: string }> {
     const detail = await this.findDetail(session, woId);
     if (!detail) throw new Error("WO_NOT_FOUND");
-    const result = await this.repository.update(woId, input);
-    woListCache.clear();
-    await this.auditService.log({
-      actorId: session.user.employeeId,
-      actorName: session.user.fullName,
-      action: "wo.update",
-      module: "wo",
-      recordId: woId,
-      oldValue: detail.ticket,
-      newValue: input,
-    });
-    if (WO_APPROVER_PERMISSION[detail.ticket.status]) {
-      await notifyWoApprovers(
-        detail.ticket.status,
-        input.toDivisionId,
-        woId,
-        `WO ${detail.ticket.woNumber} diperbarui dan menunggu persetujuan.`,
-      );
-    } else {
-      await notifyWoRequesterDivision(
-        detail.ticket.fromDivisionId,
-        woId,
-        detail.ticket.status,
-        `WO ${detail.ticket.woNumber} telah diperbarui.`,
-      );
+    if (!["OPEN", "SUBMITTED", "PENDING_TARGET_KD_APPROVAL"].includes(detail.ticket.status)) {
+      throw new Error("WO_REVISION_REQUIRED");
     }
+    const result = await this.repository.update(woId, input, session.user);
+    await this.approvals().start({ subjectType: "WO", subjectId: woId }, session.user);
+    woListCache.clear();
     return result;
   }
 
@@ -397,7 +327,7 @@ export class DefaultWoService implements WoService {
     }
 
     return {
-      ticket,
+      ticket: await this.projectApproval(session, ticket),
       linkedCountdowns: await this.repository.findLinkedCountdowns(woId),
     };
   }
@@ -416,55 +346,16 @@ export class DefaultWoService implements WoService {
       throw new Error("WO_NOT_FOUND");
     }
 
-    const result = await this.repository.approveStage(
-      {
-        employeeId: session.user.employeeId,
-        scope: session.user.scope,
-        woId,
-      },
-      {
-        actorId: session.user.employeeId,
-        actorDivisionId: session.user.divisionId,
-        approvalRank: session.user.roleProfile?.approvalRank ?? null,
-        permissions: session.user.permissions,
-        input,
-      },
-    );
-    if (!result) {
-      throw new Error("INVALID_STATUS_TRANSITION");
+    if (["APPROVED", "DONE", "CLOSED"].includes(detail.ticket.status)) {
+      return { woId, status: detail.ticket.status, linkedCountdownId: detail.ticket.linkedCountdownId };
     }
+    if (detail.ticket.status === "REJECTED") throw new Error("INVALID_STATUS_TRANSITION");
+    const runtime = this.approvals();
+    const run = await runtime.findForSubject({ subjectType: "WO", subjectId: woId }, session.user);
+    const decided = await runtime.decide(run.runKey, session.user, "APPROVED", input);
+    const result = this.resultForRun(woId, decided);
+    if (decided.status === "TERMINAL") result.linkedCountdownId = (await this.repository.findLinkedCountdowns(woId))[0]?.coreId ?? null;
     woListCache.clear();
-
-    await this.auditService.log({
-      actorId: session.user.employeeId,
-      actorName: session.user.fullName,
-      action: "wo.approve",
-      module: "wo",
-      recordId: woId,
-      oldValue: {
-        status: detail.ticket.status,
-      },
-      newValue: {
-        status: result.status,
-        linkedCountdownId: result.linkedCountdownId ?? null,
-      },
-    });
-
-    if (result.status === "APPROVED") {
-      await notifyWoRequesterDivision(
-        detail.ticket.fromDivisionId,
-        woId,
-        result.status,
-        `WO ${detail.ticket.woNumber} telah disetujui.`,
-      );
-    } else {
-      await notifyWoApprovers(
-        result.status,
-        detail.ticket.toDivisionId,
-        woId,
-        `WO ${detail.ticket.woNumber} menunggu persetujuan tahap berikutnya.`,
-      );
-    }
 
     return {
       woId,
@@ -483,37 +374,12 @@ export class DefaultWoService implements WoService {
       throw new Error("WO_NOT_FOUND");
     }
 
-    if (!["OPEN", "SUBMITTED"].includes(detail.ticket.status)) {
-      throw new Error("INVALID_STATUS_TRANSITION");
-    }
-
-    await this.repository.updateStatus(woId, "REJECTED", {
-      actorId: session.user.employeeId,
-      reason,
-    });
+    if (detail.ticket.status === "REJECTED") return { woId, status: "REJECTED" };
+    if (["APPROVED", "DONE", "CLOSED"].includes(detail.ticket.status)) throw new Error("INVALID_STATUS_TRANSITION");
+    const runtime = this.approvals();
+    const run = await runtime.findForSubject({ subjectType: "WO", subjectId: woId }, session.user);
+    await runtime.decide(run.runKey, session.user, "REJECTED", { reason, notes: reason });
     woListCache.clear();
-
-    await this.auditService.log({
-      actorId: session.user.employeeId,
-      actorName: session.user.fullName,
-      action: "wo.reject",
-      module: "wo",
-      recordId: woId,
-      oldValue: {
-        status: detail.ticket.status,
-      },
-      newValue: {
-        status: "REJECTED",
-        reason,
-      },
-    });
-
-    await notifyWoRequesterDivision(
-      detail.ticket.fromDivisionId,
-      woId,
-      "REJECTED",
-      `WO ${detail.ticket.woNumber} ditolak: ${reason}`,
-    );
 
     return {
       woId,
@@ -521,13 +387,13 @@ export class DefaultWoService implements WoService {
     };
   }
 
-  async markDone(session: WebSession, woId: string): Promise<WoMutationResult> {
+  async markDone(session: WebSession, woId: string, identity: WoCommandIdentity = {}): Promise<WoMutationResult> {
     const detail = await this.findDetail(session, woId);
     if (!detail) {
       throw new Error("WO_NOT_FOUND");
     }
 
-    if (detail.ticket.status !== "APPROVED") {
+    if (!["APPROVED", "DONE"].includes(detail.ticket.status)) {
       throw new Error("INVALID_STATUS_TRANSITION");
     }
 
@@ -538,31 +404,9 @@ export class DefaultWoService implements WoService {
       throw new Error("COUNTDOWN_NOT_DONE");
     }
 
-    await this.repository.updateStatus(woId, "DONE", {
-      actorId: session.user.employeeId,
-    });
+    if (!this.repository.markDone) throw new Error("WO_COMMAND_IDENTITY_REQUIRED");
+    await this.repository.markDone(woId, identity, session.user);
     woListCache.clear();
-
-    await this.auditService.log({
-      actorId: session.user.employeeId,
-      actorName: session.user.fullName,
-      action: "wo.close",
-      module: "wo",
-      recordId: woId,
-      oldValue: {
-        status: detail.ticket.status,
-      },
-      newValue: {
-        status: "DONE",
-      },
-    });
-
-    await notifyWoRequesterDivision(
-      detail.ticket.fromDivisionId,
-      woId,
-      "DONE",
-      `WO ${detail.ticket.woNumber} telah selesai.`,
-    );
 
     return {
       woId,

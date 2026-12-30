@@ -230,6 +230,7 @@ async function mutatePr(path: string, body: Record<string, unknown>) {
     return {
       ...(await parseFailure(response)),
       success: false as const,
+      status:response.status,
     };
   }
 

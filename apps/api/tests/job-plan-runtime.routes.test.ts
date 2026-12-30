@@ -135,6 +135,11 @@ for (const [path, body, permission, expected] of [
   ["", {urgent:false}, "UPDATE_PLAN", 403],
   ["", {urgent:false}, "CREATE_TASK", 200],
   ["", {urgent:true}, "TASK_SUBMIT", 200],
+  ["", {urgent:false,isNonTechnicalJob:true}, "TASK_EXECUTE", 200],
+  ["", {urgent:false,isNonTechnicalJob:true}, "TASK_SUBMIT", 200],
+  ["", {urgent:false,isNonTechnicalJob:true}, "TASK_VIEW", 403],
+  ["", {urgent:false,isNonTechnicalJob:"true"}, "TASK_EXECUTE", 403],
+  ["", {urgent:false,isNonTechnicalJob:false}, "TASK_EXECUTE", 403],
 ] as const) {
   it(`mutation ${path}/${permission} returns ${expected}`, async () => {
     let calls = 0;

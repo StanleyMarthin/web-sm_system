@@ -1,6 +1,6 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { permissionCodes } from "@smsystem/permissions";
+import { businessRole, permissionCodes } from "@smsystem/permissions";
 import { PrDetailShell } from "@/modules/pr/components/pr-detail-shell";
 import { fetchCurrentUser } from "@/shared/auth/server";
 import { fetchPrDetail } from "@/shared/api/pr/pr";
@@ -47,9 +47,10 @@ async function PrDetailPageContent({ params }: PrDetailPageProps) {
     <PrDetailShell
       header={payload.data.header}
       items={payload.data.items}
-      canApprove={user.permissions.includes(permissionCodes.prApprove)}
-      canOrder={user.permissions.includes(permissionCodes.prOrder)}
-      canReceive={user.permissions.includes(permissionCodes.prReceive)}
+      currentEmployeeId={user.employeeId}
+      canSubmit={["KD", "KP"].includes(businessRole(user.roleName) ?? "") && user.permissions.includes(permissionCodes.prCreate)}
+      canCancel={user.permissions.includes(permissionCodes.prOrder)}
+      canPurchase={user.permissions.includes(permissionCodes.purchaseView)}
     />
   );
 }

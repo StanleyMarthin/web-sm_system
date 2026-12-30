@@ -485,6 +485,7 @@ export async function handleProfileUpdateRoute(
       `UPDATE sm_employee SET email = ? WHERE employee_id = ?`,
       [email, sessionResult.session.employeeId],
     );
+    await authService.updateCurrentUserEmail?.(request, email);
     return successResponse(request, "Profil berhasil diperbarui", { email });
   } catch (error) {
     console.error("[profile-update] error:", error);

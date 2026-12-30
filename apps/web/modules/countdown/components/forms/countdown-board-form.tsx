@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo } from "react";
-import { useForm, useWatch } from "react-hook-form";
+import { useFieldArray, useForm, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
 import { ActionButton, CompactInput, CompactSelect, CompactTextarea, FieldLabel } from "@/shared/ui/compact";
@@ -14,14 +14,15 @@ const countdownFormSchema = z.object({
   divisionId: z.string().min(1, "Divisi wajib diisi"),
   panelId: z.string().optional(),
   taskCategory: z.string().min(1, "Kategori wajib diisi"),
-  sectionName: z.string().min(1, "Bagian wajib diisi"),
+  sectionName: z.string(),
+  workDescription: z.string().max(4000).optional(),
+  workSteps: z.array(z.object({ instruction: z.string().trim().min(1, "Isi langkah pengerjaan").max(2000) })).max(100).optional(),
   jobTypeId: z.string().optional(),
   targetHoursInitial: z.string().regex(/^\d+:[0-5]\d$/, "Format jam harus HHH:MM (contoh: 120:30)"),
   startDate: z.string().optional(),
   deadlineDate: z.string().min(1, "Deadline wajib diisi"),
   prerequisiteCoreId: z.string().optional(),
   refWoId: z.string().optional(),
-  note: z.string().optional(),
   temuanAwal: z.string().optional(),
   keterangan: z.string().optional(),
   status: z.string().min(1, "Status wajib diisi"),
@@ -32,6 +33,7 @@ export type CountdownFormValues = z.infer<typeof countdownFormSchema>;
 interface ReferenceOption {
   label: string;
   value: string;
+  description?: string | null;
   code?: string | null;
   carId?: string | null;
   section?: string | null;
@@ -71,13 +73,13 @@ export const emptyCountdownFormValues: CountdownFormValues = {
   panelId: "",
   taskCategory: "ADDITIONAL",
   sectionName: "",
+  workDescription: "",
   jobTypeId: "",
   targetHoursInitial: "",
   startDate: "",
   deadlineDate: "",
   prerequisiteCoreId: "",
   refWoId: "",
-  note: "",
   temuanAwal: "",
   keterangan: "",
   status: "PLAN",
@@ -89,17 +91,17 @@ export function CountdownBoardForm({ initialValues, editorMode, references, isSa
     defaultValues: initialValues || emptyCountdownFormValues,
     mode: "onChange",
   });
+  const { fields: steps, append: appendStep, remove: removeStep } = useFieldArray({ control, name: "workSteps" });
   const [
     selectedDivisionId = "",
     selectedCarId = "",
-    selectedSectionName = "",
     selectedPanelId = "",
     selectedJobTypeId = "",
     selectedTaskCategory = "",
     selectedStatus = "",
   ] = useWatch({
     control,
-    name: ["divisionId", "carId", "sectionName", "panelId", "jobTypeId", "taskCategory", "status"],
+    name: ["divisionId", "carId", "panelId", "jobTypeId", "taskCategory", "status"],
   });
   const selectedDivision = references.divisions.find((division) => division.value === selectedDivisionId);
   const selectedParentId = selectedDivision?.parentId ?? null;
@@ -111,9 +113,8 @@ export function CountdownBoardForm({ initialValues, editorMode, references, isSa
   }), [references.jobTypes, selectedDivisionId, selectedParentId]);
   const visiblePanels = useMemo(() => references.panels.filter((panel) => {
     const matchesUnit = !selectedCarId || !panel.carId || panel.carId === selectedCarId;
-    const matchesSection = !selectedSectionName || panel.section === selectedSectionName;
-    return matchesUnit && matchesSection;
-  }), [references.panels, selectedCarId, selectedSectionName]);
+    return matchesUnit;
+  }), [references.panels, selectedCarId]);
 
   useEffect(() => {
     if (selectedPanelId && !visiblePanels.some((panel) => panel.value === selectedPanelId)) {
@@ -160,16 +161,11 @@ export function CountdownBoardForm({ initialValues, editorMode, references, isSa
             </CompactSelect>
           </div>
           <div>
-            <FieldLabel required>Bagian</FieldLabel>
-            <CompactSelect {...register("sectionName")} value={selectedSectionName}>
-              <option value="">Pilih bagian</option>
-              {(references.sections ?? []).map((section) => (
-                <option key={section.value} value={section.value}>{section.label}</option>
-              ))}
-            </CompactSelect>
+            <FieldLabel>Bagian</FieldLabel>
+            <p className="min-h-8 break-words py-1 text-sm">{references.panels.find(panel => panel.value === selectedPanelId)?.section || "-"}</p>
           </div>
           <div>
-            <FieldLabel>Panel</FieldLabel>
+            <FieldLabel>Panel / part</FieldLabel>
             <CompactSelect {...register("panelId")} value={selectedPanelId}>
               <option value="">Pilih panel</option>
               {visiblePanels.map((panel) => <option key={panel.value} value={panel.value}>{panel.label}</option>)}
@@ -212,11 +208,22 @@ export function CountdownBoardForm({ initialValues, editorMode, references, isSa
             <CompactTextarea rows={2} {...register("temuanAwal")} />
           </div>
           <div>
-            <FieldLabel>Keterangan</FieldLabel>
-            <CompactTextarea rows={2} {...register("keterangan")} />
+            <FieldLabel>Keterangan pekerjaan</FieldLabel>
+            <CompactTextarea aria-label="Keterangan pekerjaan" rows={3} maxLength={4000} {...register("workDescription")} />
           </div>
         </div>
       </div>
+
+      {references.jobTypes.find(job => job.value === selectedJobTypeId)?.description ? <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">Referensi jenis pekerjaan: {references.jobTypes.find(job => job.value === selectedJobTypeId)?.description}</p> : null}
+      <section aria-label="Langkah pengerjaan" className="space-y-3">
+        <FieldLabel>Langkah pengerjaan</FieldLabel>
+        {steps.map((step, index) => <div key={step.id} className="flex items-start gap-2">
+          <span className="py-2 text-sm">{index + 1}.</span>
+          <CompactTextarea rows={2} required maxLength={2000} aria-label={`Langkah pengerjaan ${index + 1}`} {...register(`workSteps.${index}.instruction`)} />
+          <ActionButton type="button" disabled={isSaving} onClick={() => removeStep(index)} aria-label={`Hapus langkah ${index + 1}`}><X className="h-4 w-4" /></ActionButton>
+        </div>)}
+        <ActionButton type="button" disabled={isSaving || steps.length >= 100} onClick={() => appendStep({ instruction: "" })}>+ Tambah langkah</ActionButton>
+      </section>
 
       {/* ── Grup 3: Jadwal & Referensi ── */}
       <div>
@@ -224,7 +231,8 @@ export function CountdownBoardForm({ initialValues, editorMode, references, isSa
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
           <div>
             <FieldLabel required>Target Awal</FieldLabel>
-            <CompactInput type="text" placeholder="000:00" {...register("targetHoursInitial")} />
+            <CompactInput type="text" placeholder="000:00" readOnly={editorMode === "edit"} {...register("targetHoursInitial")} />
+            {editorMode === "edit" ? <p className="text-xs text-muted-foreground">Target awal tetap. Gunakan revisi atau pemangkasan pada detail Countdown.</p> : null}
           </div>
           <div>
             <FieldLabel>Tanggal Mulai</FieldLabel>
@@ -235,8 +243,8 @@ export function CountdownBoardForm({ initialValues, editorMode, references, isSa
             <CompactInput type="date" {...register("deadlineDate")} />
           </div>
           <div>
-            <FieldLabel>Catatan</FieldLabel>
-            <CompactTextarea rows={2} {...register("note")} />
+            <FieldLabel>Catatan anggota</FieldLabel>
+            <CompactTextarea aria-label="Catatan anggota" rows={2} {...register("keterangan")} />
           </div>
         </div>
       </div>

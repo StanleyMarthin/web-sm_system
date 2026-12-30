@@ -28,7 +28,7 @@ describe("local bootstrap boundary", () => {
 import { createLocalLoginHandler } from "../login";
 
 describe("local login contract", () => {
-  async function fixture() {
+  async function fixture(loginHost?: string) {
     const values = new Map<string, string>();
     const sets = new Map<string, Set<string>>();
     const hash = await Bun.password.hash("admin", { algorithm: "bcrypt", cost: 4 });
@@ -46,7 +46,7 @@ describe("local login contract", () => {
       const matches = ["admin", "ADMIN", "SM-03.004"].includes(name!);
       return [matches ? [{ employee_id: "SM-03.004", password_hash: hash, is_active: 1 }] : []];
     } };
-    const handler = createLocalLoginHandler(pool as never, redis as never, "internal-local-secret");
+    const handler = createLocalLoginHandler(pool as never, redis as never, "internal-local-secret", loginHost);
     const request = (path: string, body: object, token = "") => handler(new Request(`http://127.0.0.1${path}`, {
       method: "POST", headers: { "Content-Type": "application/json", "X-SM-Internal-Token": token }, body: JSON.stringify(body),
     }));
@@ -61,6 +61,19 @@ describe("local login contract", () => {
     expect((await response.json()).data.user.employeeId).toBe("SM-03.004");
     expect((await request("/api/v1/auth/login-web", { employeeId: "admin", password: "wrong", deviceId: "device-1" })).status).toBe(401);
     expect((await request("/api/v1/auth/login-web", { employeeId: "unknown", password: "admin", deviceId: "device-1" })).status).toBe(401);
+  });
+
+  test("accepts only the configured private login host in addition to loopback", async () => {
+    const defaultHandler = (await fixture()).handler;
+    expect((await defaultHandler(new Request("http://172.17.0.1/health"))).status).toBe(403);
+    const { handler } = await fixture("172.17.0.1");
+    expect((await handler(new Request("http://172.17.0.1/health"))).status).toBe(200);
+    expect((await handler(new Request("http://172.17.0.2/health"))).status).toBe(403);
+    expect((await handler(new Request("http://example.com/health"))).status).toBe(403);
+    expect((await handler(new Request("http://172.17.0.1/api/v1/auth/login-web", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ employeeId: "admin", password: "wrong", deviceId: "device-1" }),
+    }))).status).toBe(401);
   });
 
   test("binds refresh tokens to a device and rotates them once", async () => {

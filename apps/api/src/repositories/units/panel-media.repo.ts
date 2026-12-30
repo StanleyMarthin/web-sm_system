@@ -6,6 +6,9 @@ import { getApiEnv, type ApiEnv } from "@/config/env";
 import { qualifyTable } from "@/db/identifier";
 import { getMySqlPool } from "@/db/mysql";
 import { UnitsRepository } from "./units.repo";
+import { MySqlAuthContextRepository } from "@/repositories/auth-context/auth-context.repo";
+import { documentHash, runBusinessTransaction } from "@/services/transactions/business-transaction";
+import { validateUploadTicketForPublicUrl } from "@/security/upload-ticket";
 
 export interface PanelMediaContext {
   unitId: string;
@@ -16,6 +19,8 @@ export interface PanelMediaScope extends PanelMediaContext {
   employeeId: string;
   scope: AuthScope;
 }
+export type VendorMediaContext = Omit<PanelMediaContext, "panelId"> & { panelId: number | null };
+type VendorMediaScope = VendorMediaContext & { employeeId: string; scope: AuthScope; vendorId: string };
 export interface PanelMediaSourceRows {
   media: PanelMediaRecord[];
   destinations: PanelMediaDestination[];
@@ -23,15 +28,16 @@ export interface PanelMediaSourceRows {
 export interface PanelMediaRepository {
   findPanel(unitId: string, panelId: number, employeeId: string, scope: AuthScope): Promise<PanelMediaContext | null>;
   listInitial(params: PanelMediaScope): Promise<PanelMediaSourceRows>;
+  listCatalog?(params: PanelMediaScope): Promise<PanelMediaSourceRows>;
   listJobs(params: PanelMediaScope): Promise<PanelMediaSourceRows>;
   listSpf(params: PanelMediaScope): Promise<PanelMediaSourceRows>;
-  listVendor(params: PanelMediaScope): Promise<PanelMediaSourceRows>;
-  findVendorPanel(wovId: string, employeeId: string, scope: AuthScope): Promise<PanelMediaContext | null>;
+  listVendor(params: PanelMediaScope | VendorMediaScope): Promise<PanelMediaSourceRows>;
+  findVendorPanel(wovId: string, employeeId: string, scope: AuthScope): Promise<VendorMediaContext | null>;
   createInitial(params: PanelMediaContext & { url: string; caption: string | null }): Promise<{ id: string }>;
-  createVendor(params: PanelMediaContext & { sourceId: string; url: string; caption: string | null; mediaType: "PHOTO" | "VIDEO"; employeeId: string }): Promise<{ id: string }>;
+  createVendor(params: VendorMediaContext & { sourceId: string; url: string; caption: string | null; mediaType: "PHOTO" | "VIDEO"; employeeId: string }): Promise<{ id: string }>;
 }
 
-function scopeSql(params: PanelMediaScope, values: unknown[], vendor = false): string {
+function scopeSql(params: Pick<PanelMediaScope, "employeeId" | "scope">, values: unknown[], vendor = false): string {
   if (params.scope.canViewAllUnits) return "1 = 1";
   const conditions: string[] = [];
   const car = vendor ? "w.car_id" : "cd.car_id";
@@ -56,7 +62,7 @@ export class MySqlPanelMediaRepository implements PanelMediaRepository {
   constructor(
     private readonly env: ApiEnv = getApiEnv(),
     private readonly poolFactory: () => Pool = () => getMySqlPool(env),
-    private readonly units: Pick<UnitsRepository, "findUnitSummary"> = new UnitsRepository(),
+    private readonly units: Pick<UnitsRepository, "findUnitSummary"> = new UnitsRepository(poolFactory, env),
   ) {}
 
   private async vendorRelation() {
@@ -75,12 +81,24 @@ export class MySqlPanelMediaRepository implements PanelMediaRepository {
   }
 
   async findPanel(unitId: string, panelId: number, employeeId: string, scope: AuthScope) {
-    if (!await this.units.findUnitSummary({ unitId, employeeId, scope })) return null;
+    const unit = await this.units.findUnitSummary({ unitId, employeeId, scope });
+    if (!unit || unit.unitType === "VIRTUAL") return null;
     const [rows] = await this.poolFactory().query<Array<RowDataPacket & { panelName: string }>>(
       "SELECT COALESCE(NULLIF(name_part, ''), NULLIF(panel_name, ''), 'Panel / part') AS panelName FROM master_panels WHERE id = ? AND car_id = ? LIMIT 1",
       [panelId, unitId],
     );
     return rows[0] ? { unitId, panelId, panelName: rows[0].panelName } : null;
+  }
+
+  async listCatalog(params: PanelMediaScope): Promise<PanelMediaSourceRows> {
+    const [rows] = await this.poolFactory().query<Array<RowDataPacket & { id: string; sourceId: string; url: string; caption: string | null; date: string | null }>>(
+      `SELECT CAST(img.id AS CHAR) AS id, CAST(img.panel_id AS CHAR) AS sourceId,
+        img.url_image AS url, img.caption, DATE_FORMAT(img.created_at, '%Y-%m-%d %H:%i:%s') AS date
+       FROM master_panels panel
+       JOIN catalog_panel_images img ON img.panel_id=panel.panel_id
+       WHERE panel.car_id=? AND panel.id=? ORDER BY img.sort_order,img.id`, [params.unitId, params.panelId],
+    );
+    return { media: rows.map(row => ({ ...row, id: `CATALOG:${row.id}`, source: "CATALOG", label: "Referensi catalog", photoType: null, processUrl: `/units/${encodeURIComponent(params.unitId)}?tab=catalog`, canDownload: false, mediaType: "PHOTO" })), destinations: [] };
   }
 
   async listInitial(params: PanelMediaScope): Promise<PanelMediaSourceRows> {
@@ -101,7 +119,7 @@ export class MySqlPanelMediaRepository implements PanelMediaRepository {
     const values: unknown[] = [params.unitId, params.panelId];
     const scope = scopeSql(params, values);
     const [jobs] = await this.poolFactory().query<Array<RowDataPacket & { actualId: string; jobName: string; description: string; employeeName: string; workDate: string | null; submitted: number }>>(
-      `SELECT a.id AS actualId, COALESCE(NULLIF(jt.job_name, ''), NULLIF(cd.section_name, ''), 'Jobdesc') AS jobName,
+      `SELECT a.id AS actualId, COALESCE(NULLIF(jt.job_name, ''), NULLIF(cd.work_description, ''), 'Jobdesc') AS jobName,
          COALESCE(p.jobdescription, '') AS description, COALESCE(e.full_name, p.assigned_user_id, '') AS employeeName,
          DATE_FORMAT(COALESCE(DATE(a.start_time), p.task_date, DATE(a.created_at)), '%Y-%m-%d') AS workDate,
          COALESCE(a.submitted_to_ledger, 0) AS submitted
@@ -175,12 +193,13 @@ export class MySqlPanelMediaRepository implements PanelMediaRepository {
     return { destinations, media: photos.map((photo) => ({ ...photo, id: `SPF:${photo.id}`, url: /^https?:\/\//iu.test(photo.url) ? photo.url : `${this.env.R2_PUBLIC_URL?.replace(/\/$/u, "") ?? ""}/${photo.url.replace(/^\//u, "")}`, source: "SPF", label: labels.get(photo.sourceId)!, photoType: null, processUrl: `/spf/items/${encodeURIComponent(photo.sourceId)}`, canDownload: false, mediaType: photo.mediaType?.trim().toUpperCase() === "VIDEO" || /\.mp4(?:\?|$)/iu.test(photo.url) ? "VIDEO" : "PHOTO" })) };
   }
 
-  async listVendor(params: PanelMediaScope): Promise<PanelMediaSourceRows> {
+  async listVendor(params: PanelMediaScope | VendorMediaScope): Promise<PanelMediaSourceRows> {
     const vendor = qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor");
     const pr = qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_header");
     const prItems = qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_items");
     const relation = await this.vendorRelation();
-    const values: unknown[] = [params.unitId, params.unitId, params.unitId, params.panelId];
+    const direct = "vendorId" in params;
+    const values: unknown[] = [params.unitId, params.unitId, params.unitId, direct ? params.vendorId : params.panelId];
     const scope = scopeSql(params, values, true);
     const [rows] = await this.poolFactory().query<Array<RowDataPacket & { id: string; label: string; date: string | null; photoId: string | null; photoUrl: string | null }>>(
       `SELECT w.id, CONCAT(COALESCE(w.wov_number, 'WOV'), ' · ', COALESCE(w.vendor_name, ''), ' · ', COALESCE(w.item_name, '')) AS label,
@@ -190,7 +209,7 @@ export class MySqlPanelMediaRepository implements PanelMediaRepository {
        LEFT JOIN sm_jobdesc_countdown cd ON cd.id = w.core_id AND cd.car_id = ?
        LEFT JOIN sm_employee req ON req.employee_id = w.requested_by
        LEFT JOIN ${prItems} item ON item.pr_id = pr.id
-       WHERE w.car_id = ? AND ${relation.panel} = ? AND ${scope}
+       WHERE w.car_id = ? AND ${direct ? "w.id" : relation.panel} = ? AND ${scope}
        ORDER BY w.created_at DESC, w.id`, values,
     );
     const vendorMediaReady = relation.mediaReady;
@@ -247,32 +266,56 @@ export class MySqlPanelMediaRepository implements PanelMediaRepository {
   }
 
   async findVendorPanel(wovId: string, employeeId: string, scope: AuthScope) {
+    const current = await new MySqlAuthContextRepository(() => this.poolFactory()).findByEmployeeId(employeeId);
+    if (!current || !current.permissions.includes("VENDOR_VIEW")) throw new Error("FORBIDDEN");
+    scope = current.scope;
     const relation = await this.vendorRelation();
-    const [rows] = await this.poolFactory().query<Array<RowDataPacket & { unitId: string; panelId: number }>>(
-      `SELECT w.car_id AS unitId, ${relation.panel} AS panelId
+    const values: unknown[] = [wovId];
+    const allowed = scopeSql({ employeeId, scope }, values, true);
+    const [rows] = await this.poolFactory().query<Array<RowDataPacket & { unitId: string; panelId: number | null; panelName: string | null }>>(
+      `SELECT w.car_id AS unitId, ${relation.panel} AS panelId,
+        COALESCE(NULLIF(w.wov_number,''),'WOV') AS panelName
        FROM ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor")} w
        LEFT JOIN ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_header")} pr ON pr.id = w.pr_id AND pr.car_id = w.car_id
        LEFT JOIN sm_jobdesc_countdown cd ON cd.id = w.core_id AND cd.car_id = w.car_id
-       WHERE w.id = ? LIMIT 1`, [wovId],
+       LEFT JOIN sm_employee req ON req.employee_id=w.requested_by
+       WHERE w.id = ? AND ${allowed} LIMIT 1`, values,
     );
     const row = rows[0];
-    return row?.unitId && row.panelId ? this.findPanel(row.unitId, Number(row.panelId), employeeId, scope) : null;
+    return row?.unitId ? { unitId: row.unitId, panelId: row.panelId == null ? null : Number(row.panelId), panelName: row.panelName || "WOV" } : null;
   }
 
-  async createVendor(params: PanelMediaContext & { sourceId: string; url: string; caption: string | null; mediaType: "PHOTO" | "VIDEO"; employeeId: string }) {
+  async createVendor(params: VendorMediaContext & { sourceId: string; url: string; caption: string | null; mediaType: "PHOTO" | "VIDEO"; employeeId: string }) {
     const relation = await this.vendorRelation();
     if (!relation.mediaReady) throw new Error("PANEL_MEDIA_NOT_READY");
-    const id = randomUUID();
-    const [result] = await this.poolFactory().execute<ResultSetHeader>(
-      `INSERT INTO ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor_media")}
-         (id, wov_id, media_url, media_type, caption, created_by)
-       SELECT ?, w.id, ?, ?, ?, ? FROM ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor")} w
-       LEFT JOIN ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_header")} pr ON pr.id = w.pr_id AND pr.car_id = w.car_id
-       LEFT JOIN sm_jobdesc_countdown cd ON cd.id = w.core_id AND cd.car_id = w.car_id
-       WHERE w.id = ? AND w.car_id = ? AND ${relation.panel} = ?`,
-      [id, params.url, params.mediaType, params.caption, params.employeeId, params.sourceId, params.unitId, params.panelId],
-    );
-    if (!result.affectedRows) throw new Error("PANEL_MEDIA_NOT_FOUND");
-    return { id: `VENDOR:${id}` };
+    const pool = this.poolFactory();
+    const current = async (database: Pick<Pool, "query">) => {
+      const actor = await new MySqlAuthContextRepository(() => database).findByEmployeeId(params.employeeId);
+      if (!actor || !actor.permissions.includes("VENDOR_VIEW") || !["VENDOR_CREATE", "VENDOR_UPDATE_STATUS", "VENDOR_RECEIVE"].some(permission => actor.permissions.includes(permission))) throw new Error("FORBIDDEN");
+      return actor;
+    };
+    const actor = await current(pool);
+    const context = await this.findVendorPanel(params.sourceId, actor.employeeId, actor.scope);
+    if (!context || context.unitId !== params.unitId || context.panelId !== params.panelId) throw new Error("PANEL_MEDIA_NOT_FOUND");
+    const request = { wovId: params.sourceId, unitId: params.unitId, panelId: params.panelId, url: params.url, caption: params.caption, mediaType: params.mediaType };
+    const identity = `wov-media:${documentHash({ ...request, actor: params.employeeId })}`;
+    return runBusinessTransaction(pool, this.env, { operationKey: identity, businessEventKey: identity, operationType: "vendor.media.create", actorId: params.employeeId, request }, async connection => {
+      const actor = await current(connection);
+      const values: unknown[] = [params.sourceId, params.unitId, params.panelId];
+      const allowed = scopeSql({ employeeId: actor.employeeId, scope: actor.scope }, values, true);
+      const [parents] = await connection.query<RowDataPacket[]>(`SELECT w.id FROM ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor")} w
+        LEFT JOIN ${qualifyTable(this.env.PURCHASE_DB_NAME, "pur_pr_header")} pr ON pr.id=w.pr_id AND pr.car_id=w.car_id
+        LEFT JOIN sm_jobdesc_countdown cd ON cd.id=w.core_id AND cd.car_id=w.car_id
+        LEFT JOIN sm_employee req ON req.employee_id=w.requested_by
+        WHERE w.id=? AND w.car_id=? AND (${relation.panel} <=> ?) AND ${allowed} FOR UPDATE`, values);
+      if (!parents.length) throw new Error("PANEL_MEDIA_NOT_FOUND");
+      const url = new URL(params.url);
+      if (url.protocol !== "https:" || url.username || url.password) throw new Error("INVALID_EXTERNAL_MEDIA_URL");
+      if (!["drive.google.com", "docs.google.com"].includes(url.hostname.toLowerCase())) await validateUploadTicketForPublicUrl({ employeeId: actor.employeeId, publicUrl: params.url });
+      const id = randomUUID();
+      await connection.execute(`INSERT INTO ${qualifyTable(this.env.PURCHASE_DB_NAME, "vnd_wo_vendor_media")}
+        (id,wov_id,media_url,media_type,caption,created_by) VALUES (?,?,?,?,?,?)`, [id, params.sourceId, params.url, params.mediaType, params.caption, actor.employeeId]);
+      return { id: `VENDOR:${id}` };
+    });
   }
 }

@@ -26,7 +26,8 @@ function currentLevel(): LogLevel {
   return process.env.NODE_ENV === "test" ? "error" : "info";
 }
 
-function sanitizeValue(value: unknown, depth: number): unknown {
+export function sanitizeValue(value: unknown, depth = 0, maxDepth = MAX_DEPTH): unknown {
+  if(typeof value==="string")return value.replace(/\bBearer\s+[^\s"',;]+/giu,"Bearer [redacted]").replace(/\bsession:[^\s"',;]+/gu,"[redacted]").replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/gu,"[redacted]");
   if (value === null || typeof value !== "object") {
     return value;
   }
@@ -34,22 +35,23 @@ function sanitizeValue(value: unknown, depth: number): unknown {
   if (value instanceof Error) {
     return {
       name: value.name,
-      message: value.message,
-      stack: value.stack,
+      message: sanitizeValue(value.message),
+      stack: sanitizeValue(value.stack),
     };
   }
 
-  if (depth >= MAX_DEPTH) {
+  if (value instanceof Date) return value.toISOString();
+  if (depth >= maxDepth) {
     return "[truncated]";
   }
 
   if (Array.isArray(value)) {
-    return value.map((item) => sanitizeValue(item, depth + 1));
+    return value.map((item) => sanitizeValue(item, depth + 1,maxDepth));
   }
 
   const sanitized: Record<string, unknown> = {};
   for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
-    sanitized[key] = SENSITIVE_KEY_PATTERN.test(key) ? REDACTED : sanitizeValue(nested, depth + 1);
+    sanitized[key] = SENSITIVE_KEY_PATTERN.test(key) ? REDACTED : sanitizeValue(nested, depth + 1,maxDepth);
   }
 
   return sanitized;

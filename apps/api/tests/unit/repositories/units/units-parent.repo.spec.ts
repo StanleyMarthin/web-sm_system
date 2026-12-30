@@ -3,20 +3,23 @@ import assert from "node:assert/strict";
 import { createUnitPanelRequestSchema, updateUnitPanelRequestSchema } from "@smsystem/contracts/unit-panel";
 import type { ApiEnv } from "@/config/env";
 import { UnitsRepository } from "../../../../src/repositories/units/units.repo";
+import { permissionCodes } from "@smsystem/permissions";
+import { registerAdditionalPartMaster } from "../../../../src/services/inventory/inventory-item-lifecycle.service";
 
 type Panel = { id: number; carId: string; name: string; section: string; category: string; parentId: number | null; qty?: number };
 const scope = { canViewAllUnits: true, canViewAssignedUnits: false, divisionIds: [], managedDivisionIds: [], unitIds: [] };
 const actor = { unitId: "UNIT-1", employeeId: "EMP-1", actorId: "EMP-1", scope };
-const env = { PURCHASE_DB_NAME: "sms_purchase", WAREHOUSE_DB_NAME: "sms_warehouse", CLIENT_DB_NAME: "sms_client" } as ApiEnv;
+const env = { CORE_DB_NAME: "sms_db", AUDIT_DB_NAME: "sms_log", PURCHASE_DB_NAME: "sms_purchase", WAREHOUSE_DB_NAME: "sms_warehouse", CLIENT_DB_NAME: "sms_client" } as ApiEnv;
 const initial: Panel[] = [
   { id: 1, carId: "UNIT-1", name: "Bumper", section: "Depan", category: "BODY", parentId: null },
   { id: 2, carId: "UNIT-1", name: "Bracket", section: "Depan", category: "BODY", parentId: 1 },
   { id: 3, carId: "OTHER-UNIT", name: "Foreign", section: "Depan", category: "BODY", parentId: null },
 ];
 
-function fixture(hasParent = true, insertFailure: "missing-id" | "other-column" | null = null) {
+function fixture(hasParent = true, insertFailure: "missing-id" | "other-column" | null = null, registration: { permissions?: string[]; failAt?: "audit" | "outbox" } = {}) {
   let panels = structuredClone(initial);
-  let backup: Panel[] = [];
+  let inventory = { items: [] as unknown[][], mappings: [] as unknown[][], audit: [] as unknown[][], outbox: [] as unknown[][] };
+  let backup = { panels: structuredClone(panels), inventory: structuredClone(inventory) };
   let commits = 0;
   let rollbacks = 0;
   const calls: Array<{ sql: string; params: unknown[] }> = [];
@@ -30,15 +33,20 @@ function fixture(hasParent = true, insertFailure: "missing-id" | "other-column" 
   });
   const pool = {
     getConnection: async () => pool,
-    beginTransaction: async () => { backup = structuredClone(panels); },
+    beginTransaction: async () => { backup = structuredClone({ panels, inventory }); },
     commit: async () => { commits++; },
-    rollback: async () => { panels = backup; rollbacks++; },
+    rollback: async () => { panels = backup.panels; inventory = backup.inventory; rollbacks++; },
     release: () => {},
     query: async (sql: string, params: unknown[] = []) => {
       calls.push({ sql, params });
       if (sql.includes("information_schema.columns")) return [[{ columnName: "qty" }, ...(hasParent ? [{ columnName: "parent_id" }] : [])]];
       if (sql.includes("WHERE ub.unitId")) return [[{ unitId: "UNIT-1", unitName: "Unit", vehicleYear: null }]];
       if (sql.includes("FROM cars WHERE id")) return [[{ id: params[0] }]];
+      if (sql.includes("FROM `sms_db`.`sm_employee` e")) {
+        expect(params).toEqual([actor.actorId]);
+        const permissions = registration.permissions ?? [permissionCodes.unitPanelManage];
+        return [(permissions.length ? permissions : [null]).map(permission => ({ employee_id: actor.actorId, role_id: 17, division_id: 12, division_code: "INT", role_name: "ketua_divisi", permission_code: permission }))];
+      }
       if (sql.includes("COALESCE(MAX(id), 0) + 1 AS nextId")) return [[{ nextId: Math.max(...panels.map((p) => p.id)) + 1 }]];
       if (sql.includes("SELECT COUNT(*) AS total")) {
         const [unit, section, name, category, parent, excluded] = params;
@@ -54,6 +62,16 @@ function fixture(hasParent = true, insertFailure: "missing-id" | "other-column" 
     execute: async (sql: string, params: unknown[] = []) => {
       calls.push({ sql, params });
       const map: Record<string, keyof Panel> = { id: "id", car_id: "carId", name_part: "name", panel_name: "section", component_name: "category", parent_id: "parentId", qty: "qty" };
+      if (sql.includes("INSERT INTO `sms_warehouse`.`wh_item_master`")) { inventory.items.push(params); return [{ affectedRows: 1 }]; }
+      if (sql.includes("INSERT INTO `sms_warehouse`.`wh_item_panel_mapping`")) { inventory.mappings.push(params); return [{ affectedRows: 1 }]; }
+      if (sql.includes("INSERT INTO `sms_log`.log_audit_trails")) {
+        if (registration.failAt === "audit") throw Error("SYNTHETIC_REGISTRATION_FAILURE");
+        inventory.audit.push(params); return [{ affectedRows: 1 }];
+      }
+      if (sql.includes("INSERT INTO `sms_db`.`sm_transaction_outbox`")) {
+        if (registration.failAt === "outbox") throw Error("SYNTHETIC_REGISTRATION_FAILURE");
+        inventory.outbox.push(params); return [{ affectedRows: 1 }];
+      }
       if (sql.includes("INSERT INTO master_panels")) {
         const columns = sql.split("(")[1]!.split(")")[0]!.split(",").map((c) => c.trim());
         expect((sql.match(/\?/g) ?? []).length).toBe(params.length);
@@ -83,13 +101,53 @@ function fixture(hasParent = true, insertFailure: "missing-id" | "other-column" 
       throw new Error(`Unexpected mutation: ${sql}`);
     },
   };
-  return { repository: new UnitsRepository(() => pool as never, env), calls, get panels() { return panels; }, get commits() { return commits; }, get rollbacks() { return rollbacks; } };
+  return { repository: new UnitsRepository(() => pool as never, env), connection: pool, calls, get panels() { return panels; }, get inventory() { return inventory; }, get commits() { return commits; }, get rollbacks() { return rollbacks; } };
 }
 
 const create = (name: string, parentId: number | null = null) => createUnitPanelRequestSchema.parse({ name, parentId, section: "Depan", category: "BODY" });
 const update = (extra: object = {}) => updateUnitPanelRequestSchema.parse({ name: "Bracket", section: "Depan", category: "BODY", ...extra });
 
 describe("master panel parent relation", () => {
+  it("Countdown create permission does not grant catalog item management", async () => {
+    const f = fixture(true, null, { permissions: [permissionCodes.countdownCreate] });
+    await assert.rejects(registerAdditionalPartMaster(f.connection as never, env, { actorId: actor.actorId, unitId: actor.unitId, name: "Catalog item", partNumber: null, additionalItemId: 7 }), /FORBIDDEN/);
+    expect(f.inventory.items.length).toBe(0);
+  });
+  it("Countdown creators register child parts with identity, audit and outbox without posting stock", async () => {
+    const f = fixture(true, null, { permissions: [permissionCodes.countdownCreate] });
+    const child = await f.repository.createUnitPanel({ ...actor, input: { ...create("New child", 1), partNumber: "PN-CHILD" } });
+    expect(f.inventory.items.length).toBe(1);
+    expect(f.inventory.items[0]?.slice(1)).toEqual(["New child", "PN-CHILD", actor.actorId]);
+    expect(f.inventory.mappings[0]?.slice(1)).toEqual([f.inventory.items[0]?.[0], child.id]);
+    expect(f.inventory.audit.length).toBe(1); expect(f.inventory.outbox.length).toBe(1);
+    expect(f.calls.some(call => /INSERT INTO.*wh_inventory_(balances|movements)/u.test(call.sql))).toBe(false);
+    expect(f.commits).toBe(1);
+  });
+
+  for (const grant of [permissionCodes.unitCatalogSurvey, permissionCodes.unitCatalogManage]) {
+    it(`survey creator ${grant} registers a child as provisional without stock movements`, async () => {
+      const f = fixture(true, null, { permissions: [grant] });
+      const child = await f.repository.createUnitPanel({ ...actor, input: create("Survey child",1) });
+      expect(child.parentId).toBe(1);expect(f.inventory.items.length).toBe(1);
+      expect(f.inventory.audit.length).toBe(1);expect(f.inventory.outbox.length).toBe(1);
+      expect(f.calls.some(call => /INSERT INTO.*wh_inventory_(balances|movements)/u.test(call.sql))).toBe(false);
+    });
+  }
+
+  it("rejects child registration without an existing creator grant and rolls back the panel", async () => {
+    const f = fixture(true, null, { permissions: [] });
+    await assert.rejects(f.repository.createUnitPanel({ ...actor, input: create("Denied child", 1) }), /FORBIDDEN/);
+    expect(f.panels).toEqual(initial); expect(f.inventory.items.length).toBe(0); expect(f.commits).toBe(0); expect(f.rollbacks).toBe(1);
+  });
+
+  it("rolls back panel, provisional item and mapping when registration audit or outbox fails", async () => {
+    for (const failAt of ["audit", "outbox"] as const) {
+      const f = fixture(true, null, { failAt });
+      await assert.rejects(f.repository.createUnitPanel({ ...actor, input: create("Failed child", 1) }), /SYNTHETIC_REGISTRATION_FAILURE/);
+      expect(f.panels).toEqual(initial); expect(f.inventory).toEqual({ items: [], mappings: [], audit: [], outbox: [] });
+      expect(f.commits).toBe(0); expect(f.rollbacks).toBe(1);
+    }
+  });
   it("returns child and grandchild under the exact stored parent", async () => {
     const f = fixture();
     f.panels.push({ id: 4, carId: "UNIT-1", name: "Bolt", section: "Depan", category: "BODY", parentId: 2 });

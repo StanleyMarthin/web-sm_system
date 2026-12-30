@@ -11,7 +11,7 @@ import { fetchPanelMedia, savePanelMedia, type PanelMediaScope } from "@/shared/
 import { fmtDateTime } from "@/shared/format/humanize";
 
 const sourceLabels: Record<PanelMediaSource, string> = {
-  INITIAL: "Pendataan", JOBDESC: "Pengerjaan", VENDOR: "Vendor", SPF: "SPF",
+  CATALOG: "Catalog", INITIAL: "Pendataan", JOBDESC: "Pengerjaan", VENDOR: "Vendor", SPF: "SPF",
 };
 const buttonClass = "inline-flex min-h-11 items-center justify-center gap-2 border border-border px-3 text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-40";
 
@@ -65,7 +65,7 @@ export function PanelMediaGallery(props: (PanelMediaScope & { panelName?: string
       setFilter(destination.source);
       setMessage(`Dokumentasi ditambahkan ke ${sourceLabels[destination.source].toLowerCase()} yang dipilih.`);
       try {
-        const scope = vendorId ? { vendorId } : { unitId: data.unitId, panelId: data.panelId };
+        const scope = vendorId ? { vendorId } : { unitId: data.unitId, panelId: data.panelId! };
         setData(await fetchPanelMedia(scope));
       } catch {
         setError("Dokumentasi tersimpan, tetapi daftar belum diperbarui. Klik muat ulang.");
@@ -146,7 +146,7 @@ export function PanelMediaGallery(props: (PanelMediaScope & { panelName?: string
           {!vendorId && <div className="flex flex-wrap gap-2" aria-label="Sumber dokumentasi">
             <button type="button" aria-pressed={filter === "ALL"} onClick={() => setFilter("ALL")}
               className={`${buttonClass} ${filter === "ALL" ? "border-primary/40 text-app-accent-ink" : ""}`}>Semua ({media.length})</button>
-            {(Object.keys(sourceLabels) as PanelMediaSource[]).map((source) => (
+            {(Object.keys(sourceLabels) as PanelMediaSource[]).filter(source => media.some(photo => photo.source === source)).map((source) => (
               <button key={source} type="button" aria-pressed={filter === source} onClick={() => setFilter(source)}
                 className={`${buttonClass} ${filter === source ? "border-primary/40 text-app-accent-ink" : ""}`}>
                 {sourceLabels[source]} ({media.filter((photo) => photo.source === source).length})

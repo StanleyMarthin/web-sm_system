@@ -1,4 +1,5 @@
 "use client";
+import { useCommandIntent } from "@/shared/hooks/use-command-intent";
 
 import type { WoLinkedCountdown, WoRecord } from "@smsystem/contracts/wo";
 import { ArrowLeft, CheckCheck, Link2, XCircle } from "lucide-react";
@@ -46,6 +47,7 @@ export function WoDetailShell({
   canReject,
 }: WoDetailShellProps) {
   const router = useRouter();
+  const doneIntent = useCommandIntent();
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isPendingAction, setIsPendingAction] = useState(false);
@@ -195,7 +197,10 @@ export function WoDetailShell({
                 disabled={isPendingAction}
                 onClick={() => {
                   void runMutation(
-                    () => markWoDone(ticket.woId),
+                    () => {
+                      if (!ticket.documentVersion) throw new Error("Versi WO belum tersedia. Muat ulang sebelum menyelesaikan pekerjaan.");
+                      return markWoDone(ticket.woId, { operationKey: doneIntent.key({ id: ticket.woId, version: ticket.documentVersion }), expectedDocumentVersion: ticket.documentVersion });
+                    },
                     "WO berhasil ditandai selesai.",
                   );
                 }}

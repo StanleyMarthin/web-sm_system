@@ -1,4 +1,17 @@
+import { handleUnitPanelFindingsRoute } from "@/routes/units/units.routes";
 import { handleHealthRequest, type HealthDependencies } from "@/health/service";
+import { getApiEnv } from "@/config/env";
+import { MySqlWoRepository } from "@/repositories/wo/wo.repo";
+import { ApprovalCoordinator } from "@/services/approval/approval.service";
+import { DefaultInventoryService, type InventoryService } from "@/services/inventory/inventory.service";
+import { PurchaseService } from "@/services/purchase/purchase.service";
+import { createPurchaseApprovalAdapters } from "@/services/purchase/purchase-approval";
+import { handleInventoryRoute } from "@/routes/inventory/inventory.routes";
+import { handlePurchaseRoute } from "@/routes/purchase/purchase.routes";
+import { handleApprovalRoute } from "@/routes/approval/approval.routes";
+import { handleNativeCompatibilityRoute } from "@/routes/native/native.routes";
+import { handleNativeAuthRoute } from "@/routes/native/native-auth.routes";
+import { handleNativeQcRoute } from "@/routes/native/native-qc.routes";
 import { runWithRequestContext } from "@/observability/context";
 import { logger } from "@/observability/logger";
 import { MySqlAuthContextRepository } from "@/repositories/auth-context/auth-context.repo";
@@ -19,7 +32,7 @@ import {
   handleDashboardBootstrapRoute,
   handleDashboardSummaryRoute,
 } from "@/routes/dashboard/dashboard.routes";
-import { preflightResponse, withCors, withSecurityHeaders } from "@/http/response";
+import { preflightResponse, withCors, withSecurityHeaders, withOperationalDisplay } from "@/http/response";
 import {
   handleUsersCreateRoute,
   handleUsersDeactivateRoute,
@@ -74,7 +87,7 @@ import {
   handleUnitReferencesRoute,
 } from "@/routes/units/units.routes";
 import { DefaultUnitsService, type UnitsService } from "@/services/units/units.service";
-import { handlePanelMediaRoute, handlePanelMediaUploadRoute, handleVendorMediaRoute } from "@/routes/units/panel-media.routes";
+import { handlePanelMediaRoute, handlePanelMediaUploadRoute, handleVendorMediaRoute, handleVendorMediaUploadRoute } from "@/routes/units/panel-media.routes";
 import { DefaultPanelMediaService, type PanelMediaService } from "@/services/units/panel-media.service";
 import {
   handleCatalogComponentPanelsRoute,
@@ -96,6 +109,7 @@ import {
   handleUnitCatalogPromoteRoute,
   handleUnitCatalogRoute,
   handleUnitCatalogSearchRoute,
+  handleUnitCatalogSurveysRoute,
   handleUnitCatalogSurveyConfirmRoute,
   handleUnitCatalogSurveyRoute,
   handleUnitCatalogUploadTicketRoute,
@@ -103,6 +117,7 @@ import {
 import { UnitCatalogService } from "@/services/units/unit-catalog.service";
 import {
   handleCountdownCreateRoute,
+  handleCountdownBatchCreateRoute,
   handleCountdownDeleteRoute,
   handleCountdownDetailRoute,
   handleCountdownDownloadRoute,
@@ -110,6 +125,8 @@ import {
   handleCountdownListRoute,
   handleCountdownRevisionApprovalRoute,
   handleCountdownRevisionRequestRoute,
+  handleCountdownTargetReductionRoute,
+  handleCountdownTargetReductionContextRoute,
   handleCountdownTemplateRoute,
   handleCountdownUpdateRoute,
 } from "@/routes/countdown/countdown.routes";
@@ -125,10 +142,6 @@ import {
   handleJobPlanTodayRoute,
 } from "@/routes/job-plan/job-plan.routes";
 import { handleJobPlanRuntimeProxyRoute } from "@/routes/job-plan/job-plan-runtime.routes";
-import {
-  handleWorkflowLayoutGetRoute,
-  handleWorkflowLayoutSaveRoute,
-} from "@/routes/workflow-layout/workflow-layout.routes";
 import {
   DefaultCountdownService,
   type CountdownService,
@@ -349,6 +362,8 @@ import {
   handleWarehouseStockOpnameRoute,
   handleWarehouseStoreRoute,
   handleWarehouseStorageLocationsRoute,
+  handleWarehouseMastersRoute,
+  handleWarehouseMasterSaveRoute,
   handleWarehouseTransactionsRoute,
 } from "@/routes/warehouse/warehouse.routes";
 import {
@@ -404,6 +419,9 @@ function jsonResponse(body: Record<string, string>, status: number): Response {
 
 export interface AppDependencies extends HealthDependencies {
   authService?: AuthService;
+  inventoryService?: InventoryService;
+  purchaseService?: PurchaseService;
+  approvalCoordinator?: ApprovalCoordinator;
   usersService?: UsersService;
   rolesService?: RolesService;
   unitsService?: UnitsService;
@@ -480,6 +498,10 @@ function matchRoute(
 }
 
 export function createApiFetchHandler(dependencies: AppDependencies = {}) {
+  const getApprovalCoordinator = () => dependencies.approvalCoordinator ?? new ApprovalCoordinator({
+    ...createPurchaseApprovalAdapters(getApiEnv()), ...new DefaultInventoryService().approvalAdapters(),
+    WO: new MySqlWoRepository().getApprovalAdapter(),
+  });
   const createSessionSynchronizer = () => new DefaultSessionSynchronizer(
     new HttpSmLoginAdapter(),
     new MySqlAuthContextRepository(),
@@ -546,6 +568,20 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     dependencies.galleryService ?? new DefaultGalleryService();
 
   const routes: AppRoute[] = [
+    { method: "GET", pattern: /^\/api\/inventory(?:\/.*)?$/, handler: request => handleInventoryRoute(request, getAuthService(), dependencies.inventoryService, getApprovalCoordinator) },
+    { method: "POST", pattern: /^\/api\/inventory(?:\/.*)?$/, handler: request => handleInventoryRoute(request, getAuthService(), dependencies.inventoryService, getApprovalCoordinator) },
+    { method: "GET", pattern: "/api/purchase", handler: request => handlePurchaseRoute(request, getAuthService(), dependencies.purchaseService) },
+    { method: "GET", pattern: "/api/purchase/reports", handler: request => handlePurchaseRoute(request, getAuthService(), dependencies.purchaseService) },
+    { method: "GET", pattern: "/api/purchase/references", handler: request => handlePurchaseRoute(request, getAuthService(), dependencies.purchaseService) },
+    { method: "GET", pattern: "/api/purchase/detail", handler: request => handlePurchaseRoute(request, getAuthService(), dependencies.purchaseService) },
+    { method: "POST", pattern: "/api/purchase/commands", handler: request => handlePurchaseRoute(request, getAuthService(), dependencies.purchaseService) },
+    { method: "GET", pattern: /^\/api\/approval\/(?:runs\/[^/]+|status)$/, handler: request => handleApprovalRoute(request, getAuthService(), getApprovalCoordinator) },
+    { method: "POST", pattern: /^\/api\/approval\/runs\/(?:start|[^/]+\/decisions)$/, handler: request => handleApprovalRoute(request, getAuthService(), getApprovalCoordinator) },
+    ...["/auth/login", "/auth/refresh", "/auth/logout"].map(pattern => ({ method: "POST", pattern, handler: (request: Request) => handleNativeAuthRoute(request, getAuthService()) })),
+    ...["GET", "POST"].map(method => ({ method, pattern: /^\/sm\/qc(?:\/.*)?$/, handler: (request: Request) => handleNativeQcRoute(request, getAuthService()) })),
+    ...["GET", "POST", "PUT", "DELETE"].map(method => ({ method, pattern: /^\/sm\/(?:wo|pr|wov|warehouse)(?:\/.*)?$/, handler: async (request: Request) =>
+      await handleNativeCompatibilityRoute(request, getAuthService(), { approvalCoordinator: getApprovalCoordinator, countdownService: getCountdownService, inventoryService: () => dependencies.inventoryService ?? new DefaultInventoryService(), get woService() { return getWoService(); }, get prService() { return getPrService(); }, get vendorService() { return getVendorService(); }, get warehouseService() { return getWarehouseService(); } })
+        ?? jsonResponse({ message: "Not Found" }, 404) })),
     // Session and profile
     { method: "POST", pattern: "/api/auth/login", handler: (request) => handleLoginRoute(request, getAuthService()) },
     { method: "POST", pattern: "/api/auth/logout", handler: (request) => handleLogoutRoute(request, getAuthService()) },
@@ -605,9 +641,12 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     // Countdown
     { method: "GET", pattern: "/api/countdown", handler: (request) => handleCountdownListRoute(request, getAuthService(), getCountdownService()) },
     { method: "GET", pattern: "/api/countdown/download", handler: (request) => handleCountdownDownloadRoute(request, getAuthService(), getCountdownService()) },
+    { method: "GET", pattern: /^\/api\/countdown\/([^/]+)\/target-reduction$/, handler: (request, match) => handleCountdownTargetReductionContextRoute(request, match![1], getAuthService(), getCountdownService()) },
+    { method: "POST", pattern: /^\/api\/countdown\/([^/]+)\/target-reduction$/, handler: (request, match) => handleCountdownTargetReductionRoute(request, match![1], getAuthService(), getCountdownService()) },
     { method: "POST", pattern: /^\/api\/countdown\/([^/]+)\/revision$/, handler: (request, match) => handleCountdownRevisionRequestRoute(request, match![1], getAuthService(), getCountdownService()) },
     { method: "PUT", pattern: /^\/api\/countdown\/([^/]+)\/revision\/approval$/, handler: (request, match) => handleCountdownRevisionApprovalRoute(request, match![1], getAuthService(), getCountdownService()) },
     { method: "POST", pattern: "/api/countdown", handler: (request) => handleCountdownCreateRoute(request, getAuthService(), getCountdownService()) },
+    { method: "POST", pattern: "/api/countdown/batch", handler: (request) => handleCountdownBatchCreateRoute(request, getAuthService(), getCountdownService()) },
 
     // Job Plan
     { method: "GET", pattern: "/api/job-plan", handler: (request) => handleJobPlanListRoute(request, getAuthService(), getJobPlanService()) },
@@ -669,8 +708,6 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
 
     // Job Plan exports and drafts
     { method: "GET", pattern: "/api/job-plan/export", handler: (request) => handleJobPlanExportRoute(request, getAuthService(), getJobPlanService()) },
-    { method: "GET", pattern: /^\/api\/units\/([^/]+)\/workflow-layout\/([^/]+)$/, handler: (request, match) => handleWorkflowLayoutGetRoute(request, decodeURIComponent(match![1]), decodeURIComponent(match![2]), getAuthService()) },
-    { method: "PUT", pattern: /^\/api\/units\/([^/]+)\/workflow-layout\/([^/]+)$/, handler: (request, match) => handleWorkflowLayoutSaveRoute(request, decodeURIComponent(match![1]), decodeURIComponent(match![2]), getAuthService()) },
     { method: "GET", pattern: "/api/job-plan/today", handler: (request) => handleJobPlanTodayRoute(request, getAuthService(), getJobPlanService()) },
     { method: "GET", pattern: "/api/job-plan/my-division", handler: (request) => handleJobPlanMyDivisionRoute(request, getAuthService(), getJobPlanService()) },
     { method: "GET", pattern: "/api/job-plan/pic-load", handler: (request) => handleJobPlanPicLoadRoute(request, getAuthService(), getJobPlanService()) },
@@ -717,6 +754,8 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     { method: "DELETE", pattern: /^\/api\/warehouse\/items\/([^/]+)$/u, handler: (request, match) => handleWarehouseItemDeleteRoute(request, decodeURIComponent(match![1]), getAuthService(), getWarehouseService()) },
     { method: "GET", pattern: "/api/warehouse/material-usage", handler: (request) => handleWarehouseMaterialUsageRoute(request, getAuthService(), getWarehouseService()) },
     { method: "GET", pattern: "/api/warehouse/storage-locations", handler: (request) => handleWarehouseStorageLocationsRoute(request, getAuthService(), getWarehouseService()) },
+    { method: "GET", pattern: "/api/warehouse/warehouses", handler: (request) => handleWarehouseMastersRoute(request, getAuthService(), getWarehouseService()) },
+    { method: "POST", pattern: "/api/warehouse/warehouses", handler: (request) => handleWarehouseMasterSaveRoute(request, getAuthService(), getWarehouseService()) },
     { method: "GET", pattern: "/api/warehouse/opname", handler: (request) => handleWarehouseStockOpnameRoute(request, getAuthService(), getWarehouseService()) },
     { method: "GET", pattern: "/api/warehouse/adjustments", handler: (request) => handleWarehouseStockAdjustmentRoute(request, getAuthService(), getWarehouseService()) },
 
@@ -890,12 +929,15 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     { method: "POST", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)\/media$/, handler: (request, match) => handlePanelMediaRoute(request, match![1], Number(match![2]), getAuthService(), getPanelMediaService()) },
     { method: "POST", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)\/media\/upload$/, handler: (request, match) => handlePanelMediaUploadRoute(request, match![1], Number(match![2]), getAuthService(), getPanelMediaService()) },
     { method: "GET", pattern: /^\/api\/vendor\/([^/]+)\/media$/, handler: (request, match) => handleVendorMediaRoute(request, match![1], getAuthService(), getPanelMediaService()) },
+    { method: "POST", pattern: /^\/api\/vendor\/([^/]+)\/media$/, handler: (request, match) => handleVendorMediaRoute(request, match![1], getAuthService(), getPanelMediaService()) },
+    { method: "POST", pattern: /^\/api\/vendor\/([^/]+)\/media\/upload$/, handler: (request, match) => handleVendorMediaUploadRoute(request, match![1], getAuthService(), getPanelMediaService()) },
     { method: "GET", pattern: "/api/catalog/components", handler: (request) => handleCatalogComponentsRoute(request, getAuthService(), getUnitCatalogService()) },
     { method: "GET", pattern: /^\/api\/catalog\/components\/(\d+)\/panels$/, handler: (request, match) => handleCatalogComponentPanelsRoute(request, Number.parseInt(match![1], 10), getAuthService(), getUnitCatalogService()) },
     { method: "PUT", pattern: /^\/api\/catalog\/components\/(\d+)\/panels\/batch$/, handler: (request, match) => handleCatalogComponentPanelsBatchRoute(request, Number.parseInt(match![1], 10), getAuthService(), getUnitCatalogService()) },
     { method: "GET", pattern: /^\/api\/units\/([^/]+)\/catalog$/, handler: (request, match) => handleUnitCatalogRoute(request, match![1], getAuthService(), getUnitCatalogService()) },
     { method: "POST", pattern: /^\/api\/units\/([^/]+)\/catalog$/, handler: (request, match) => handleUnitCatalogRoute(request, match![1], getAuthService(), getUnitCatalogService()) },
     { method: "GET", pattern: /^\/api\/units\/([^/]+)\/catalog\/search$/, handler: (request, match) => handleUnitCatalogSearchRoute(request, match![1], getAuthService(), getUnitCatalogService()) },
+    { method: "GET", pattern: /^\/api\/units\/([^/]+)\/catalog\/surveys$/, handler: (request, match) => handleUnitCatalogSurveysRoute(request, match![1], getAuthService(), getUnitCatalogService()) },
     { method: "POST", pattern: /^\/api\/units\/([^/]+)\/catalog\/panel-images\/upload$/, handler: (request, match) => handleUnitCatalogPanelImageUploadRoute(request, match![1], getAuthService()) },
     { method: "GET", pattern: /^\/api\/units\/([^/]+)\/catalog\/upload-ticket$/, handler: (request, match) => handleUnitCatalogUploadTicketRoute(request, match![1], getAuthService()) },
     { method: "POST", pattern: /^\/api\/units\/([^/]+)\/catalog\/additional$/, handler: (request, match) => handleUnitCatalogAdditionalRoute(request, match![1], getAuthService(), getUnitCatalogService()) },
@@ -918,8 +960,11 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     { method: "GET", pattern: /^\/api\/units\/([^/]+)\/master-panels$/, handler: (request, match) => handleUnitPanelsRoute(request, match![1], getAuthService(), getUnitsService()) },
     { method: "POST", pattern: /^\/api\/units\/([^/]+)\/master-panels$/, handler: (request, match) => handleUnitPanelsRoute(request, match![1], getAuthService(), getUnitsService()) },
     { method: "PUT", pattern: /^\/api\/units\/([^/]+)\/master-panels\/category$/, handler: (request, match) => handleUnitPanelCategoryRoute(request, match![1], getAuthService(), getUnitsService()) },
+    { method: "GET", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)\/findings$/, handler: (request, match) => handleUnitPanelFindingsRoute(request, match![1], Number.parseInt(match![2], 10), getAuthService(), getUnitsService()) },
+    { method: "POST", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)\/findings$/, handler: (request, match) => handleUnitPanelFindingsRoute(request, match![1], Number.parseInt(match![2], 10), getAuthService(), getUnitsService()) },
     { method: "GET", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)$/, handler: (request, match) => handleUnitPanelDetailRoute(request, match![1], Number.parseInt(match![2], 10), getAuthService(), getUnitsService()) },
     { method: "PUT", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)$/, handler: (request, match) => handleUnitPanelDetailRoute(request, match![1], Number.parseInt(match![2], 10), getAuthService(), getUnitsService()) },
+    { method: "PATCH", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)$/, handler: (request, match) => handleUnitPanelDetailRoute(request, match![1], Number.parseInt(match![2], 10), getAuthService(), getUnitsService()) },
     { method: "DELETE", pattern: /^\/api\/units\/([^/]+)\/master-panels\/(\d+)$/, handler: (request, match) => handleUnitPanelDetailRoute(request, match![1], Number.parseInt(match![2], 10), getAuthService(), getUnitsService()) },
     { method: "GET", pattern: /^\/api\/units\/([^/]+)$/, handler: (request, match) => handleUnitDetailRoute(request, match![1], getAuthService(), getUnitsService()) },
     { method: "PUT", pattern: /^\/api\/units\/([^/]+)$/, handler: (request, match) => handleUnitDetailRoute(request, match![1], getAuthService(), getUnitsService()) },
@@ -935,7 +980,8 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
     const path = requestPath(request);
 
     return await runWithRequestContext({ requestId }, async () => {
-      const respond = (response: Response): Response => {
+      const respond = async (rawResponse: Response): Promise<Response> => {
+        const response = await withOperationalDisplay(request, rawResponse);
         response.headers.set("x-request-id", requestId);
         logger.info("request completed", {
           method: request.method,
@@ -950,11 +996,11 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
         const url = new URL(request.url);
 
         if (request.method === "OPTIONS") {
-          return respond(preflightResponse(request));
+          return await respond(preflightResponse(request));
         }
 
         if (request.method === "GET" && url.pathname === "/health") {
-          return respond(await handleHealthRequest(dependencies));
+          return await respond(await handleHealthRequest(dependencies));
         }
 
         let matchedRoute: { route: AppRoute; match: RegExpMatchArray | null } | null = null;
@@ -971,27 +1017,27 @@ export function createApiFetchHandler(dependencies: AppDependencies = {}) {
         }
 
         if (!matchedRoute) {
-          return respond(jsonResponse({ message: "Not Found" }, 404));
+          return await respond(jsonResponse({ message: "Not Found" }, 404));
         }
 
         const rateLimitResponse = await enforceSecurityRateLimit(request, getAuthService());
         if (rateLimitResponse) {
-          return respond(rateLimitResponse);
+          return await respond(rateLimitResponse);
         }
 
         const csrfResponse = await enforceCsrfProtection(request, getAuthService());
         if (csrfResponse) {
-          return respond(csrfResponse);
+          return await respond(csrfResponse);
         }
 
-        return respond(await matchedRoute.route.handler(request, matchedRoute.match));
+        return await respond(await matchedRoute.route.handler(request, matchedRoute.match));
       } catch (error) {
         logger.error("unhandled request error", {
           method: request.method,
           path,
           error,
         });
-        return respond(internalErrorResponse(request, requestId));
+        return await respond(internalErrorResponse(request, requestId));
       }
     });
   };

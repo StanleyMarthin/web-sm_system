@@ -141,7 +141,7 @@ describe("dashboard summary route", () => {
     const body = await response.json();
     expect(body.data.kpis.activeUnits).toBe(12);
     expect(body.data.pendingActions.total).toBe(3);
-    expect(body.data.headline.title).toBe("Ringkasan kerja hari ini");
+    expect(body.data.headline.title).toBe("RINGKASAN KERJA HARI INI");
   });
 
   test("blocks dashboard summary when dashboard permission is missing", async () => {

@@ -30,6 +30,8 @@ import type {
   WarehouseStockOpnameMutationResult,
   WarehouseStockOpnameRecord,
   WarehouseStorageLocationRecord,
+  WarehouseMasterRecord,
+  SaveWarehouseMaster,
   UpdateWarehouseItem,
   UpdateWarehouseStorageLocation,
   WarehouseTransactionQuery,
@@ -38,9 +40,11 @@ import type {
   UpdateWarehouseStockCard,
 } from "@smsystem/contracts/warehouse";
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
-import { getApiEnv } from "@/config/env";
+import { getApiEnv, type ApiEnv } from "@/config/env";
 import { qualifyTable } from "@/db/identifier";
 import { getMySqlPool } from "@/db/mysql";
+import {lockActiveBaseUom} from "@/services/inventory/inventory-catalog.service";
+import {runBusinessTransaction,type TransactionEnv} from "@/services/transactions/business-transaction";
 
 interface ScopeParams {
   employeeId: string;
@@ -164,6 +168,9 @@ interface ItemRow extends RowDataPacket {
   usageCount: number | null;
   lastUsedAt: string | null;
   updatedAt: string | null;
+  partNumber?:string|null;trackingPolicy?:"QUANTITY"|"INDIVIDUAL"|"CONTAINER";qcRequired?:number;returnRequired?:number;
+  brandName?:string|null;specification?:string|null;
+  verificationStatus?:"PROVISIONAL"|"VERIFIED"|"REDIRECTED";canonicalItemId?:string|null;canonicalItemName?:string|null;verifiedBy?:string|null;verifiedAt?:string|null;documentVersion?:number;
 }
 
 interface MaterialUsageRow extends RowDataPacket {
@@ -188,6 +195,9 @@ interface MaterialUsageRow extends RowDataPacket {
 
 interface StorageLocationRow extends RowDataPacket {
   storageLocationId: number;
+  warehouseId?: number | null;
+  warehouseCode?: string | null;
+  warehouseName?: string | null;
   locationType: WarehouseStorageLocationRecord["locationType"];
   zone: string | null;
   rack: string | null;
@@ -490,6 +500,9 @@ function mapWarehouseRequestStockCardRow(
 function mapItemRow(row: ItemRow): WarehouseItemRecord {
   return {
     itemId: row.itemId,
+    brandName:row.brandName??null,specification:row.specification??null,
+    partNumber:row.partNumber??null,trackingPolicy:row.trackingPolicy??"QUANTITY",qcRequired:Boolean(row.qcRequired),returnRequired:Boolean(row.returnRequired),
+    verificationStatus:row.verificationStatus??"PROVISIONAL",canonicalItemId:row.canonicalItemId??null,canonicalItemName:row.canonicalItemName??null,verifiedBy:row.verifiedBy??null,verifiedAt:row.verifiedAt??null,documentVersion:Number(row.documentVersion??1),
     itemCode: row.itemCode,
     itemName: row.itemName,
     itemCategory: row.itemCategory,
@@ -497,7 +510,7 @@ function mapItemRow(row: ItemRow): WarehouseItemRecord {
     description: row.description,
     isActive: toBoolean(row.isActive),
     aliasCount: toInteger(row.aliasCount),
-    latestPrice: row.latestPrice === null ? null : Number(row.latestPrice),
+    latestPrice: null,
     latestVendorName: row.latestVendorName,
     usageCount: toInteger(row.usageCount),
     lastUsedAt: row.lastUsedAt,
@@ -519,9 +532,10 @@ function mapMaterialUsageRow(row: MaterialUsageRow): WarehouseMaterialUsageRecor
     itemName: row.itemName,
     itemCategory: row.itemCategory,
     qty: toNumber(row.qty),
+    quantityExact:String(row.qty??"0"),
     uom: row.uom ?? "-",
-    pricePerUnit: row.pricePerUnit === null ? null : Number(row.pricePerUnit),
-    totalPrice: row.totalPrice === null ? null : Number(row.totalPrice),
+    pricePerUnit: null,
+    totalPrice: null,
     usageDate: row.usageDate,
     notes: row.notes,
   };
@@ -530,6 +544,9 @@ function mapMaterialUsageRow(row: MaterialUsageRow): WarehouseMaterialUsageRecor
 function mapStorageLocationRow(row: StorageLocationRow): WarehouseStorageLocationRecord {
   return {
     storageLocationId: row.storageLocationId,
+    warehouseId: row.warehouseId ?? null,
+    warehouseCode: row.warehouseCode ?? null,
+    warehouseName: row.warehouseName ?? null,
     locationType: row.locationType,
     zone: row.zone,
     rack: row.rack,
@@ -538,6 +555,10 @@ function mapStorageLocationRow(row: StorageLocationRow): WarehouseStorageLocatio
     isActive: toBoolean(row.isActive),
     itemCount: toInteger(row.itemCount),
   };
+}
+
+function mapWarehouseMaster(row:RowDataPacket):WarehouseMasterRecord{
+  return {warehouseId:Number(row.warehouseId),warehouseCode:String(row.warehouseCode),warehouseName:String(row.warehouseName),warehouseType:String(row.warehouseType),isActive:toBoolean(row.isActive),locationCount:toInteger(row.locationCount)};
 }
 
 function mapDashboardLateUserRow(
@@ -674,6 +695,8 @@ function buildOptionRows(values: readonly string[]) {
 }
 
 export interface WarehouseRepository {
+  listWarehouses?(params:GridListParams):Promise<{rows:WarehouseMasterRecord[];total:number}>;
+  saveWarehouse?(input:SaveWarehouseMaster,actorId:string):Promise<WarehouseMasterRecord>;
   getDashboard(params: ScopeParams): Promise<{
     summary: WarehouseDashboardSummary;
     lateUsers: WarehouseDashboardLateUserRecord[];
@@ -751,6 +774,7 @@ export interface WarehouseRepository {
   listStorageLocations(params: GridListParams): Promise<{
     rows: WarehouseStorageLocationRecord[];
     total: number;
+    references?: { warehouses: Array<{ value: string; label: string }> };
   }>;
   listStockOpnames(params: GridListParams): Promise<{
     rows: WarehouseStockOpnameRecord[];
@@ -834,12 +858,15 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
   private readonly pool: Pool;
   private readonly warehouseDb: string;
   private readonly coreDb: string;
+  private readonly purchaseDb: string;
+  private readonly transactionEnv:TransactionEnv;
 
-  constructor() {
-    const env = getApiEnv();
-    this.pool = getMySqlPool(env);
+  constructor(pool?:Pool,env:ApiEnv=getApiEnv()) {
+    this.pool = pool??getMySqlPool(env);
     this.warehouseDb = env.WAREHOUSE_DB_NAME;
     this.coreDb = env.CORE_DB_NAME;
+    this.purchaseDb=env.PURCHASE_DB_NAME;
+    this.transactionEnv={CORE_DB_NAME:env.CORE_DB_NAME,AUDIT_DB_NAME:env.AUDIT_DB_NAME};
   }
 
   private get tables() {
@@ -1600,8 +1627,8 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
           COALESCE(c.unit_name, jc.car_id) AS unitName,
           jc.division_id AS divisionId,
           d.name AS divisionName,
-          COALESCE(mp.panel_name, mp.name_part, jc.section_name) AS panelName,
-          COALESCE(mjt.job_name, p.jobdescription, jc.section_name) AS jobName,
+          COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
+          COALESCE(mjt.job_name, p.jobdescription, jc.work_description) AS jobName,
           DATE_FORMAT(p.task_date, '%Y-%m-%d') AS taskDate,
           p.is_overtime AS isOvertime
         FROM sm_jobdesc_plan p
@@ -1611,7 +1638,7 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
         LEFT JOIN master_panels mp ON mp.id = jc.panel_id
         LEFT JOIN master_job_types mjt ON mjt.id = jc.job_type_id
         WHERE ${conditions.join(" AND ")}
-        ORDER BY COALESCE(c.unit_name, jc.car_id) ASC, COALESCE(mp.panel_name, mp.name_part, jc.section_name) ASC, COALESCE(mjt.job_name, p.jobdescription, jc.section_name) ASC
+        ORDER BY COALESCE(c.unit_name, jc.car_id) ASC, COALESCE(mp.panel_name, mp.name_part, jc.work_description) ASC, COALESCE(mjt.job_name, p.jobdescription, jc.work_description) ASC
         LIMIT 200
       `,
       queryParams,
@@ -1687,8 +1714,8 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
           COALESCE(c.unit_name, jc.car_id) AS unitName,
           jc.division_id AS divisionId,
           d.name AS divisionName,
-          COALESCE(mp.panel_name, mp.name_part, jc.section_name) AS panelName,
-          COALESCE(mjt.job_name, p.jobdescription, jc.section_name) AS jobName,
+          COALESCE(NULLIF(mp.name_part, ''), mp.panel_name) AS panelName,
+          COALESCE(mjt.job_name, p.jobdescription, jc.work_description) AS jobName,
           DATE_FORMAT(p.task_date, '%Y-%m-%d') AS taskDate,
           p.is_overtime AS isOvertime
         FROM sm_jobdesc_plan p
@@ -2154,127 +2181,12 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
     return rows[0] ? mapStockCardRow(rows[0]) : null;
   }
 
-  async createStockCard(input: CreateWarehouseStockCard) {
-    const stockCardId = randomUUID();
-    const unit = await this.findStockCardUnitById(input.carId);
-    if (!unit) {
-      throw new Error("UNIT_NOT_FOUND");
-    }
-    const panel = await this.resolveStockCardMasterPanel(input);
-    const [entryRows] = await this.pool.query<Array<RowDataPacket & { nextEntryNo: number }>>(
-      `
-        SELECT COALESCE(MAX(entry_no), 0) + 1 AS nextEntryNo
-        FROM ${this.tables.stockCard}
-        WHERE car_id <=> ?
-      `,
-      [input.carId],
-    );
-
-    await this.pool.execute(
-      `
-        INSERT INTO ${this.tables.stockCard} (
-          id,
-          entry_no,
-          car_id,
-          car_name,
-          master_panel_id,
-          part_code,
-          panel_section,
-          part_name,
-          condition_type,
-          qty,
-          uom,
-          storage_location_id,
-          location_detail,
-          date_in,
-          date_out,
-          taken_by_name,
-          status,
-          is_labeled,
-          photo_urls,
-          created_at,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_DATE), ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-      `,
-      [
-        stockCardId,
-        Number(entryRows[0]?.nextEntryNo ?? 1),
-        input.carId,
-        unit.label,
-        panel.panelId,
-        panel.partCode,
-        panel.section,
-        panel.name,
-        input.conditionType,
-        input.qty,
-        input.uom,
-        input.storageLocationId,
-        input.locationDetail,
-        input.dateIn,
-        input.dateOut,
-        input.takenByName,
-        input.status,
-        input.isLabeled ? 1 : 0,
-        JSON.stringify(input.photoUrls),
-      ],
-    );
-
-    return this.readStockCard(stockCardId);
+  async createStockCard(_input: CreateWarehouseStockCard): Promise<WarehouseStockCardRecord> {
+    throw new Error("INVENTORY_CANONICAL_STOCK_CARD_REQUIRED");
   }
 
-  async updateStockCard(input: UpdateWarehouseStockCard) {
-    const unit = await this.findStockCardUnitById(input.carId);
-    if (!unit) {
-      throw new Error("UNIT_NOT_FOUND");
-    }
-    const panel = await this.resolveStockCardMasterPanel(input);
-    await this.pool.execute(
-      `
-        UPDATE ${this.tables.stockCard}
-        SET
-          car_id = ?,
-          car_name = ?,
-          master_panel_id = ?,
-          part_code = ?,
-          panel_section = ?,
-          part_name = ?,
-          condition_type = ?,
-          qty = ?,
-          uom = ?,
-          storage_location_id = ?,
-          location_detail = ?,
-          date_in = ?,
-          date_out = ?,
-          taken_by_name = ?,
-          status = ?,
-          is_labeled = ?,
-          photo_urls = ?,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `,
-      [
-        input.carId,
-        unit.label,
-        panel.panelId,
-        panel.partCode,
-        panel.section,
-        panel.name,
-        input.conditionType,
-        input.qty,
-        input.uom,
-        input.storageLocationId,
-        input.locationDetail,
-        input.dateIn,
-        input.dateOut,
-        input.takenByName,
-        input.status,
-        input.isLabeled ? 1 : 0,
-        JSON.stringify(input.photoUrls),
-        input.stockCardId,
-      ],
-    );
-
-    return this.readStockCard(input.stockCardId);
+  async updateStockCard(_input: UpdateWarehouseStockCard): Promise<WarehouseStockCardRecord> {
+    throw new Error("INVENTORY_CANONICAL_STOCK_CARD_REQUIRED");
   }
 
   async deleteStockCard(stockCardId: string) {
@@ -2316,6 +2228,7 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
         `(
           m.item_name LIKE ?
           OR COALESCE(m.item_code, '') LIKE ?
+          OR COALESCE(m.part_number, '') LIKE ?
           OR EXISTS (
             SELECT 1
             FROM ${this.tables.itemAliases} alias_scope
@@ -2324,13 +2237,19 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
           )
         )`,
       );
-      queryParams.push(value, value, value);
+      queryParams.push(value, value, value, value);
     }
 
     for (const filter of params.query.filters) {
       if (filter.field === "itemCategory") {
         conditions.push("m.item_category = ?");
         queryParams.push(filter.value);
+      }
+      if(filter.field==="verificationStatus"){
+        conditions.push("m.verification_status = ?");queryParams.push(filter.value);
+      }
+      if(filter.field==="isActive"){
+        conditions.push("m.is_active = ?");queryParams.push(filter.value==="1"?1:0);
       }
     }
 
@@ -2339,7 +2258,6 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
       itemName: "m.item_name",
       itemCode: "m.item_code",
       itemCategory: "m.item_category",
-      latestPrice: "latestPrice",
       usageCount: "usageCount",
       updatedAt: "m.updated_at",
     };
@@ -2351,6 +2269,11 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
       SELECT
         m.id AS itemId,
         m.item_code AS itemCode,
+        m.part_number AS partNumber,m.tracking_policy AS trackingPolicy,m.qc_required AS qcRequired,m.return_required AS returnRequired,
+        m.brand_name AS brandName,m.specification AS specification,
+        m.verification_status AS verificationStatus,m.canonical_item_id AS canonicalItemId,
+        (SELECT c.item_name FROM ${this.tables.itemMaster} c WHERE c.id=m.canonical_item_id) AS canonicalItemName,
+        m.verified_by AS verifiedBy,DATE_FORMAT(m.verified_at,'%Y-%m-%d %H:%i:%s') AS verifiedAt,m.document_version AS documentVersion,
         m.item_name AS itemName,
         m.item_category AS itemCategory,
         m.uom AS uom,
@@ -2361,13 +2284,7 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
           FROM ${this.tables.itemAliases} alias_count
           WHERE alias_count.item_id = m.id
         ) AS aliasCount,
-        (
-          SELECT mp.price_per_unit
-          FROM ${this.tables.materialPrices} mp
-          WHERE (mp.item_code = m.item_code OR mp.item_name = m.item_name)
-          ORDER BY mp.effective_date DESC, mp.created_at DESC
-          LIMIT 1
-        ) AS latestPrice,
+        NULL AS latestPrice,
         (
           SELECT mp.vendor_name
           FROM ${this.tables.materialPrices} mp
@@ -2414,59 +2331,49 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
   }
 
   async createItem(input: CreateWarehouseItem) {
-    const itemId = randomUUID();
-    await this.pool.execute(
-      `
-        INSERT INTO ${this.tables.itemMaster} (
-          id,
-          item_code,
-          item_name,
-          item_category,
-          uom,
-          description,
-          is_active,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-      `,
-      [
-        itemId,
-        input.itemCode ?? null,
-        input.itemName,
-        input.itemCategory,
-        input.uom ?? null,
-        input.description ?? null,
-        input.isActive ? 1 : 0,
-      ],
-    );
-
+    const itemId=randomUUID(),connection=await this.pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      if(input.uom?.trim())await lockActiveBaseUom(connection,this.warehouseDb,input.uom);
+      await connection.execute(`INSERT INTO ${this.tables.itemMaster}
+        (id,item_code,item_name,item_category,uom,description,is_active,part_number,tracking_policy,qc_required,return_required,brand_name,specification,verification_status,updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'PROVISIONAL',UTC_TIMESTAMP(3))`,
+        [itemId,input.itemCode??null,input.itemName,input.itemCategory,input.uom??null,input.description??null,input.isActive?1:0,input.partNumber??null,input.trackingPolicy??"QUANTITY",input.qcRequired?1:0,input.returnRequired?1:0,input.brandName??null,input.specification??null]);
+      await connection.commit();
+    }catch(error){await connection.rollback();if((error as {code?:string}).code==="ER_DUP_ENTRY")throw new Error("WAREHOUSE_ITEM_CODE_EXISTS");throw error;}finally{connection.release();}
     return this.readItem(itemId);
   }
 
   async updateItem(input: UpdateWarehouseItem) {
-    await this.pool.execute(
-      `
-        UPDATE ${this.tables.itemMaster}
-        SET
-          item_code = ?,
-          item_name = ?,
-          item_category = ?,
-          uom = ?,
-          description = ?,
-          is_active = ?,
-          updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `,
-      [
-        input.itemCode ?? null,
-        input.itemName,
-        input.itemCategory,
-        input.uom ?? null,
-        input.description ?? null,
-        input.isActive ? 1 : 0,
-        input.itemId,
-      ],
-    );
-
+    const connection=await this.pool.getConnection();
+    try{
+      await connection.beginTransaction();
+      const [rows]=await connection.query<RowDataPacket[]>(`SELECT * FROM ${this.tables.itemMaster} WHERE id=? FOR UPDATE`,[input.itemId]);
+      const current=rows[0];
+      if(!current)throw new Error("WAREHOUSE_ITEM_NOT_FOUND");
+      if(current.canonical_item_id)throw new Error("WAREHOUSE_ITEM_REDIRECTED");
+      if(input.expectedVersion!==undefined&&Number(current.document_version)!==input.expectedVersion)throw new Error("WAREHOUSE_ITEM_CHANGED");
+      const tracking=input.trackingPolicy??current.tracking_policy;
+      const brandName=input.brandName===undefined?current.brand_name:input.brandName,specification=input.specification===undefined?current.specification:input.specification;
+      const identityChanged=(input.uom??"").trim().toUpperCase()!==String(current.uom??"").trim().toUpperCase()||tracking!==current.tracking_policy||input.itemCategory!==current.item_category||(brandName??null)!==(current.brand_name??null)||(specification??null)!==(current.specification??null);
+      if(identityChanged){
+        const [usage]=await connection.query<RowDataPacket[]>(`SELECT
+          EXISTS(SELECT 1 FROM ${qualifyTable(this.warehouseDb,"wh_inventory_balances")} WHERE item_id=?)
+          OR EXISTS(SELECT 1 FROM ${qualifyTable(this.warehouseDb,"wh_inventory_movement_items")} WHERE item_id=?)
+          OR EXISTS(SELECT 1 FROM ${qualifyTable(this.warehouseDb,"wh_transaction_items")} WHERE item_id=?)
+          OR EXISTS(SELECT 1 FROM ${qualifyTable(this.purchaseDb,"pur_pr_items")} WHERE item_id=?)
+          OR EXISTS(SELECT 1 FROM ${qualifyTable(this.purchaseDb,"pur_po_items")} WHERE item_id=?)
+          OR EXISTS(SELECT 1 FROM ${qualifyTable(this.purchaseDb,"vnd_wo_vendor_items")} WHERE item_id=?)
+          OR EXISTS(SELECT 1 FROM ${qualifyTable(this.warehouseDb,"wh_stock_card_items")} WHERE item_id=?)
+          OR EXISTS(SELECT 1 FROM ${qualifyTable(this.warehouseDb,"wh_inventory_items")} WHERE item_id=?)
+          OR EXISTS(SELECT 1 FROM ${this.tables.itemMaster} WHERE canonical_item_id=?) AS used`,Array(9).fill(input.itemId));
+        if(Number(usage[0]?.used))throw new Error("WAREHOUSE_ITEM_IDENTITY_IN_USE");
+      }
+      if(input.uom?.trim())await lockActiveBaseUom(connection,this.warehouseDb,input.uom);
+      await connection.execute(`UPDATE ${this.tables.itemMaster} SET item_code=?,item_name=?,item_category=?,uom=?,description=?,is_active=?,part_number=?,tracking_policy=?,qc_required=?,return_required=?,brand_name=?,specification=?,verification_status='PROVISIONAL',verified_by=NULL,verified_at=NULL,document_version=document_version+1,updated_at=UTC_TIMESTAMP(3) WHERE id=?`,
+        [input.itemCode??null,input.itemName,input.itemCategory,input.uom??null,input.description??null,input.isActive?1:0,input.partNumber===undefined?current.part_number:input.partNumber,tracking,input.qcRequired===undefined?current.qc_required:input.qcRequired?1:0,input.returnRequired===undefined?current.return_required:input.returnRequired?1:0,brandName??null,specification??null,input.itemId]);
+      await connection.commit();
+    }catch(error){await connection.rollback();if((error as {code?:string}).code==="ER_DUP_ENTRY")throw new Error("WAREHOUSE_ITEM_CODE_EXISTS");throw error;}finally{connection.release();}
     return this.readItem(input.itemId);
   }
 
@@ -2531,7 +2438,6 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
       divisionName: "mu.division_name",
       employeeName: "mu.employee_name",
       itemName: "mu.item_name",
-      totalPrice: "mu.total_price",
     };
     const sortColumn = sortMap[params.query.sortBy] ?? "mu.usage_date";
     const direction = params.query.sortDirection === "asc" ? "ASC" : "DESC";
@@ -2552,8 +2458,8 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
         mu.item_category AS itemCategory,
         mu.qty AS qty,
         mu.uom AS uom,
-        mu.price_per_unit AS pricePerUnit,
-        mu.total_price AS totalPrice,
+        NULL AS pricePerUnit,
+        NULL AS totalPrice,
         DATE_FORMAT(mu.usage_date, '%Y-%m-%d') AS usageDate,
         mu.notes AS notes
       FROM ${this.tables.materialUsage} mu
@@ -2585,6 +2491,48 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
     };
   }
 
+  private get warehouseMasterSelect(){
+    return `SELECT w.id warehouseId,w.code warehouseCode,w.name warehouseName,w.type warehouseType,w.is_active isActive,
+      (SELECT COUNT(*) FROM ${this.tables.storageLocations} l WHERE l.warehouse_id=w.id) locationCount
+      FROM ${qualifyTable(this.warehouseDb,"wh_warehouses")} w`;
+  }
+
+  async listWarehouses(params:GridListParams){
+    const values:unknown[]=[],search=params.query.search;
+    const where=search?" WHERE (w.code LIKE ? ESCAPE '=' OR w.name LIKE ? ESCAPE '=' OR w.type LIKE ? ESCAPE '=')":"";
+    if(search){const pattern=`%${search.replace(/[=%_]/gu,"=$&")}%`;values.push(pattern,pattern,pattern);}
+    const sort=({warehouseCode:"w.code",warehouseName:"w.name",warehouseType:"w.type",isActive:"w.is_active",locationCount:"locationCount"} as Record<string,string>)[params.query.sortBy]??"w.name";
+    const [rows]=await this.pool.query<RowDataPacket[]>(`${this.warehouseMasterSelect}${where} ORDER BY ${sort} ${params.query.sortDirection==="desc"?"DESC":"ASC"},w.id LIMIT ? OFFSET ?`,[...values,params.query.limit,(params.query.page-1)*params.query.limit]);
+    const [totals]=await this.pool.query<CountRow[]>(`SELECT COUNT(*) total FROM ${qualifyTable(this.warehouseDb,"wh_warehouses")} w${where}`,values);
+    return {rows:rows.map(mapWarehouseMaster),total:toInteger(totals[0]?.total)};
+  }
+
+  async saveWarehouse(input:SaveWarehouseMaster,actorId:string){
+    return runBusinessTransaction(this.pool,this.transactionEnv,{operationKey:input.operationKey,businessEventKey:input.businessEventKey,operationType:"warehouse.master.save",actorId,request:input},async connection=>{
+      const table=qualifyTable(this.warehouseDb,"wh_warehouses");
+      let id=input.warehouseId;
+      if(id){
+        const [current]=await connection.query<RowDataPacket[]>(`SELECT id,code,name,type,is_active FROM ${table} WHERE id=? FOR UPDATE`,[id]);
+        if(!current[0])throw new Error("WAREHOUSE_MASTER_NOT_FOUND");
+        const previous=current[0],expected=input.expected;
+        if(!expected||expected.warehouseCode!==previous.code||expected.warehouseName!==previous.name||expected.warehouseType!==previous.type||expected.isActive!==toBoolean(previous.is_active))throw new Error("WAREHOUSE_MASTER_CHANGED");
+        if(previous.type!==input.warehouseType||toBoolean(previous.is_active)&&!input.isActive){
+          const [locations]=await connection.query<RowDataPacket[]>(`SELECT id,is_active FROM ${this.tables.storageLocations} WHERE warehouse_id=? ORDER BY id FOR UPDATE`,[id]);
+          const [occupied]=await connection.query<RowDataPacket[]>(`SELECT b.id FROM ${qualifyTable(this.warehouseDb,"wh_inventory_balances")} b JOIN ${this.tables.storageLocations} l ON l.id=b.location_id WHERE l.warehouse_id=? AND (b.qty<>0 OR b.presence_active=1) ORDER BY b.id LIMIT 1 FOR UPDATE`,[id]);
+          if(occupied.length)throw new Error("WAREHOUSE_MASTER_OCCUPIED");
+          if(!input.isActive&&locations.some(location=>toBoolean(location.is_active)))throw new Error("WAREHOUSE_MASTER_ACTIVE_LOCATIONS");
+        }
+        await connection.execute(`UPDATE ${table} SET code=?,name=?,type=?,is_active=? WHERE id=?`,[input.warehouseCode,input.warehouseName,input.warehouseType,input.isActive?1:0,id]);
+      }else{
+        const [created]=await connection.execute<ResultSetHeader>(`INSERT INTO ${table}(code,name,type,is_active) VALUES (?,?,?,?)`,[input.warehouseCode,input.warehouseName,input.warehouseType,input.isActive?1:0]);
+        id=created.insertId;
+      }
+      const [saved]=await connection.query<RowDataPacket[]>(`${this.warehouseMasterSelect} WHERE w.id=?`,[id]);
+      if(!saved[0])throw new Error("WAREHOUSE_MASTER_NOT_FOUND");
+      return mapWarehouseMaster(saved[0]);
+    }).catch(error=>{if((error as {code?:string}).code==="ER_DUP_ENTRY")throw new Error("WAREHOUSE_MASTER_CODE_EXISTS");throw error;});
+  }
+
   async listStorageLocations(params: GridListParams) {
     const queryParams: unknown[] = [];
     const conditions: string[] = [];
@@ -2592,14 +2540,17 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
     if (params.query.search) {
       const value = `%${params.query.search}%`;
       conditions.push(
-        "(sl.label LIKE ? OR COALESCE(sl.zone, '') LIKE ? OR COALESCE(sl.rack, '') LIKE ? OR COALESCE(sl.shelf, '') LIKE ?)",
+        "(sl.label LIKE ? OR COALESCE(sl.zone, '') LIKE ? OR COALESCE(sl.rack, '') LIKE ? OR COALESCE(sl.shelf, '') LIKE ? OR w.name LIKE ? OR w.code LIKE ?)",
       );
-      queryParams.push(value, value, value, value);
+      queryParams.push(value, value, value, value, value, value);
     }
 
     for (const filter of params.query.filters) {
       if (filter.field === "locationType") {
         conditions.push("sl.location_type = ?");
+        queryParams.push(filter.value);
+      } else if (filter.field === "warehouseId") {
+        conditions.push("sl.warehouse_id = ?");
         queryParams.push(filter.value);
       } else if (filter.field === "isActive") {
         conditions.push("sl.is_active = ?");
@@ -2610,6 +2561,7 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
     const sortMap: Record<string, string> = {
       label: "sl.label",
+      warehouseName: "w.name",
       locationType: "sl.location_type",
       zone: "sl.zone",
       rack: "sl.rack",
@@ -2622,6 +2574,9 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
     const sql = `
       SELECT
         sl.id AS storageLocationId,
+        sl.warehouse_id AS warehouseId,
+        w.code AS warehouseCode,
+        w.name AS warehouseName,
         sl.location_type AS locationType,
         sl.zone AS zone,
         sl.rack AS rack,
@@ -2630,13 +2585,14 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
         sl.is_active AS isActive,
         (
           SELECT COUNT(*)
-          FROM ${this.tables.stockCard} sc
-          WHERE sc.storage_location_id = sl.id
-            AND sc.status = 'IN_STORAGE'
+          FROM ${qualifyTable(this.warehouseDb,"wh_inventory_balances")} b
+          WHERE b.location_id = sl.id
+            AND (b.qty <> 0 OR b.presence_active = 1)
         ) AS itemCount
       FROM ${this.tables.storageLocations} sl
+      LEFT JOIN ${qualifyTable(this.warehouseDb,"wh_warehouses")} w ON w.id=sl.warehouse_id
       ${whereClause}
-      ORDER BY ${sortColumn} ${direction}, sl.label ASC
+      ORDER BY ${sortColumn} ${direction}, sl.label ASC, sl.id ASC
       LIMIT ? OFFSET ?
     `;
 
@@ -2650,14 +2606,17 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
       `
         SELECT COUNT(*) AS total
         FROM ${this.tables.storageLocations} sl
+        LEFT JOIN ${qualifyTable(this.warehouseDb,"wh_warehouses")} w ON w.id=sl.warehouse_id
         ${whereClause}
       `,
       queryParams,
     );
 
+    const [warehouses] = await this.pool.query<OptionRow[]>(`SELECT CAST(id AS CHAR) value,name label FROM ${qualifyTable(this.warehouseDb,"wh_warehouses")} WHERE is_active=1 ORDER BY name,id`);
     return {
       rows: rows.map(mapStorageLocationRow),
       total: toInteger(countRows[0]?.total),
+      references: { warehouses: warehouses.map(row => ({ value: String(row.value), label: row.label ?? String(row.value) })) },
     };
   }
 
@@ -3191,34 +3150,15 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
   }
 
   async updateApprovalStatus(
-    transactionId: string,
-    approvalStatus: WarehouseApprovalStatus,
-    notes?: string | null,
-  ) {
-    await this.pool.execute(
-      `
-        UPDATE ${this.tables.transactions}
-        SET approval_status = ?, notes = COALESCE(?, notes), updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `,
-      [approvalStatus, notes ?? null, transactionId],
-    );
-    return this.readMutationResult(transactionId);
+    _transactionId: string,
+    _approvalStatus: WarehouseTransactionRecord["approvalStatus"],
+    _notes?: string | null,
+  ): Promise<WarehouseMutationResult> {
+    throw new Error("INVENTORY_FROZEN_APPROVAL_REQUIRED");
   }
 
-  async reject(transactionId: string, notes?: string | null) {
-    await this.pool.execute(
-      `
-        UPDATE ${this.tables.transactions}
-        SET approval_status = 'REJECTED',
-            item_status = COALESCE(item_status, 'OPEN'),
-            notes = COALESCE(?, notes),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `,
-      [notes ?? null, transactionId],
-    );
-    return this.readMutationResult(transactionId);
+  async reject(_transactionId: string, _notes?: string | null): Promise<WarehouseMutationResult> {
+    throw new Error("INVENTORY_FROZEN_APPROVAL_REQUIRED");
   }
 
   async markReady(transactionId: string, notes?: string | null) {
@@ -3236,148 +3176,24 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
   }
 
   async issue(
-    transactionId: string,
-    input: {
-      notes?: string | null;
-      actualReleaseDate?: string | null;
-      actorId: string;
-      actorName: string;
-    },
-  ) {
-    const actualReleaseDate = input.actualReleaseDate
-      ? `${input.actualReleaseDate} 08:00:00`
-      : new Date().toISOString().slice(0, 19).replace("T", " ");
-    const actualReleaseDateOnly = actualReleaseDate.slice(0, 10);
-    await this.pool.execute(
-      `
-        UPDATE ${this.tables.transactions}
-        SET item_status = 'RELEASED',
-            actual_release_date = ?,
-            notes = COALESCE(?, notes),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `,
-      [actualReleaseDate, input.notes ?? null, transactionId],
-    );
-
-    const [linkedRows] = await this.pool.query<
-      Array<RowDataPacket & { stockCardId: string | null }>
-    >(
-      `
-        SELECT stock_card_id AS stockCardId
-        FROM ${this.tables.transactions}
-        WHERE id = ?
-        LIMIT 1
-      `,
-      [transactionId],
-    );
-    const stockCardId = linkedRows[0]?.stockCardId ?? null;
-    if (stockCardId) {
-      await this.pool.execute(
-        `
-          UPDATE ${this.tables.stockCard}
-          SET status = 'RETRIEVED',
-              date_out = ?,
-              taken_by = ?,
-              taken_by_name = ?,
-              updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `,
-        [actualReleaseDateOnly, input.actorId, input.actorName, stockCardId],
-      );
-    }
-    return this.readMutationResult(transactionId);
+    _transactionId: string,
+    _input: { notes?: string | null; actualReleaseDate?: string | null; actorId: string; actorName: string },
+  ): Promise<WarehouseMutationResult> {
+    throw new Error("INVENTORY_CANONICAL_FULFILLMENT_REQUIRED");
   }
 
   async markReturned(
-    transactionId: string,
-    input: {
-      notes?: string | null;
-      actualReturnDate?: string | null;
-      qtyReturned: number | null;
-      itemCondition: WarehouseTransactionRecord["itemCondition"];
-    },
-  ) {
-    const actualReturnDate = input.actualReturnDate
-      ? `${input.actualReturnDate} 08:00:00`
-      : new Date().toISOString().slice(0, 19).replace("T", " ");
-    await this.pool.execute(
-      `
-        UPDATE ${this.tables.transactions}
-        SET transaction_type = 'PENGEMBALIAN',
-            item_status = 'RETURNED',
-            actual_return_date = ?,
-            qty_returned = COALESCE(?, qty_returned, qty),
-            item_condition = COALESCE(?, item_condition),
-            notes = COALESCE(?, notes),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `,
-      [
-        actualReturnDate,
-        input.qtyReturned,
-        input.itemCondition,
-        input.notes ?? null,
-        transactionId,
-      ],
-    );
-    return this.readMutationResult(transactionId);
+    _transactionId: string,
+    _input: { notes?: string | null; actualReturnDate?: string | null; qtyReturned: number | null; itemCondition: WarehouseTransactionRecord["itemCondition"] },
+  ): Promise<WarehouseMutationResult> {
+    throw new Error("INVENTORY_CANONICAL_LOAN_RETURN_REQUIRED");
   }
 
   async markStored(
-    transactionId: string,
-    input: {
-      notes?: string | null;
-      storageLocationId: number | null;
-      locationDetail?: string | null;
-    },
-  ) {
-    const [existingRows] = await this.pool.query<
-      Array<RowDataPacket & { stockCardId: string | null }>
-    >(
-      `
-        SELECT stock_card_id AS stockCardId
-        FROM ${this.tables.transactions}
-        WHERE id = ?
-        LIMIT 1
-      `,
-      [transactionId],
-    );
-    const stockCardId = existingRows[0]?.stockCardId ?? null;
-
-    await this.pool.execute(
-      `
-        UPDATE ${this.tables.transactions}
-        SET item_status = 'STORED',
-            storage_location_id = COALESCE(?, storage_location_id),
-            location_detail = COALESCE(?, location_detail),
-            notes = COALESCE(?, notes),
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
-      `,
-      [
-        input.storageLocationId,
-        input.locationDetail ?? null,
-        input.notes ?? null,
-        transactionId,
-      ],
-    );
-
-    if (stockCardId) {
-      await this.pool.execute(
-        `
-          UPDATE ${this.tables.stockCard}
-          SET status = 'IN_STORAGE',
-              storage_location_id = COALESCE(?, storage_location_id),
-              location_detail = COALESCE(?, location_detail),
-              updated_at = CURRENT_TIMESTAMP
-          WHERE id = ?
-        `,
-        [input.storageLocationId, input.locationDetail ?? null, stockCardId],
-      );
-    }
-
-    return this.readMutationResult(transactionId);
+    _transactionId: string,
+    _input: { notes?: string | null; storageLocationId: number | null; locationDetail?: string | null },
+  ): Promise<WarehouseMutationResult> {
+    throw new Error("INVENTORY_CANONICAL_STORAGE_REQUIRED");
   }
 
   async createStorageLocation(input: CreateWarehouseStorageLocation) {
@@ -3387,19 +3203,28 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
         .filter((value) => value && value.trim().length > 0)
         .join("-");
 
-    const [result] = await this.pool.execute<Array<RowDataPacket & { insertId: number }>>(
+    const connection=await this.pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      if(input.warehouseId!=null){
+        const [warehouses]=await connection.query<RowDataPacket[]>(`SELECT id FROM ${qualifyTable(this.warehouseDb,"wh_warehouses")} WHERE id=? AND is_active=1 FOR SHARE`,[input.warehouseId]);
+        if(!warehouses.length)throw new Error("WAREHOUSE_MASTER_NOT_ACTIVE");
+      }
+    const [result] = await connection.execute<Array<RowDataPacket & { insertId: number }>>(
       `
         INSERT INTO ${this.tables.storageLocations} (
           location_type,
+          warehouse_id,
           zone,
           rack,
           shelf,
           label,
           is_active
-        ) VALUES (?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
       `,
       [
         input.locationType,
+        input.warehouseId ?? null,
         input.zone ?? null,
         input.rack ?? null,
         input.shelf ?? null,
@@ -3408,15 +3233,36 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
       ],
     );
     const insertId = Number((result as unknown as { insertId?: number }).insertId ?? 0);
-    return this.readStorageLocation(insertId);
+    const saved=await this.readStorageLocation(insertId,connection);
+    await connection.commit();
+    return saved;
+    } catch(error){await connection.rollback();throw error;}finally{connection.release();}
   }
 
   async updateStorageLocation(input: UpdateWarehouseStorageLocation) {
-    await this.pool.execute(
+    const connection=await this.pool.getConnection();
+    try {
+      await connection.beginTransaction();
+      if(input.warehouseId!==undefined||input.isActive===true){
+        const [snapshot]=await connection.query<RowDataPacket[]>(`SELECT warehouse_id FROM ${this.tables.storageLocations} WHERE id=?`,[input.storageLocationId]);
+        if(!snapshot[0])throw new Error("WAREHOUSE_LOCATION_NOT_FOUND");
+        const previous=snapshot[0].warehouse_id,ids=[...new Set([previous,input.warehouseId].filter((value):value is number=>typeof value==="number"))].sort((a,b)=>a-b);
+        const [warehouses]=ids.length?await connection.query<RowDataPacket[]>(`SELECT id,is_active FROM ${qualifyTable(this.warehouseDb,"wh_warehouses")} WHERE id IN (${ids.map(()=>"?").join(",")}) ORDER BY id FOR SHARE`,ids):[[]];
+        const [locations]=await connection.query<RowDataPacket[]>(`SELECT warehouse_id FROM ${this.tables.storageLocations} WHERE id=? FOR UPDATE`,[input.storageLocationId]);
+        if(!locations[0]||locations[0].warehouse_id!==previous)throw new Error("WAREHOUSE_LOCATION_CHANGED");
+        const target=input.warehouseId===undefined?previous:input.warehouseId;
+        if(target!=null&&(input.warehouseId!=null||input.isActive===true)&&!warehouses.some(row=>row.id===target&&toBoolean(row.is_active)))throw new Error("WAREHOUSE_MASTER_NOT_ACTIVE");
+        if(input.warehouseId!==undefined&&previous!==input.warehouseId){
+          const [positions]=await connection.query<RowDataPacket[]>(`SELECT id,(qty<>0 OR presence_active=1) occupied FROM ${qualifyTable(this.warehouseDb,"wh_inventory_balances")} WHERE location_id=? ORDER BY id FOR UPDATE`,[input.storageLocationId]);
+          if(positions.some(row=>Number(row.occupied)===1))throw new Error("WAREHOUSE_LOCATION_STOCK_PRESENT");
+        }
+      }
+    await connection.execute(
       `
         UPDATE ${this.tables.storageLocations}
         SET
           location_type = COALESCE(?, location_type),
+          warehouse_id = CASE WHEN ? THEN ? ELSE warehouse_id END,
           zone = COALESCE(?, zone),
           rack = COALESCE(?, rack),
           shelf = COALESCE(?, shelf),
@@ -3426,6 +3272,8 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
       `,
       [
         input.locationType ?? null,
+        input.warehouseId !== undefined ? 1 : 0,
+        input.warehouseId ?? null,
         input.zone ?? null,
         input.rack ?? null,
         input.shelf ?? null,
@@ -3435,7 +3283,10 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
       ],
     );
 
-    return this.readStorageLocation(input.storageLocationId);
+    const saved=await this.readStorageLocation(input.storageLocationId,connection);
+    await connection.commit();
+    return saved;
+    } catch(error){await connection.rollback();throw error;}finally{connection.release();}
   }
 
   async deactivateStorageLocation(storageLocationId: number) {
@@ -3636,6 +3487,11 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
         SELECT
           m.id AS itemId,
           m.item_code AS itemCode,
+          m.part_number AS partNumber,m.tracking_policy AS trackingPolicy,m.qc_required AS qcRequired,m.return_required AS returnRequired,
+          m.brand_name AS brandName,m.specification AS specification,
+          m.verification_status AS verificationStatus,m.canonical_item_id AS canonicalItemId,
+          (SELECT c.item_name FROM ${this.tables.itemMaster} c WHERE c.id=m.canonical_item_id) AS canonicalItemName,
+          m.verified_by AS verifiedBy,DATE_FORMAT(m.verified_at,'%Y-%m-%d %H:%i:%s') AS verifiedAt,m.document_version AS documentVersion,
           m.item_name AS itemName,
           m.item_category AS itemCategory,
           m.uom AS uom,
@@ -3646,13 +3502,7 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
             FROM ${this.tables.itemAliases} alias_count
             WHERE alias_count.item_id = m.id
           ) AS aliasCount,
-          (
-            SELECT mp.price_per_unit
-            FROM ${this.tables.materialPrices} mp
-            WHERE (mp.item_code = m.item_code OR mp.item_name = m.item_name)
-            ORDER BY mp.effective_date DESC, mp.created_at DESC
-            LIMIT 1
-          ) AS latestPrice,
+          NULL AS latestPrice,
           (
             SELECT mp.vendor_name
             FROM ${this.tables.materialPrices} mp
@@ -3684,11 +3534,14 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
     return mapItemRow(row);
   }
 
-  private async readStorageLocation(storageLocationId: number) {
-    const [rows] = await this.pool.query<StorageLocationRow[]>(
+  private async readStorageLocation(storageLocationId: number,connection:Pick<Pool,"query">=this.pool) {
+    const [rows] = await connection.query<StorageLocationRow[]>(
       `
         SELECT
           sl.id AS storageLocationId,
+          sl.warehouse_id AS warehouseId,
+          w.code AS warehouseCode,
+          w.name AS warehouseName,
           sl.location_type AS locationType,
           sl.zone AS zone,
           sl.rack AS rack,
@@ -3697,11 +3550,12 @@ export class MySqlWarehouseRepository implements WarehouseRepository {
           sl.is_active AS isActive,
           (
             SELECT COUNT(*)
-            FROM ${this.tables.stockCard} sc
-            WHERE sc.storage_location_id = sl.id
-              AND sc.status = 'IN_STORAGE'
+            FROM ${qualifyTable(this.warehouseDb,"wh_inventory_balances")} b
+            WHERE b.location_id = sl.id
+              AND (b.qty <> 0 OR b.presence_active = 1)
           ) AS itemCount
         FROM ${this.tables.storageLocations} sl
+        LEFT JOIN ${qualifyTable(this.warehouseDb,"wh_warehouses")} w ON w.id=sl.warehouse_id
         WHERE sl.id = ?
         LIMIT 1
       `,
